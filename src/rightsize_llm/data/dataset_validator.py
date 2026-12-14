@@ -5,6 +5,7 @@ import csv
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
+import re
 from typing import Any, Callable
 
 from rightsize_llm.task import extract_json_payload

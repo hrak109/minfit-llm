@@ -361,7 +361,11 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                     if small_act == "1":
                         continue
                     if small_act == "2":
-                        target_n = IntPrompt.ask("Target total dataset size (existing + teacher-generated)", default=500)
+                        target_n = IntPrompt.ask(
+                            "Target total dataset size (existing + teacher-generated)",
+                            default=int(state.get("dataset_target_size", "500")),
+                        )
+                        state["dataset_target_size"] = str(target_n)
                         spec["augment_with_teacher"] = True
                         spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
                         spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
@@ -388,22 +392,28 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                 "  3. User prompt list                 (upload real user inputs; teacher generates the gold responses)\n"
                 "  4. Few-shot examples                (provide 1-3 ideal prompt:response pairs; teacher generates more in the same style)[/dim]"
             )
-            gen_src = Prompt.ask("Choose generation method (1-4)", choices=["1", "2", "3", "4"], default="1")
+            gen_src = Prompt.ask("Choose generation method (1-4)", choices=["1", "2", "3", "4"], default=state.get("dataset_gen_src", "1"))
+            state["dataset_gen_src"] = gen_src
             if gen_src == "1":
                 spec["mode"] = "goal_description"
                 while not str(spec.get("goal_description") or "").strip():
                     spec["goal_description"] = Prompt.ask("Describe what you want your model to do").strip()
                 summary_label = "generated from description"
-                target_n = IntPrompt.ask("Target total synthetic dataset size (for full training run)", default=500)
+                target_n = IntPrompt.ask(
+                    "Target total synthetic dataset size (for full training run)",
+                    default=int(state.get("dataset_target_size", "500")),
+                )
+                state["dataset_target_size"] = str(target_n)
                 spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
                 spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
             elif gen_src == "2":
                 from rightsize_llm.data.dataset_validator import load_system_prompts_file
 
                 while True:
-                    _, sp_path = _prompt_path(
+                    raw_sp, sp_path = _prompt_path(
                         console,
                         "Path to system prompt / instruction list (.jsonl / .json / .csv / .md / .txt)",
+                        default=state.get("dataset_system_prompts_path", ""),
                     )
                     assert sp_path is not None
                     entries, sp_errs = load_system_prompts_file(sp_path)
@@ -412,6 +422,7 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                         if not Confirm.ask("Try another file path?", default=True):
                             raise _CancelToMenu()
                         continue
+                    state["dataset_system_prompts_path"] = raw_sp
                     has_compact = sum(1 for e in entries if e.get("student_system_prompt"))
                     console.print(
                         f"[green]✓ Loaded {len(entries)} system prompt(s) from {sp_path.name}[/green]"
@@ -421,13 +432,21 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                     spec["train_path"] = str(sp_path)
                     spec["has_per_sample_system"] = True
                     summary_label = f"system prompts: {sp_path.name} ({len(entries)})"
-                    target_n = IntPrompt.ask("Target total synthetic dataset size (for full training run)", default=500)
+                    target_n = IntPrompt.ask(
+                        "Target total synthetic dataset size (for full training run)",
+                        default=int(state.get("dataset_target_size", "500")),
+                    )
+                    state["dataset_target_size"] = str(target_n)
                     spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
                     spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
                     break
             elif gen_src == "3":
                 while True:
-                    _, p_path = _prompt_path(console, "Path to user prompt list (.txt / .jsonl / .json / .csv)")
+                    raw_pr, p_path = _prompt_path(
+                        console,
+                        "Path to user prompt list (.txt / .jsonl / .json / .csv)",
+                        default=state.get("dataset_prompts_path", ""),
+                    )
                     assert p_path is not None
                     rep = validate_dataset_file(p_path, require_answers=False, small_threshold=SMALL_DATASET_THRESHOLD)
                     if not rep.ok:
@@ -435,6 +454,7 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                         if not Confirm.ask("Try another file path?", default=True):
                             raise _CancelToMenu()
                         continue
+                    state["dataset_prompts_path"] = raw_pr
                     console.print(f"[green]✓ Loaded {rep.valid_rows} prompt(s) from {p_path.name}[/green]")
                     spec["mode"] = "prompts_only"
                     spec["train_path"] = str(p_path)
@@ -443,10 +463,16 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                     break
             else:
                 spec["mode"] = "few_shot_examples"
-                use_file = Confirm.ask("Load example pairs from a file? (No = type 1-3 examples here)", default=False)
+                use_file_def = state.get("dataset_fewshot_use_file", "no") == "yes"
+                use_file = Confirm.ask("Load example pairs from a file? (No = type 1-3 examples here)", default=use_file_def)
+                state["dataset_fewshot_use_file"] = "yes" if use_file else "no"
                 if use_file:
                     while True:
-                        _, f_path = _prompt_path(console, "Path to example pairs file (.jsonl / .json / .csv)")
+                        raw_fs, f_path = _prompt_path(
+                            console,
+                            "Path to example pairs file (.jsonl / .json / .csv)",
+                            default=state.get("dataset_fewshot_path", ""),
+                        )
                         assert f_path is not None
                         rep = validate_dataset_file(f_path, require_answers=True, small_threshold=1)
                         if not rep.ok:
@@ -454,6 +480,7 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                             if not Confirm.ask("Try another file path?", default=True):
                                 raise _CancelToMenu()
                             continue
+                        state["dataset_fewshot_path"] = raw_fs
                         spec["train_path"] = str(f_path)
                         spec["few_shot_pairs"] = [{"prompt": s["prompt"], "response": s["response"]} for s in rep.sample_previews]
                         console.print(f"[green]✓ Loaded {rep.valid_rows} seed example(s) from {f_path.name}[/green]")
@@ -476,7 +503,11 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                             pairs.append({"prompt": p_txt, "response": r_txt})
                     spec["few_shot_pairs"] = pairs
                 summary_label = f"few-shot ({len(spec.get('few_shot_pairs') or [])} seeds)"
-                target_n = IntPrompt.ask("Target total synthetic dataset size (for full training run)", default=500)
+                target_n = IntPrompt.ask(
+                    "Target total synthetic dataset size (for full training run)",
+                    default=int(state.get("dataset_target_size", "500")),
+                )
+                state["dataset_target_size"] = str(target_n)
                 spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
                 spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
 
@@ -518,7 +549,11 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                     "Instructions for generating Prompt:Response pairs from this knowledge",
                     default="Generate accurate, practical Q&A and task pairs grounded strictly in these documents.",
                 )
-            target_n = IntPrompt.ask("Target total dataset size (for full training run)", default=500)
+            target_n = IntPrompt.ask(
+                "Target total dataset size (for full training run)",
+                default=int(state.get("dataset_target_size", "500")),
+            )
+            state["dataset_target_size"] = str(target_n)
             spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
             spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
             summary_label = f"knowledge: {ctx_path.name} ({len(doc_rep.chunks)} chunks)"
@@ -529,7 +564,7 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
     if Confirm.ask(
         "\nOptional: Attach a verified reference knowledge addon for the teacher model? "
         "(e.g. USDA calorie chart, lookup CSV/JSON/YAML/MD/PDF — used ONLY by the teacher, never injected into student or judge)",
-        default=False,
+        default=bool(state.get("dataset_ref_path")),
     ):
         while True:
             raw_ref, ref_p = _prompt_path(
@@ -539,6 +574,8 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                 allow_blank=True,
             )
             if not raw_ref or ref_p is None:
+                state.pop("dataset_ref_path", None)
+                state.pop("dataset_ref_note", None)
                 console.print("[dim]Skipped reference knowledge addon.[/dim]")
                 break
             ref_rep = load_domain_knowledge(ref_p)
@@ -561,6 +598,9 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                 f"({len(ref_rep.chunks)} searchable chunks)"
             )
             break
+    else:
+        state.pop("dataset_ref_path", None)
+        state.pop("dataset_ref_note", None)
 
     # Remove any stale preview file from an older dataset config
     if preview_path.exists():
@@ -588,7 +628,9 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
         "  2. Show the command to run on your GPU node / HPC (with optional editable Slurm template — nothing auto-submitted)\n"
         "  3. Skip preview & confirm dataset now (generate full dataset directly during Step 7)[/dim]"
     )
-    exec_mode = Prompt.ask("How would you like to proceed? (1-3)", choices=["1", "2", "3"], default="1")
+    default_preview_exec = state.get("dataset_preview_exec", "1" if _detect_local_gpu_vram() else "2")
+    exec_mode = Prompt.ask("How would you like to proceed? (1-3)", choices=["1", "2", "3"], default=default_preview_exec)
+    state["dataset_preview_exec"] = exec_mode
     if exec_mode == "3":
         state["dataset_confirmed"] = "yes"
         state.pop("dataset_preview_pending", None)
@@ -627,7 +669,11 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
             f"  [bold cyan]rightsize dataset-preview \"{spec_path}\" --out \"{preview_path}\" --count 10[/bold cyan]"
         )
         if Confirm.ask("\nAlso write an editable Slurm template script (preview_dataset.sbatch)? (not auto-submitted)", default=False):
-            time_lim = Prompt.ask("Time limit (HH:MM:SS — 00:30:00 recommended if teacher isn't pulled yet)", default="00:30:00")
+            time_lim = Prompt.ask(
+                "Time limit (HH:MM:SS — 00:30:00 recommended if teacher isn't pulled yet)",
+                default=state.get("dataset_preview_time", "00:30:00"),
+            )
+            state["dataset_preview_time"] = time_lim
             om_dir = os.environ.get("OLLAMA_MODELS", "")
             sb_path = cli.slurm_gen_preview(
                 spec_path=spec_path,
@@ -656,17 +702,19 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
     if choice == "1":
         from rightsize_llm.models.registry import list_models, recommend_teacher_for_vram
 
-        _, install_path = _prompt_path(
+        install_raw, install_path = _prompt_path(
             console,
             "Where to install Ollama? (press Enter for default ~/.local/ollama)",
-            default="",
+            default=state.get("ollama_install_dir", ""),
             allow_blank=True,
         )
+        if install_raw:
+            state["ollama_install_dir"] = install_raw
         cli.setup_ollama(install_dir=install_path, pull=None, models_dir=None)
         state["ollama_ok"] = "ready"
         console.print()
 
-        current_om = os.environ.get("OLLAMA_MODELS", "")
+        current_om = os.environ.get("OLLAMA_MODELS") or state.get("ollama_models", "")
         om_label = current_om if current_om else "default ~/.ollama/models"
         models_dir_raw, om_path = _prompt_path(
             console,
@@ -681,7 +729,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             state["ollama_models"] = str(resolved_om)
             console.print(f'[green]OLLAMA_MODELS set to {resolved_om}[/green] [dim](export OLLAMA_MODELS="{resolved_om}")[/dim]')
 
-        current_hf = os.environ.get("HF_HOME", "")
+        current_hf = os.environ.get("HF_HOME") or state.get("hf_home", "")
         hf_label = current_hf if current_hf else "default ~/.cache/huggingface"
         hf_dir_raw, hf_path = _prompt_path(
             console,
@@ -706,11 +754,12 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
         else:
             vram_raw = Prompt.ask(
                 "No local GPU detected (login node?). Enter target GPU VRAM in GB for teacher recommendation (e.g. 24, 48, 80, or Enter to skip)",
-                default="",
+                default=state.get("target_vram_gb", ""),
             )
             if vram_raw.strip():
                 try:
                     vram_budget = float(vram_raw.strip())
+                    state["target_vram_gb"] = vram_raw.strip()
                 except ValueError:
                     pass
 
@@ -900,7 +949,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             return
 
         has_local_gpu = _detect_local_gpu_vram() is not None
-        default_exec = "1" if has_local_gpu else "2"
+        default_exec = state.get("run_mode") or ("1" if has_local_gpu else "2")
         console.print(
             "\n[bold cyan]How would you like to run fine-tuning & model sizing?[/bold cyan]\n"
             "[dim]  1. Run locally on this machine (requires local GPU)\n"
@@ -909,6 +958,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
         if not has_local_gpu:
             console.print("[dim]No local GPU detected (HPC login node?) — defaulting to option 2.[/dim]")
         run_mode = Prompt.ask("Choose execution mode (1 or 2)", choices=["1", "2"], default=default_exec)
+        state["run_mode"] = run_mode
 
         cfg = ExperimentConfig.load(cfg_p)
         if run_mode == "1":
@@ -920,63 +970,97 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             state["run"] = "done"
             state["run_dir"] = cfg.output_dir
         else:
+            from rightsize_llm.models.resources import (
+                GEN_MODES,
+                estimate_slurm_resources,
+                pick_safe_default_mem,
+                pick_safe_default_time,
+            )
+
             out = Path("run_slurm.sbatch")
             console.print(
                 "\n[dim]Slurm script options:\n"
                 "  1. Quick editable template (writes run_slurm.sbatch with <YOUR_GPU>:1 so you can edit #SBATCH yourself)\n"
                 "  2. Guided Slurm setup (choose single/multi-GPU, specific GPU or list constraint, time, RAM)[/dim]"
             )
-            sb_mode = Prompt.ask("Choose Slurm setup (1 or 2)", choices=["1", "2"], default="1")
+            sb_mode = Prompt.ask("Choose Slurm setup (1 or 2)", choices=["1", "2"], default=state.get("slurm_setup_mode", "1"))
+            state["slurm_setup_mode"] = sb_mode
             gpu_spec = "<YOUR_GPU>:1"
             gpu_constraint: str | None = None
-            time_lim = state.get("slurm_time", "04:00:00")
-            mem = state.get("slurm_mem", "64G")
             shards = 1
+            num_gpus = 1
 
-            if sb_mode == "2":
+            est = estimate_slurm_resources(cfg, shards=1, num_gpus=1)
+            time_lim, time_bump_note = pick_safe_default_time(state.get("slurm_time"), est)
+            mem, mem_bump_note = pick_safe_default_mem(state.get("slurm_mem"), est)
+            cpus = est.cpus_rec
+
+            if sb_mode == "1":
+                for line in est.summary_lines:
+                    console.print(f"[dim]{line}[/dim]")
+                if time_bump_note:
+                    console.print(f"[yellow]{time_bump_note}[/yellow]")
+                if mem_bump_note:
+                    console.print(f"[yellow]{mem_bump_note}[/yellow]")
+            else:
                 console.print(
                     "\n[dim]GPU selection:\n"
                     "  1. Specific GPU type (e.g. l40s:1, a100:1, h100:2)\n"
                     "  2. First available from a list (e.g. l40s|a100|h100 via --constraint)[/dim]"
                 )
-                g_mode = Prompt.ask("GPU selection mode (1 or 2)", choices=["1", "2"], default="1")
+                g_mode = Prompt.ask("GPU selection mode (1 or 2)", choices=["1", "2"], default=state.get("slurm_gpu_mode", "1"))
+                state["slurm_gpu_mode"] = g_mode
                 if g_mode == "1":
                     gpu_spec = Prompt.ask(
                         "Slurm GPU gres (type:count, e.g. l40s:1, a100:1, l40s:2)",
                         default=state.get("slurm_gpu", "l40s:1"),
                     ).strip()
                     state["slurm_gpu"] = gpu_spec
+                    gpu_parts = gpu_spec.split(":")
+                    if gpu_parts[-1].isdigit():
+                        num_gpus = max(1, int(gpu_parts[-1]))
                 else:
-                    n_gpus = IntPrompt.ask("How many GPUs per job?", default=1)
-                    gpu_spec = str(max(1, n_gpus))
+                    n_gpus = IntPrompt.ask("How many GPUs per job?", default=int(state.get("slurm_num_gpus", "1")))
+                    num_gpus = max(1, n_gpus)
+                    state["slurm_num_gpus"] = str(num_gpus)
+                    gpu_spec = str(num_gpus)
                     raw_constraint = Prompt.ask(
                         "Allowed GPU models (e.g. l40s|a100|h100 or comma-separated)",
                         default=state.get("slurm_constraint", "l40s|a100|h100"),
                     ).strip()
                     gpu_constraint = "|".join(p.strip() for p in raw_constraint.replace(",", "|").split("|") if p.strip())
                     state["slurm_constraint"] = gpu_constraint
-                from rightsize_llm.models.registry import order_students_by_size
 
-                max_s_b = max((m.params_b for m in order_students_by_size(cfg.students, max_params_b=cfg.targets.max_params_b)), default=4.5)
-                n_students = max(1, len(cfg.students))
-                t_name = cfg.teacher.model.lower()
-                is_70b = any(tag in t_name for tag in ("70b", "72b"))
-                is_30b = any(tag in t_name for tag in ("27b", "31b", "32b"))
-                min_ram_g = 96 if is_70b else (72 if (is_30b or max_s_b >= 4.0) else (48 if max_s_b >= 2.0 else 32))
-                est_hrs = max(2, min(8, n_students + (1 if cfg.validation.semantic_judge else 0)))
-                rec_time = f"{est_hrs:02d}:00:00"
-                console.print(
-                    f"[dim]Suggested resources for your setup ({n_students} student(s), max {max_s_b}B, teacher {cfg.teacher.model}): "
-                    f"RAM >= {min_ram_g}G (GGUF merge + teacher mmap), suggested time ~{rec_time} (--resume auto-saves after every loop).[/dim]"
-                )
-                time_lim = Prompt.ask("Job time limit (HH:MM:SS)", default=state.get("slurm_time", rec_time))
-                mem = Prompt.ask("System RAM request (e.g. 32G, 48G, 64G)", default=state.get("slurm_mem", f"{min_ram_g}G")).strip().upper()
+                if cfg.data.mode in GEN_MODES or cfg.data.augment_with_teacher:
+                    shards = max(
+                        1,
+                        IntPrompt.ask(
+                            "Parallel teacher GPU shards (1 = single GPU)",
+                            default=int(state.get("slurm_shards", "1")),
+                        ),
+                    )
+                    state["slurm_shards"] = str(shards)
+
+                est = estimate_slurm_resources(cfg, shards=shards, num_gpus=num_gpus)
+                cpus = est.cpus_rec
+                for line in est.summary_lines:
+                    console.print(f"[dim]{line}[/dim]")
+                rec_time, time_note = pick_safe_default_time(state.get("slurm_time"), est)
+                rec_mem, mem_note = pick_safe_default_mem(state.get("slurm_mem"), est)
+                if time_note:
+                    console.print(f"[yellow]{time_note}[/yellow]")
+                if mem_note:
+                    console.print(f"[yellow]{mem_note}[/yellow]")
+
+                time_lim = Prompt.ask("Job time limit (HH:MM:SS)", default=rec_time)
+                mem = Prompt.ask(
+                    "System RAM request (e.g. 32G, 48G, 72G)",
+                    default=rec_mem,
+                ).strip().upper()
                 if mem.isdigit():
                     mem = f"{mem}G"
                 state["slurm_time"] = time_lim
                 state["slurm_mem"] = mem
-                if cfg.data.mode in {"goal_description", "prompts_only", "domain_knowledge"}:
-                    shards = IntPrompt.ask("Parallel teacher GPU shards (1 = single GPU)", default=1)
 
             start_ollama = cfg.teacher.provider == "ollama"
             om_dir = os.environ.get("OLLAMA_MODELS", "")
@@ -992,6 +1076,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                 gpu_constraint=gpu_constraint,
                 time_limit=time_lim,
                 mem=mem,
+                cpus=cpus,
                 shards=shards,
                 start_ollama=start_ollama,
                 ollama_models_dir=Path(os.path.expandvars(om_dir)).expanduser() if om_dir.strip() else None,
@@ -1058,9 +1143,11 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                     loop_filter = int(raw_l)
                 except ValueError:
                     console.print(f"[yellow]Ignoring non-integer loop '{raw_l}' — showing all loops.[/yellow]")
-        status = Prompt.ask("Show which results?", choices=["all", "pass", "fail"], default="all")
+        status = Prompt.ask("Show which results?", choices=["all", "pass", "fail"], default=state.get("inspect_status", "all"))
+        state["inspect_status"] = status
         cat = Prompt.ask("Filter by category (press Enter for all)", default="")
-        limit = IntPrompt.ask("How many examples to show?", default=15)
+        limit = IntPrompt.ask("How many examples to show?", default=int(state.get("inspect_limit", "15")))
+        state["inspect_limit"] = str(limit)
         cli.inspect(
             run_path=run_dir,
             status=status,

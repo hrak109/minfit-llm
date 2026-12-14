@@ -60,3 +60,77 @@ def test_config_roundtrip_json_and_custom_task_plugin(tmp_path: Path):
     assert task.validate_deterministic(good, sample).ok is True
     assert "total_must_be_positive" in task.validate_deterministic(bad_total, sample).errors
     assert "invalid_iso_date" in task.validate_deterministic(bad_date, sample).errors
+
+
+def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
+    from rightsize_llm.config import DataConfig, EndpointConfig, SizingTargets, TrainingConfig
+    from rightsize_llm.models.resources import (
+        estimate_slurm_resources,
+        pick_safe_default_mem,
+        pick_safe_default_time,
+    )
+
+    ds = tmp_path / "train.jsonl"
+    ds.write_text('{"messages":[]}\n' * 1600, encoding="utf-8")
+
+    # 1. Tiny workload (small teacher, 1B student, Gate-1 only)
+    cfg_small = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="qwen2.5:7b"),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="direct_dataset", train_path=str(ds)),
+        validation=ValidationConfig(semantic_judge=False),
+        targets=SizingTargets(max_loops_per_model=2),
+    )
+    est_small = estimate_slurm_resources(cfg_small)
+    assert est_small.min_ram_gb <= 32
+    assert est_small.cpus_rec == 4
+    assert est_small.est_minutes < 90
+
+    # 2. Medium workload (31B teacher + Gate-2 judge + 4.5B student, 1600 rows)
+    cfg_med = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
+        students=["llama3.2-1b", "gemma4-e2b", "gemma4-e4b"],
+        data=DataConfig(mode="direct_dataset", train_path=str(ds)),
+        validation=ValidationConfig(semantic_judge=True),
+        training=TrainingConfig(inquisitor_enabled=True, inquisitor_probes_per_loop=30),
+        targets=SizingTargets(max_params_b=8.0, max_loops_per_model=3),
+    )
+    est_med = estimate_slurm_resources(cfg_med)
+    assert est_med.min_ram_gb >= 64
+    assert est_med.min_vram_gb >= 24
+    assert est_med.cpus_rec == 8
+    assert est_med.est_minutes > est_small.est_minutes
+
+    # Stale low RAM/time get bumped up; higher user RAM/time are preserved
+    mem_bumped, mem_note = pick_safe_default_mem("32G", est_med)
+    assert mem_note is not None and int(mem_bumped.rstrip("G")) >= est_med.min_ram_gb
+    mem_kept, mem_kept_note = pick_safe_default_mem("128G", est_med)
+    assert mem_kept == "128G" and mem_kept_note is None
+
+    time_bumped, time_note = pick_safe_default_time("01:00:00", est_med)
+    assert time_note is not None and time_bumped == est_med.rec_time_str
+
+    # 3. 70B teacher + 16-bit LoRA + synthetic generation scales up; sharding cuts data gen time
+    cfg_big = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="llama3.3:70b"),
+        students=["gemma4-e4b"],
+        data=DataConfig(mode="goal_description", num_synthetic_train=800, num_synthetic_eval=200),
+        validation=ValidationConfig(semantic_judge=True),
+        training=TrainingConfig(load_in_4bit=False, quants=["q4_k_m", "f16"]),
+    )
+    est_1sh = estimate_slurm_resources(cfg_big, shards=1)
+    est_4sh = estimate_slurm_resources(cfg_big, shards=4)
+    assert est_1sh.min_ram_gb >= 96
+    assert est_1sh.cpus_rec == 12
+    assert est_4sh.data_gen_min < est_1sh.data_gen_min
+
+    # 4. API teacher uses zero local Ollama mmap/VRAM
+    cfg_api = ExperimentConfig(
+        teacher=EndpointConfig(provider="openai_compat", model="gpt-4o"),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="direct_dataset", train_path=str(ds)),
+        validation=ValidationConfig(semantic_judge=False),
+    )
+    est_api = estimate_slurm_resources(cfg_api)
+    assert est_api.teacher_b == 0.0
+    assert est_api.min_ram_gb < est_med.min_ram_gb

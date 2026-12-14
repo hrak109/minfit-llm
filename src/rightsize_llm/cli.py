@@ -103,6 +103,38 @@ def _parse_gate1_selection(raw: str, max_idx: int = 9) -> set[int]:
     return picked
 
 
+def _format_index_selection(indices: list[int]) -> str:
+    """Format sorted 1-based integers compactly (e.g. [1,2,3,7] -> '1-3,7')."""
+    if not indices:
+        return "none"
+    nums = sorted(set(indices))
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = n
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def _format_gate1_default(v: ValidationConfig) -> str:
+    flags = [
+        (1, v.check_repetition),
+        (2, v.check_special_tokens),
+        (3, v.check_garbled),
+        (4, v.check_prompt_echo),
+        (5, v.check_balanced_fences),
+        (6, v.auto_json),
+        (7, v.require_json),
+        (8, v.max_length_ratio is not None),
+        (9, bool(v.required_patterns or v.forbidden_patterns)),
+    ]
+    return _format_index_selection([idx for idx, on in flags if on])
+
+
 @app.command()
 def init(
     out: Path = typer.Option(Path("experiment.yaml"), "--out", "-o", help="Output config path (.yaml or .json)"),
@@ -113,26 +145,37 @@ def init(
     dataset_spec_path: Optional[Path] = typer.Option(None, hidden=True),
 ) -> None:
     """Create an experiment config via interactive prompts."""
-    console.print("[bold cyan]rightsize-llm — Experiment Setup[/bold cyan]\n")
-    name = typer.prompt("Experiment name", default="my-distillation-run")
+    prev_cfg: ExperimentConfig | None = None
+    if out.exists():
+        try:
+            prev_cfg = ExperimentConfig.load(out)
+        except Exception:
+            prev_cfg = None
 
-    teacher_provider = "ollama"
-    teacher_url = "http://127.0.0.1:11434/v1"
+    console.print("[bold cyan]rightsize-llm — Experiment Setup[/bold cyan]\n")
+    name = typer.prompt("Experiment name", default=prev_cfg.name if prev_cfg else "my-distillation-run")
+
+    teacher_provider = prev_cfg.teacher.provider if prev_cfg else "ollama"
+    teacher_url = prev_cfg.teacher.base_url if prev_cfg else "http://127.0.0.1:11434/v1"
     if default_teacher:
         teacher_model = default_teacher
-        console.print(f"[green]Teacher (local Ollama):[/green] {teacher_model}")
+        console.print(f"[green]Teacher ({teacher_provider}):[/green] {teacher_model}")
     else:
         console.print("[dim]Tip: Choose the largest, most capable teacher model that fits in your GPU VRAM.[/dim]")
-        teacher_model = typer.prompt("Teacher model (local Ollama tag, e.g. gemma4:31b)", default="gemma4:31b")
+        teacher_model = typer.prompt(
+            "Teacher model (local Ollama tag, e.g. gemma4:31b)",
+            default=prev_cfg.teacher.model if prev_cfg else "gemma4:31b",
+        )
 
     if default_students:
         students = [s.strip() for s in default_students.split(",") if s.strip()]
         console.print(f"[green]Students (HuggingFace QLoRA):[/green] {' -> '.join(students)}")
     else:
         console.print("\nAvailable student keys: " + ", ".join(m.key for m in list_models(role="student")))
+        default_stud_str = ",".join(prev_cfg.students) if prev_cfg else "qwen2.5-1.5b,gemma4-e2b,llama3.2-3b,qwen2.5-7b"
         students_raw = typer.prompt(
             "Candidate student models (comma-separated, auto-sorted smallest -> largest)",
-            default="qwen2.5-1.5b,gemma4-e2b,llama3.2-3b,qwen2.5-7b",
+            default=default_stud_str,
         )
         students = [s.strip() for s in students_raw.split(",") if s.strip()]
 
@@ -210,7 +253,11 @@ def init(
         sys_prompt = "You are a helpful, accurate assistant."
         console.print("[green]System prompt:[/green] Using per-sample system prompts detected in your dataset.")
     else:
-        default_sys = (spec or {}).get("system_prompt") or "You are a helpful, accurate assistant."
+        default_sys = (
+            (spec or {}).get("system_prompt")
+            or (prev_cfg.system_prompt if prev_cfg else None)
+            or "You are a helpful, accurate assistant."
+        )
         sys_prompt = typer.prompt("System prompt", default=default_sys)
     console.print(
         "\n[bold cyan]Gate 1 — Deterministic Output Checks[/bold cyan] [dim](0 ms, runs before Gate 2)[/dim]\n"
@@ -224,9 +271,10 @@ def init(
         "  8. Max length ratio guard   — reject runaway rambling (> Nx expected answer length)\n"
         "  9. Custom regex rules       — add your own required or forbidden regex patterns[/dim]"
     )
+    g1_default = _format_gate1_default(prev_cfg.validation) if prev_cfg else "1-6"
     g1_raw = typer.prompt(
         "Select Gate-1 checks (comma-separated # or ranges, e.g. '1-6', '1,2,3,7', 'all', or 'none')",
-        default="1-6",
+        default=g1_default,
     )
     g1_sel = _parse_gate1_selection(g1_raw)
 
@@ -239,13 +287,15 @@ def init(
     require_json = 7 in g1_sel
     json_keys: list[str] = []
     if require_json:
-        keys_raw = typer.prompt("Required JSON keys (comma-separated, or Enter for any valid JSON)", default="")
+        default_keys = ",".join(prev_cfg.validation.json_required_keys) if prev_cfg else ""
+        keys_raw = typer.prompt("Required JSON keys (comma-separated, or Enter for any valid JSON)", default=default_keys)
         json_keys = [k.strip() for k in keys_raw.split(",") if k.strip()]
 
     max_length_ratio: float | None = None
     if 8 in g1_sel:
+        default_ratio = str(prev_cfg.validation.max_length_ratio or 6.0) if prev_cfg else "6.0"
         while True:
-            raw_ratio = str(typer.prompt("Max length ratio vs expected answer (e.g. 6.0)", default="6.0")).strip()
+            raw_ratio = str(typer.prompt("Max length ratio vs expected answer (e.g. 6.0)", default=default_ratio)).strip()
             try:
                 val = float(raw_ratio)
                 if val > 1.0:
@@ -258,16 +308,21 @@ def init(
     required_patterns: list[str] = []
     forbidden_patterns: list[str] = []
     if 9 in g1_sel:
-        req_raw = typer.prompt("Required regex patterns (comma-separated, or Enter to skip)", default="")
+        default_req = ",".join(prev_cfg.validation.required_patterns) if prev_cfg else ""
+        default_forb = ",".join(prev_cfg.validation.forbidden_patterns) if prev_cfg else ""
+        req_raw = typer.prompt("Required regex patterns (comma-separated, or Enter to skip)", default=default_req)
         required_patterns = [p.strip() for p in req_raw.split(",") if p.strip()]
-        forb_raw = typer.prompt("Forbidden regex patterns (comma-separated, or Enter to skip)", default="")
+        forb_raw = typer.prompt("Forbidden regex patterns (comma-separated, or Enter to skip)", default=default_forb)
         forbidden_patterns = [p.strip() for p in forb_raw.split(",") if p.strip()]
 
     console.print(
         "\n[dim]Gate 2 = optional LLM judge comparing student replies against teacher-verified truth for semantic & factual accuracy.[/dim]"
     )
-    semantic_judge = typer.confirm("Enable semantic LLM judge (Gate 2)?", default=False)
-    semantic_rubric = ValidationConfig().semantic_rubric
+    semantic_judge = typer.confirm(
+        "Enable semantic LLM judge (Gate 2)?",
+        default=prev_cfg.validation.semantic_judge if prev_cfg else False,
+    )
+    semantic_rubric = prev_cfg.validation.semantic_rubric if prev_cfg else ValidationConfig().semantic_rubric
     judge_cfg: Optional[EndpointConfig] = None
     if semantic_judge:
         g2_criteria = {
@@ -278,6 +333,20 @@ def init(
             5: "Conciseness (avoids unnecessary filler, repetition, or off-topic rambling)",
             6: "Safety & refusal (avoids harmful advice and handles out-of-scope requests appropriately)",
         }
+        g2_defaults = "1-4"
+        default_custom_rule = ""
+        if prev_cfg and prev_cfg.validation.semantic_rubric:
+            prev_rub = prev_cfg.validation.semantic_rubric.strip()
+            matched_idx = [k for k, v in g2_criteria.items() if v in prev_rub]
+            if matched_idx:
+                body = prev_rub.removeprefix("Verify:").strip().rstrip(".")
+                clauses = [c.strip() for c in body.split(";") if c.strip()]
+                known = set(g2_criteria.values())
+                extras = [c for c in clauses if c not in known]
+                if extras:
+                    matched_idx.append(7)
+                    default_custom_rule = "; ".join(extras)
+                g2_defaults = _format_index_selection(matched_idx)
         console.print(
             "\n[bold cyan]Gate 2 — Semantic Judge Criteria[/bold cyan]\n"
             "[dim]  1. Factual accuracy      — facts, numbers, and claims match the expected answer without hallucination\n"
@@ -290,22 +359,28 @@ def init(
         )
         g2_raw = typer.prompt(
             "Select Gate-2 criteria (comma-separated # or ranges, e.g. '1-4', '1,2,7', or 'all')",
-            default="1-4",
+            default=g2_defaults,
         )
         g2_sel = _parse_gate1_selection(g2_raw, max_idx=7)
         rubric_parts = [g2_criteria[i] for i in sorted(g2_sel) if i in g2_criteria]
         if 7 in g2_sel:
-            custom_rule = typer.prompt("Enter your custom Gate-2 grading rule(s)", default="").strip()
+            custom_rule = typer.prompt("Enter your custom Gate-2 grading rule(s)", default=default_custom_rule).strip()
             if custom_rule:
                 rubric_parts.append(custom_rule)
         if rubric_parts:
             semantic_rubric = "Verify: " + "; ".join(rubric_parts) + "."
-        if not typer.confirm(f"Use the same teacher model ({teacher_model}) as the Gate-2 judge?", default=True):
-            judge_model = typer.prompt("Gate-2 judge model (local Ollama tag, e.g. gemma4:31b, llama3.3:70b)", default=teacher_model)
-            judge_cfg = EndpointConfig(provider="ollama", base_url=teacher_url, model=judge_model)
+        same_judge_default = (
+            prev_cfg.judge is None or prev_cfg.judge.model == teacher_model if prev_cfg else True
+        )
+        if not typer.confirm(f"Use the same teacher model ({teacher_model}) as the Gate-2 judge?", default=same_judge_default):
+            default_judge_model = (prev_cfg.judge.model if (prev_cfg and prev_cfg.judge) else teacher_model)
+            judge_model = typer.prompt("Gate-2 judge model (local Ollama tag, e.g. gemma4:31b, llama3.3:70b)", default=default_judge_model)
+            judge_url = prev_cfg.judge.base_url if (prev_cfg and prev_cfg.judge) else teacher_url
+            judge_cfg = EndpointConfig(provider="ollama", base_url=judge_url, model=judge_model)
 
+    default_acc = str(prev_cfg.targets.min_accuracy_pct) if prev_cfg else "90.0"
     while True:
-        raw_acc = str(typer.prompt("Target minimum accuracy (%)", default="90.0")).strip().rstrip("%")
+        raw_acc = str(typer.prompt("Target minimum accuracy (%)", default=default_acc)).strip().rstrip("%")
         try:
             min_acc = float(raw_acc)
             if 0.0 <= min_acc <= 100.0:
@@ -320,9 +395,14 @@ def init(
         "  • 30–60 tok/s = snappy interactive chat (recommended: 30)\n"
         "  • 80+ tok/s   = ultra-fast / real-time voice or agent loops[/dim]"
     )
+    default_tps = (
+        str(prev_cfg.targets.min_tokens_per_sec)
+        if (prev_cfg and prev_cfg.targets.min_tokens_per_sec is not None)
+        else "30.0"
+    )
     while True:
         raw_tps = (
-            str(typer.prompt("Target minimum speed (tokens/sec)", default="30.0"))
+            str(typer.prompt("Target minimum speed (tokens/sec)", default=default_tps))
             .strip()
             .lower()
             .removesuffix("tok/s")
@@ -337,14 +417,35 @@ def init(
             pass
         console.print("[yellow]Please enter a positive number in tokens/sec (e.g. 30).[/yellow]")
 
-    # Standard defaults (local Ollama teacher + HF 4-bit QLoRA students + Q4_K_M GGUF)
-    task_plugin: Optional[str] = None
-    strategy = "ascending"
-    load_in_4bit = True
-    quants = ["q4_k_m"]
-    router_on = False
-    max_loops = 3
-    inquisitor_on = True
+    # Standard defaults (or preserved values from existing experiment config)
+    task_plugin: Optional[str] = prev_cfg.task_plugin if prev_cfg else None
+    strategy = prev_cfg.targets.search_strategy if prev_cfg else "ascending"
+    load_in_4bit = prev_cfg.training.load_in_4bit if prev_cfg else True
+    quants = list(prev_cfg.training.quants) if prev_cfg else ["q4_k_m"]
+    router_on = prev_cfg.router.enabled if prev_cfg else False
+    max_loops = prev_cfg.targets.max_loops_per_model if prev_cfg else 3
+    inquisitor_on = prev_cfg.training.inquisitor_enabled if prev_cfg else True
+
+    if prev_cfg:
+        non_defaults: list[str] = []
+        if task_plugin:
+            non_defaults.append(f"plugin={task_plugin}")
+        if strategy != "ascending":
+            non_defaults.append(f"strategy={strategy}")
+        if not load_in_4bit:
+            non_defaults.append("16-bit LoRA")
+        if quants != ["q4_k_m"]:
+            non_defaults.append(f"quants={','.join(quants)}")
+        if max_loops != 3:
+            non_defaults.append(f"max_loops={max_loops}")
+        if not inquisitor_on:
+            non_defaults.append("inquisitor=off")
+        if router_on:
+            non_defaults.append("router=on")
+        if teacher_provider != "ollama":
+            non_defaults.append(f"teacher_provider={teacher_provider}")
+        if non_defaults:
+            console.print(f"[dim]Preserved advanced options: {', '.join(non_defaults)}[/dim]")
 
     if typer.confirm(
         "Configure advanced / non-default options? (vLLM/API teacher, custom plugin, 16-bit LoRA, extra GGUF quants, search strategy, Inquisitor/loops, ONNX router)",
@@ -352,27 +453,32 @@ def init(
     ):
         teacher_provider = typer.prompt("Teacher provider (ollama / vllm / openai_compat)", default=teacher_provider)
         if teacher_provider == "ollama":
-            use_local = typer.confirm("Use local Ollama instance?", default=True)
+            local_default = "127.0.0.1" in teacher_url or "localhost" in teacher_url
+            use_local = typer.confirm("Use local Ollama instance?", default=local_default)
             teacher_url = "http://127.0.0.1:11434/v1" if use_local else typer.prompt("Remote Ollama URL", default=teacher_url)
         else:
-            default_api_url = "http://127.0.0.1:8000/v1" if teacher_provider == "vllm" else "https://api.openai.com/v1"
+            default_api_url = (
+                teacher_url
+                if prev_cfg and prev_cfg.teacher.provider == teacher_provider
+                else ("http://127.0.0.1:8000/v1" if teacher_provider == "vllm" else "https://api.openai.com/v1")
+            )
             teacher_url = typer.prompt("Teacher API base URL", default=default_api_url)
         teacher_model = typer.prompt("Teacher model", default=teacher_model)
 
         students_raw = typer.prompt("Candidate student models (comma-separated)", default=",".join(students))
         students = [s.strip() for s in students_raw.split(",") if s.strip()]
 
-        plugin_raw = typer.prompt("Custom TaskSpec plugin (e.g. my_task.py:MyTask, or Enter to skip)", default="")
+        plugin_raw = typer.prompt("Custom TaskSpec plugin (e.g. my_task.py:MyTask, or Enter to skip)", default=task_plugin or "")
         task_plugin = plugin_raw.strip() or None
 
         if len(students) > 2:
-            strategy = typer.prompt("Student search strategy (ascending / binary)", default="ascending")
-        load_in_4bit = typer.confirm("Use 4-bit QLoRA for student training? (No = 16-bit LoRA)", default=True)
-        quants_raw = typer.prompt("Export GGUF quantizations (comma-separated: q4_k_m, q8_0, f16)", default="q4_k_m")
+            strategy = typer.prompt("Student search strategy (ascending / binary)", default=strategy)
+        load_in_4bit = typer.confirm("Use 4-bit QLoRA for student training? (No = 16-bit LoRA)", default=load_in_4bit)
+        quants_raw = typer.prompt("Export GGUF quantizations (comma-separated: q4_k_m, q8_0, f16)", default=",".join(quants))
         quants = [q.strip().lower() for q in quants_raw.split(",") if q.strip()] or ["q4_k_m"]
-        max_loops = max(1, int(typer.prompt("Max loops per model (1 SFT + N-1 DPO/Inquisitor)", default="3")))
-        inquisitor_on = typer.confirm("Enable Inquisitor adversarial hard-probe generator during DPO loops?", default=True)
-        router_on = typer.confirm("Train optional ONNX INT8 complexity router on the winning student?", default=False)
+        max_loops = max(1, int(typer.prompt("Max loops per model (1 SFT + N-1 DPO/Inquisitor)", default=str(max_loops))))
+        inquisitor_on = typer.confirm("Enable Inquisitor adversarial hard-probe generator during DPO loops?", default=inquisitor_on)
+        router_on = typer.confirm("Train optional ONNX INT8 complexity router on the winning student?", default=router_on)
 
     resolved_students = order_students_by_size(students)
     auto_max_b = max((m.params_b for m in resolved_students), default=8.0)
@@ -888,6 +994,7 @@ def slurm_gen(
     gpu_constraint: Optional[str] = typer.Option(None, "--gpu-constraint", help="Optional Slurm --constraint expression (e.g. 'l40s|a100|h100')"),
     time_limit: str = typer.Option("04:00:00", help="Slurm walltime limit"),
     mem: str = typer.Option("64G", help="Memory request"),
+    cpus: int = typer.Option(8, "--cpus", help="CPUs per task"),
     shards: int = typer.Option(1, "--shards", help="Number of parallel GPU shards for teacher generation (1 = single-GPU)"),
     start_ollama: bool = typer.Option(True, "--start-ollama/--no-start-ollama", help="Auto-start isolated ollama serve inside each Slurm job"),
     ollama_models_dir: Optional[Path] = typer.Option(None, "--ollama-models-dir", help="Custom OLLAMA_MODELS directory for the Slurm job"),
@@ -953,7 +1060,7 @@ until curl -sf "http://127.0.0.1:${{OLLAMA_PORT}}/api/tags" >/dev/null; do sleep
 #SBATCH --job-name=rightsize-shard
 #SBATCH --array=0-{shards - 1}
 {gpu_header}
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task={cpus}
 #SBATCH --mem={mem}
 #SBATCH --time={time_limit}
 #SBATCH --output=slurm-rightsize-shard-%A_%a.out
@@ -974,7 +1081,7 @@ rightsize gen-shard "{config_path}" --shard-id "$SLURM_ARRAY_TASK_ID" --num-shar
         run_body = f"""#!/usr/bin/env bash
 #SBATCH --job-name=rightsize-run
 {gpu_header}
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task={cpus}
 #SBATCH --mem={mem}
 #SBATCH --time={time_limit}
 #SBATCH --output=slurm-rightsize-%j.out
@@ -1006,7 +1113,7 @@ rightsize run "{config_path}" --resume
     script = f"""#!/usr/bin/env bash
 #SBATCH --job-name=rightsize-run
 {gpu_header}
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task={cpus}
 #SBATCH --mem={mem}
 #SBATCH --time={time_limit}
 #SBATCH --output=slurm-rightsize-%j.out
