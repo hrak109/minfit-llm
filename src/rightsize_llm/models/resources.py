@@ -43,6 +43,7 @@ class ResourceEstimate:
     judge_b: float
     summary_lines: list[str]
     rec_shards: int = 1
+    shard_ram_gb: int = 24
 
 
 def recommend_shards(data_gen_min_single: int, gen_rows: int) -> int:
@@ -195,15 +196,18 @@ def estimate_slurm_resources(
         gen_rows = synth_total
         eval_rows_est = max(20, cfg.data.num_synthetic_eval)
 
-    # Host system RAM (Ollama mmap + HF 16-bit merge + llama.cpp BF16->Q4_K_M + Python headroom)
-    ollama_mmap_gb = 0 if max_local_llm_b == 0 else round(max_local_llm_b * 0.85)
-    merge_gguf_gb = max(12, math.ceil(max_student_b * 7.5))
+    # Host system RAM — Ollama models are evicted (keep_alive=0, OLLAMA_MAX_LOADED_MODELS=1) before
+    # isolated SFT/DPO/GGUF subprocesses, so Ollama and GGUF merge peaks do NOT stack simultaneously.
+    ollama_peak_gb = 0 if max_local_llm_b == 0 else math.ceil(max_local_llm_b * 0.72 + 4)
+    merge_gguf_gb = max(12, math.ceil(max_student_b * 5.0 + 10))
     if not cfg.training.load_in_4bit:
         merge_gguf_gb = math.ceil(merge_gguf_gb * 1.25)
     if any(q.lower() in {"f16", "bf16", "q8_0"} for q in cfg.training.quants):
-        merge_gguf_gb += 8
-    raw_ram = ollama_mmap_gb + merge_gguf_gb + 6
+        merge_gguf_gb += 6
+    headroom_gb = 10 if max_local_llm_b > 0 else 8
+    raw_ram = max(ollama_peak_gb, merge_gguf_gb) + headroom_gb
     min_ram_gb = rec_ram_gb = max(24, int(math.ceil(raw_ram / 8.0) * 8))
+    shard_ram_gb = max(16, int(math.ceil((ollama_peak_gb + 5) / 8.0) * 8)) if ollama_peak_gb > 0 else 16
 
     # CPU cores
     if max_student_b >= 12.0 or max_local_llm_b >= 60.0:
@@ -293,6 +297,7 @@ def estimate_slurm_resources(
         judge_b=judge_b,
         summary_lines=summary_lines,
         rec_shards=rec_shards,
+        shard_ram_gb=shard_ram_gb,
     )
 
 

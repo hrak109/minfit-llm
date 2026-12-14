@@ -74,6 +74,23 @@ class LLMClient:
         except Exception:
             pass
 
+    def unload_all_models(self) -> list[str]:
+        """Query local Ollama /api/ps and evict every currently loaded model from RAM & VRAM."""
+        if not self._is_native_ollama():
+            return []
+        evicted: list[str] = []
+        try:
+            resp = self._client.get(f"{self._ollama_root()}/api/ps", timeout=10.0)
+            if resp.status_code == 200:
+                for entry in resp.json().get("models") or []:
+                    name = str(entry.get("name") or entry.get("model") or "").strip()
+                    if name:
+                        self.unload_model(name)
+                        evicted.append(name)
+        except Exception:
+            pass
+        return evicted
+
     def chat(
         self,
         messages: list[dict[str, str]],

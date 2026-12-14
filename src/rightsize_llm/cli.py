@@ -1006,12 +1006,21 @@ def slurm_gen(
         mem = f"{mem}G"
     teacher_model = "gemma4:31b"
     judge_pull_line = ""
+    shard_mem = mem
     if config_path.exists():
         try:
+            from rightsize_llm.models.resources import estimate_slurm_resources, parse_mem_gb
+
             loaded_cfg = ExperimentConfig.load(config_path)
             teacher_model = loaded_cfg.teacher.model
             if loaded_cfg.judge and loaded_cfg.judge.provider == "ollama" and loaded_cfg.judge.model != teacher_model:
                 judge_pull_line = f'\n"$OLLAMA_BIN" list | grep -q "{loaded_cfg.judge.model}" || "$OLLAMA_BIN" pull "{loaded_cfg.judge.model}"'
+            est_res = estimate_slurm_resources(loaded_cfg, shards=max(1, shards))
+            mem_gb_val = parse_mem_gb(mem)
+            if mem_gb_val is not None:
+                shard_mem = f"{min(int(mem_gb_val), est_res.shard_ram_gb)}G"
+            else:
+                shard_mem = f"{est_res.shard_ram_gb}G"
         except Exception:
             pass
 
@@ -1061,13 +1070,16 @@ until curl -sf "http://127.0.0.1:${{OLLAMA_PORT}}/api/tags" >/dev/null; do sleep
 #SBATCH --array=0-{shards - 1}
 {gpu_header}
 #SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={mem}
+#SBATCH --mem={shard_mem}
 #SBATCH --time={time_limit}
 #SBATCH --output=slurm-rightsize-shard-%A_%a.out
 
 set -euo pipefail
 
 export OLLAMA_NUM_PARALLEL=4
+export OLLAMA_MAX_LOADED_MODELS=1
+export OLLAMA_KEEP_ALIVE=2m
+export OLLAMA_FLASH_ATTENTION=1
 export OLLAMA_KV_CACHE_TYPE=q8_0
 export OLLAMA_CONTEXT_LENGTH=8192
 {ollama_boot}
@@ -1089,8 +1101,9 @@ rightsize gen-shard "{config_path}" --shard-id "$SLURM_ARRAY_TASK_ID" --num-shar
 set -euo pipefail
 
 export OLLAMA_NUM_PARALLEL=4
-export OLLAMA_MAX_LOADED_MODELS=2
-export OLLAMA_KEEP_ALIVE=30m
+export OLLAMA_MAX_LOADED_MODELS=1
+export OLLAMA_KEEP_ALIVE=2m
+export OLLAMA_FLASH_ATTENTION=1
 export OLLAMA_KV_CACHE_TYPE=q8_0
 export OLLAMA_CONTEXT_LENGTH=8192
 {ollama_boot}
@@ -1121,8 +1134,9 @@ rightsize run "{config_path}" --resume
 set -euo pipefail
 
 export OLLAMA_NUM_PARALLEL=4
-export OLLAMA_MAX_LOADED_MODELS=2
-export OLLAMA_KEEP_ALIVE=30m
+export OLLAMA_MAX_LOADED_MODELS=1
+export OLLAMA_KEEP_ALIVE=2m
+export OLLAMA_FLASH_ATTENTION=1
 export OLLAMA_KV_CACHE_TYPE=q8_0
 export OLLAMA_CONTEXT_LENGTH=8192
 {ollama_boot}
@@ -1204,6 +1218,9 @@ def slurm_gen_preview(
 set -euo pipefail
 
 export OLLAMA_NUM_PARALLEL=2
+export OLLAMA_MAX_LOADED_MODELS=1
+export OLLAMA_KEEP_ALIVE=2m
+export OLLAMA_FLASH_ATTENTION=1
 export OLLAMA_KV_CACHE_TYPE=q8_0
 export OLLAMA_CONTEXT_LENGTH=8192
 {cache_line}

@@ -215,13 +215,31 @@ class AdaptiveSizingEngine:
         self._overall_best_pass_rate: float = -1.0
 
     def _free_ollama_vram(self, extra_tag: str | None = None) -> None:
-        """Evict loaded Ollama models from GPU VRAM before PyTorch training or switching models."""
+        """Evict all loaded Ollama models from host RAM & GPU VRAM before PyTorch training or GGUF export."""
+        evicted: list[str] = []
+        seen_roots: set[str] = set()
+        candidates: list[LLMClient] = []
+        for client in (
+            self._teacher_client,
+            self._judge_client,
+            getattr(self.backend, "client", None) if hasattr(self.backend, "client") else None,
+        ):
+            if isinstance(client, LLMClient):
+                root = client._ollama_root()
+                if root not in seen_roots:
+                    seen_roots.add(root)
+                    candidates.append(client)
+        for client in candidates:
+            evicted.extend(client.unload_all_models())
+        # Explicit fallback unloads if /api/ps was unavailable
         if self._teacher_client:
             self._teacher_client.unload_model(self.config.teacher.model)
         if self._judge_client:
             self._judge_client.unload_model(self.config.effective_judge().model)
         if extra_tag and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
             getattr(self.backend, "client").unload_model(extra_tag)
+        if evicted:
+            time.sleep(0.5)
 
     def _evaluate_served_model(self, served_tag: str, eval_rows: list[dict]) -> EvalOutput:
         # Phase 1: Generate all student replies while student stays hot in VRAM (zero model-swapping)

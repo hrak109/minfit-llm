@@ -524,7 +524,7 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
     ):
         tui._dispatch_choice("7", console, cli, state)
 
-    assert int(captured_defaults["mem"].rstrip("G")) >= 64
+    assert int(captured_defaults["mem"].rstrip("G")) >= 48
     assert captured_defaults["time"] != "00:30:00"
     assert state["run_mode"] == "2"
     assert state["slurm_setup_mode"] == "2"
@@ -539,3 +539,5 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
     assert f"#SBATCH --mem={captured_defaults['mem']}" in sb_txt
     assert f"#SBATCH --time={captured_defaults['time']}" in sb_txt
     assert "#SBATCH --cpus-per-task=8" in sb_txt
+    shard_sb_txt = (tmp_path / "run_slurm_shards.sbatch").read_text(encoding="utf-8")
+    assert "#SBATCH --mem=32G" in shard_sb_txt

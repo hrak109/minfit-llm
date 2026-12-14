@@ -197,6 +197,8 @@ def run_sft_training(
                     "seed": train_cfg.seed,
                     "dataset_text_field": "text",
                     "max_length": train_cfg.max_seq_length,
+                    "dataloader_num_workers": 0,
+                    "dataloader_pin_memory": False,
                 },
             ),
             **{tok_kw: txt_tok},
@@ -304,6 +306,8 @@ def run_dpo_training(
                     "seed": train_cfg.seed,
                     "max_length": train_cfg.max_seq_length,
                     "max_prompt_length": train_cfg.max_seq_length // 2,
+                    "dataloader_num_workers": 0,
+                    "dataloader_pin_memory": False,
                 },
             ),
             **{tok_kw: txt_tok},
@@ -423,8 +427,13 @@ def run_in_subprocess(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         req_path = Path(tmp_dir) / "request.json"
         res_path = Path(tmp_dir) / "result.json"
         req_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        worker_env = os.environ.copy()
+        worker_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        worker_env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
+        worker_env.setdefault("TOKENIZERS_PARALLELISM", "false")
         proc = subprocess.run(
             [sys.executable, "-m", "rightsize_llm.train.qlora", action, str(req_path), str(res_path)],
+            env=worker_env,
             check=False,
         )
         if proc.returncode != 0:

@@ -117,7 +117,8 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
         targets=SizingTargets(max_params_b=8.0, max_loops_per_model=3),
     )
     est_med = estimate_slurm_resources(cfg_med)
-    assert est_med.min_ram_gb >= 64
+    assert est_med.min_ram_gb == 48
+    assert est_med.shard_ram_gb == 32
     assert est_med.min_vram_gb >= 24
     assert est_med.cpus_rec == 8
     assert est_med.est_minutes > est_small.est_minutes
@@ -141,7 +142,9 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     )
     est_1sh = estimate_slurm_resources(cfg_big, shards=1)
     est_4sh = estimate_slurm_resources(cfg_big, shards=4)
-    assert est_1sh.min_ram_gb >= 96
+    assert est_1sh.min_ram_gb >= 64
+    assert est_1sh.min_ram_gb > est_med.min_ram_gb
+    assert est_1sh.shard_ram_gb >= 56
     assert est_1sh.cpus_rec == 12
     assert est_4sh.data_gen_min < est_1sh.data_gen_min
 
@@ -155,3 +158,53 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     est_api = estimate_slurm_resources(cfg_api)
     assert est_api.teacher_b == 0.0
     assert est_api.min_ram_gb < est_med.min_ram_gb
+
+
+def test_ollama_unload_all_models_evicts_every_loaded_model():
+    from unittest.mock import MagicMock
+    from rightsize_llm.config import EndpointConfig
+    from rightsize_llm.llm.client import LLMClient
+
+    client = LLMClient(EndpointConfig(provider="ollama", model="gemma4:31b"))
+    mock_get_resp = MagicMock(status_code=200)
+    mock_get_resp.json.return_value = {"models": [{"name": "gemma4:31b"}, {"name": "exp-e2b-l0"}]}
+    posted: list[dict] = []
+    client._client.get = MagicMock(return_value=mock_get_resp)
+    client._client.post = MagicMock(side_effect=lambda url, json=None, timeout=None: posted.append(json))
+
+    evicted = client.unload_all_models()
+    assert evicted == ["gemma4:31b", "exp-e2b-l0"]
+    assert posted == [
+        {"model": "gemma4:31b", "keep_alive": 0},
+        {"model": "exp-e2b-l0", "keep_alive": 0},
+    ]
+    client.close()
+
+
+def test_slurm_gen_uses_lighter_shard_mem_and_single_model_eviction(tmp_path: Path):
+    from rightsize_llm import cli
+    from rightsize_llm.config import DataConfig, EndpointConfig, ExperimentConfig
+
+    cfg_p = tmp_path / "experiment.yaml"
+    cfg = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
+        students=["llama3.2-1b", "gemma4-e2b", "gemma4-e4b"],
+        data=DataConfig(mode="system_prompts", train_path=str(tmp_path / "sp.jsonl")),
+    )
+    cfg.save(cfg_p)
+
+    out_run = tmp_path / "run_slurm.sbatch"
+    cli.slurm_gen(config_path=cfg_p, out=out_run, gpu="l40s:1", mem="48G", shards=2)
+
+    shard_txt = (tmp_path / "run_slurm_shards.sbatch").read_text(encoding="utf-8")
+    run_txt = out_run.read_text(encoding="utf-8")
+
+    assert "#SBATCH --mem=32G" in shard_txt
+    assert "OLLAMA_MAX_LOADED_MODELS=1" in shard_txt
+    assert "OLLAMA_KEEP_ALIVE=2m" in shard_txt
+    assert "OLLAMA_FLASH_ATTENTION=1" in shard_txt
+
+    assert "#SBATCH --mem=48G" in run_txt
+    assert "OLLAMA_MAX_LOADED_MODELS=1" in run_txt
+    assert "OLLAMA_KEEP_ALIVE=2m" in run_txt
+    assert "OLLAMA_FLASH_ATTENTION=1" in run_txt
