@@ -75,22 +75,20 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     ref.write_text("food,kcal\nbanana,105\n", encoding="utf-8")
 
     state: dict[str, str] = {"teacher": "gemma4:31b", "students": "llama3.2-1b,gemma4-e2b", "max_params_b": "4.5"}
-    console = Console(record=True)
+    console = Console(record=True, width=160)
 
     # Sequence of prompts for Step 4:
-    # 1. Optional dataset description
-    # 2. Dataset type = "1" (Prompt:Response)
-    # 3. Source = "1" (existing file)
-    # 4. Path to dataset file
-    # 5. Small dataset (<300) action = "3" (continue as-is)
-    # 6. Confirm: optional teacher spot-check = False
-    # 7. Confirm: attach reference knowledge addon = True
-    # 8. Path to reference file
-    # 9. Reference usage note
-    # 10. Confirm validated dataset = True
+    # 1. Dataset type = "1" (Prompt:Response)
+    # 2. Source = "1" (existing file)
+    # 3. Path to dataset file
+    # 4. Small dataset (<300) action = "3" (continue as-is)
+    # 5. Confirm: optional teacher spot-check = False
+    # 6. Confirm: attach reference knowledge addon = True
+    # 7. Path to reference file
+    # 8. Reference usage note
+    # 9. Confirm validated dataset = True
     prompt_answers = iter(
         [
-            "Multi-role JSON assistant",
             "1",
             "1",
             str(ds),
@@ -109,7 +107,6 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
 
     assert state["dataset_confirmed"] == "yes"
     assert state["dataset_file_path"] == str(ds)
-    assert state["dataset_goal"] == "Multi-role JSON assistant"
     spec = json.loads((tmp_path / "dataset_spec.json").read_text(encoding="utf-8"))
     assert spec["mode"] == "direct_dataset"
     assert spec["has_per_sample_system"] is True
@@ -245,10 +242,10 @@ def test_e2e_tui_step4_domain_knowledge_preview_and_review(tmp_path: Path, monke
     doc.write_text("# Policy\nAll returns are accepted within 30 days with a receipt.\n", encoding="utf-8")
 
     state: dict[str, str] = {"teacher": "gemma4:31b"}
-    console = Console(record=True)
+    console = Console(record=True, width=160)
 
     # First pass: configure domain knowledge + choose option 2 (show preview command, no sbatch)
-    prompts_1 = iter(["", "2", str(doc), "Generate policy Q&A", "2"])
+    prompts_1 = iter(["2", str(doc), "Generate policy Q&A", "2"])
     confirms_1 = iter([False, False])  # no ref addon, no sbatch template
     ints_1 = iter([400])
     with (
@@ -286,6 +283,18 @@ def test_e2e_tui_step4_domain_knowledge_preview_and_review(tmp_path: Path, monke
 
     assert state.get("dataset_confirmed") == "yes"
     assert "dataset_preview_pending" not in state
+
+
+def test_prompt_path_rejects_unset_env_var(tmp_path: Path, monkeypatch):
+    """_prompt_path rejects unset $VAR tokens and accepts a valid path on retry."""
+    monkeypatch.delenv("UNSET_SCRATCH_TEST_VAR", raising=False)
+    console = Console(record=True, width=160)
+    answers = iter(["$UNSET_SCRATCH_TEST_VAR/ollama", str(tmp_path / "ollama")])
+    with patch.object(tui.Prompt, "ask", side_effect=lambda *a, **kw: next(answers)):
+        raw, resolved = tui._prompt_path(console, "Install path")
+    assert raw == str(tmp_path / "ollama")
+    assert resolved == tmp_path / "ollama"
+    assert "not set in your shell" in console.export_text()
 
 
 def test_expand_path_and_mid_model_adapter_reuse(tmp_path: Path, monkeypatch):

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Iterator
@@ -110,6 +111,34 @@ def _save_tui_state(state: dict[str, str]) -> None:
         p.write_text(json.dumps(safe, indent=2) + "\n", encoding="utf-8")
     except Exception:
         pass
+
+
+_UNEXPANDED_ENV_RE = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?")
+
+
+def _prompt_path(
+    console: Console,
+    prompt_text: str,
+    default: str = "",
+    allow_blank: bool = False,
+) -> tuple[str, Path | None]:
+    """Prompt for a filesystem path, rejecting unset $VAR tokens so we never create literal '$VAR' folders."""
+    while True:
+        raw = Prompt.ask(prompt_text, default=default).strip()
+        if not raw:
+            if allow_blank:
+                return "", None
+            console.print("[yellow]Please enter a path (or 'q' to cancel).[/yellow]")
+            continue
+        expanded = os.path.expandvars(raw)
+        unset = _UNEXPANDED_ENV_RE.findall(expanded)
+        if unset:
+            console.print(
+                f"[bold yellow]Warning:[/bold yellow] Environment variable(s) [cyan]{', '.join(unset)}[/cyan] "
+                "are not set in your shell — enter an explicit path (e.g. ~/scratch/...) instead."
+            )
+            continue
+        return raw, Path(expanded).expanduser()
 
 
 def _detect_local_gpu_vram() -> tuple[str, float] | None:
@@ -245,15 +274,6 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
         "answer_field": "answer",
     }
 
-    # Optional upfront dataset description & role
-    ds_ctx = Prompt.ask(
-        "Optional: Describe what this dataset is for & the model's role (helps the teacher parse/generate/validate; Enter to skip)",
-        default=state.get("dataset_goal", ""),
-    ).strip()
-    if ds_ctx:
-        spec["goal_description"] = ds_ctx
-        state["dataset_goal"] = ds_ctx
-
     console.print(
         "\n[dim]Choose your dataset type:\n"
         "  1. Prompt : Response dataset  (upload existing file OR generate new with teacher)\n"
@@ -277,15 +297,13 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
 
         if src == "1":
             while True:
-                raw_p = Prompt.ask(
+                raw_p, ds_path = _prompt_path(
+                    console,
                     "Path to your dataset file (e.g. ./data/train.jsonl or ~/datasets/train.jsonl)",
                     default=state.get("dataset_file_path", ""),
-                ).strip()
-                if not raw_p:
-                    console.print("[yellow]Please enter a file path (or 'q' to cancel).[/yellow]")
-                    continue
+                )
+                assert ds_path is not None
                 state["dataset_file_path"] = raw_p
-                ds_path = Path(os.path.expandvars(raw_p)).expanduser()
                 rep = validate_dataset_file(ds_path, require_answers=True, small_threshold=SMALL_DATASET_THRESHOLD)
                 if not rep.ok:
                     console.print(f"[bold red]Strict format check found issues in {ds_path.name}:[/bold red]")
@@ -380,8 +398,8 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                 spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
             elif gen_src == "2":
                 while True:
-                    raw_p = Prompt.ask("Path to raw prompts file (.txt / .jsonl / .json / .csv)")
-                    p_path = Path(os.path.expandvars(raw_p)).expanduser()
+                    _, p_path = _prompt_path(console, "Path to raw prompts file (.txt / .jsonl / .json / .csv)")
+                    assert p_path is not None
                     rep = validate_dataset_file(p_path, require_answers=False, small_threshold=SMALL_DATASET_THRESHOLD)
                     if not rep.ok:
                         console.print(f"[bold red]Invalid prompts file:[/bold red] {'; '.join(rep.errors[:5])}")
@@ -399,8 +417,8 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                 use_file = Confirm.ask("Load example pairs from a file? (No = type 1-3 examples here)", default=False)
                 if use_file:
                     while True:
-                        raw_p = Prompt.ask("Path to example pairs file (.jsonl / .json / .csv)")
-                        f_path = Path(os.path.expandvars(raw_p)).expanduser()
+                        _, f_path = _prompt_path(console, "Path to example pairs file (.jsonl / .json / .csv)")
+                        assert f_path is not None
                         rep = validate_dataset_file(f_path, require_answers=True, small_threshold=1)
                         if not rep.ok:
                             console.print(f"[bold red]Invalid example file:[/bold red] {'; '.join(rep.errors[:5])}")
@@ -443,15 +461,13 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
             "You'll review a 10-example preview batch first to confirm the format."
         )
         while True:
-            raw_p = Prompt.ask(
+            raw_p, ctx_path = _prompt_path(
+                console,
                 "Path to domain knowledge file (e.g. ./docs/guide.pdf or ~/docs/manual.md)",
                 default=state.get("dataset_context_path", ""),
-            ).strip()
-            if not raw_p:
-                console.print("[yellow]Please enter a file or folder path (or 'q' to cancel).[/yellow]")
-                continue
+            )
+            assert ctx_path is not None
             state["dataset_context_path"] = raw_p
-            ctx_path = Path(os.path.expandvars(raw_p)).expanduser()
             doc_rep = load_domain_knowledge(ctx_path)
             if not doc_rep.ok:
                 console.print("[bold red]Could not load domain knowledge:[/bold red]")
@@ -487,14 +503,15 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
         default=False,
     ):
         while True:
-            raw_ref = Prompt.ask(
+            raw_ref, ref_p = _prompt_path(
+                console,
                 "Path to reference knowledge file (e.g. ./data/calories.csv or ~/refs/policy.md; Enter to skip)",
                 default=state.get("dataset_ref_path", ""),
-            ).strip()
-            if not raw_ref:
+                allow_blank=True,
+            )
+            if not raw_ref or ref_p is None:
                 console.print("[dim]Skipped reference knowledge addon.[/dim]")
                 break
-            ref_p = Path(os.path.expandvars(raw_ref)).expanduser()
             ref_rep = load_domain_knowledge(ref_p)
             if not ref_rep.ok:
                 console.print(f"[red]Could not load reference addon:[/red] {'; '.join(ref_rep.errors[:5])}")
@@ -603,23 +620,26 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
     if choice == "1":
         from rightsize_llm.models.registry import list_models, recommend_teacher_for_vram
 
-        dir_raw = Prompt.ask(
+        _, install_path = _prompt_path(
+            console,
             "Where to install Ollama? (press Enter for default ~/.local/ollama)",
             default="",
+            allow_blank=True,
         )
-        install_path = Path(os.path.expandvars(dir_raw)).expanduser() if dir_raw.strip() else None
         cli.setup_ollama(install_dir=install_path, pull=None, models_dir=None)
         state["ollama_ok"] = "ready"
         console.print()
 
         current_om = os.environ.get("OLLAMA_MODELS", "")
         om_label = current_om if current_om else "default ~/.ollama/models"
-        models_dir_raw = Prompt.ask(
+        models_dir_raw, om_path = _prompt_path(
+            console,
             f"Ollama models directory (press Enter for {om_label}, or type a custom path)",
             default=current_om,
+            allow_blank=True,
         )
-        if models_dir_raw.strip():
-            resolved_om = Path(os.path.expandvars(models_dir_raw)).expanduser().resolve()
+        if models_dir_raw and om_path is not None:
+            resolved_om = om_path.resolve()
             resolved_om.mkdir(parents=True, exist_ok=True)
             os.environ["OLLAMA_MODELS"] = str(resolved_om)
             state["ollama_models"] = str(resolved_om)
@@ -627,12 +647,14 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
 
         current_hf = os.environ.get("HF_HOME", "")
         hf_label = current_hf if current_hf else "default ~/.cache/huggingface"
-        hf_dir_raw = Prompt.ask(
+        hf_dir_raw, hf_path = _prompt_path(
+            console,
             f"HuggingFace cache directory (press Enter for {hf_label}, or type a custom path)",
             default=current_hf,
+            allow_blank=True,
         )
-        if hf_dir_raw.strip():
-            resolved_hf = Path(os.path.expandvars(hf_dir_raw)).expanduser().resolve()
+        if hf_dir_raw and hf_path is not None:
+            resolved_hf = hf_path.resolve()
             resolved_hf.mkdir(parents=True, exist_ok=True)
             os.environ["HF_HOME"] = str(resolved_hf)
             state["hf_home"] = str(resolved_hf)
