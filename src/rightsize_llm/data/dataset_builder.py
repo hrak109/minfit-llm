@@ -242,15 +242,65 @@ def _generate_system_prompts_samples(
             key = (sp_eff[:120], item["prompt"].strip().lower())
             if key in seen_keys:
                 continue
+            teacher_sys = str(item.get("teacher_system") or "").strip()
+            meta = {"teacher_system_prompt": teacher_sys} if (teacher_sys and teacher_sys != sp_eff) else {}
             sample = TaskSample(
                 prompt=item["prompt"],
                 answer=item["response"],
                 category=item.get("category", "general"),
+                metadata=meta,
                 system_prompt=sp_eff,
             )
             if sample.answer and task.validate_deterministic(sample.answer, sample).ok:
                 seen_keys.add(key)
                 generated.append(sample)
+                added += 1
+        if added == 0:
+            zero_streak += 1
+            if zero_streak >= 2:
+                break
+        else:
+            zero_streak = 0
+    return generated
+
+
+def _generate_domain_knowledge_samples(
+    chunks: list[dict[str, str]],
+    config: ExperimentConfig,
+    task: TaskSpec,
+    teacher_fn: Callable[[list[dict[str, str]]], str],
+    target_count: int,
+    rng: random.Random,
+    ref_chunks: list[dict[str, str]],
+) -> list[TaskSample]:
+    """Generate unique, deterministically valid TaskSamples from domain chunks across multiple rounds."""
+    generated: list[TaskSample] = []
+    seen_prompts: set[str] = set()
+    pool = list(chunks)
+    batch_sz = 15
+    max_rounds = max(5, (target_count // batch_sz + 1) * 3)
+    zero_streak = 0
+    for _ in range(max_rounds):
+        if len(generated) >= target_count:
+            break
+        rng.shuffle(pool)
+        n_req = min(batch_sz, target_count - len(generated))
+        raw_pairs = generate_domain_knowledge_batch(
+            pool[: max(3, n_req)],
+            instructions=config.data.goal_description,
+            system_prompt=config.system_prompt,
+            teacher_fn=teacher_fn,
+            count=n_req,
+            reference_chunks=ref_chunks,
+            reference_note=config.data.reference_knowledge_note,
+        )
+        added = 0
+        for item in raw_pairs:
+            p_key = item["prompt"].strip().lower()
+            ex = TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "general"))
+            if p_key not in seen_prompts and ex.answer and task.validate_deterministic(ex.answer, ex).ok:
+                seen_prompts.add(p_key)
+                generated.append(ex)
                 added += 1
         if added == 0:
             zero_streak += 1
@@ -402,34 +452,15 @@ def build_or_load_dataset(
         if not doc_rep.ok:
             raise ValueError("; ".join(doc_rep.errors))
         total_needed = dcfg.num_synthetic_train + dcfg.num_synthetic_eval
-        generated: list[TaskSample] = []
-        seen_prompts: set[str] = set()
-        batch_sz = 15
-        max_rounds = max(5, (total_needed // batch_sz + 1) * 3)
-        chunks = list(doc_rep.chunks)
-        for rnd in range(max_rounds):
-            if len(generated) >= total_needed:
-                break
-            rng.shuffle(chunks)
-            n_req = min(batch_sz, total_needed - len(generated))
-            raw_pairs = generate_domain_knowledge_batch(
-                chunks[: max(3, n_req)],
-                instructions=dcfg.goal_description,
-                system_prompt=config.system_prompt,
-                teacher_fn=teacher_fn,
-                count=n_req,
-                reference_chunks=ref_chunks,
-                reference_note=ref_note,
-            )
-            added = 0
-            for item in raw_pairs:
-                ex = TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "general"))
-                if ex.prompt not in seen_prompts and ex.answer and task.validate_deterministic(ex.answer, ex).ok:
-                    seen_prompts.add(ex.prompt)
-                    generated.append(ex)
-                    added += 1
-            if added == 0 and rnd >= 2:
-                break
+        generated = _generate_domain_knowledge_samples(
+            chunks=doc_rep.chunks,
+            config=config,
+            task=task,
+            teacher_fn=teacher_fn,
+            target_count=total_needed,
+            rng=rng,
+            ref_chunks=ref_chunks,
+        )
         rng.shuffle(generated)
         n_eval = min(dcfg.num_synthetic_eval, max(1, int(len(generated) * dcfg.eval_split_ratio)))
         raw_eval = generated[:n_eval]
@@ -635,23 +666,18 @@ def generate_dataset_shard(
         )
         total = dcfg.num_synthetic_train + dcfg.num_synthetic_eval
         target_for_shard = (total + num_shards - 1) // num_shards
-        raw_pairs = generate_domain_knowledge_batch(
-            shard_chunks,
-            instructions=dcfg.goal_description,
-            system_prompt=config.system_prompt,
+        samples = _generate_domain_knowledge_samples(
+            chunks=shard_chunks,
+            config=config,
+            task=task,
             teacher_fn=teacher_fn,
-            count=target_for_shard,
-            reference_chunks=ref_chunks,
-            reference_note=dcfg.reference_knowledge_note,
+            target_count=target_for_shard,
+            rng=random.Random(dcfg.seed + shard_id * 997),
+            ref_chunks=ref_chunks,
         )
-        samples = [
-            TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "general"))
-            for item in raw_pairs
-            if item.get("prompt") and item.get("response") and task.validate_deterministic(item["response"], TaskSample(prompt=item["prompt"], answer=item["response"])).ok
-        ]
     else:
         raise ValueError(
-            f"Sharded teacher generation applies to 'goal_description', 'prompts_only', or 'domain_knowledge' (got '{dcfg.mode}')."
+            f"Sharded teacher generation applies to 'goal_description', 'system_prompts', 'prompts_only', or 'domain_knowledge' (got '{dcfg.mode}')."
         )
 
     with shard_path.open("w", encoding="utf-8") as f:
@@ -685,7 +711,7 @@ def merge_dataset_shards(
     if not shard_files:
         raise FileNotFoundError(f"No shard files found in {shards_dir}")
 
-    seen_prompts: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
     all_samples: list[TaskSample] = []
     for sf in shard_files:
         for line in sf.read_text(encoding="utf-8").splitlines():
@@ -694,9 +720,11 @@ def merge_dataset_shards(
             rec = json.loads(line)
             p_txt = str(rec.get("prompt", "")).strip()
             ans = rec.get("answer")
-            if not p_txt or not ans or p_txt in seen_prompts:
+            sys_txt = str(rec.get("system_prompt") or "")
+            dedup_key = (sys_txt[:120], p_txt.lower())
+            if not p_txt or not ans or dedup_key in seen_keys:
                 continue
-            seen_prompts.add(p_txt)
+            seen_keys.add(dedup_key)
             all_samples.append(
                 TaskSample(
                     prompt=p_txt,

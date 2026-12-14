@@ -755,6 +755,8 @@ def inspect(
         )
         console.print(f"  [bold]IN :[/bold] {escape(str(r.get('prompt', '')))}")
         console.print(f"  [bold]OUT:[/bold] {escape(str(r.get('reply', '')).strip())}")
+        if not r.get("passed") and r.get("expected"):
+            console.print(f"  [dim]EXP:[/dim] {escape(str(r.get('expected', '')).strip())}")
         if not r.get("passed") and r.get("errors"):
             err_str = ", ".join(str(e) for e in r["errors"])
             console.print(f"  [red]ERR:[/red] {escape(err_str)}")

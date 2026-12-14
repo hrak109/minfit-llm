@@ -104,7 +104,7 @@ class TaskSpec:
         return retrieve_reference_context(sample.prompt, self._ref_chunks)
 
     def build_teacher_messages(self, sample: TaskSample) -> list[dict[str, str]]:
-        base_sys = (sample.system_prompt or self.config.system_prompt).strip()
+        base_sys = str(sample.metadata.get("teacher_system_prompt") or sample.system_prompt or self.config.system_prompt).strip()
         sys_parts = [base_sys]
         if self.config.data.goal_description.strip():
             sys_parts.append(f"DATASET ROLE & CONTEXT:\n{self.config.data.goal_description.strip()}")

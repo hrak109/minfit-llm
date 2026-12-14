@@ -392,3 +392,135 @@ def test_final_candidate_runs_dpo_instead_of_early_escalate(tmp_path: Path):
     assert summary["history"][0]["model_key"] == "qwen2.5-0.5b"
     assert summary["history"][0]["decision"] == "early_escalate_too_far"
     assert any(h["model_key"] == "qwen2.5-1.5b" and h["loop"] == 1 and h["decision"] == "SLA_MET" for h in summary["history"])
+
+
+def test_inquisitor_truncation_recovery_and_teacher_system_prompt_preservation():
+    from rightsize_llm.engine.inquisitor import _parse_probe_specs, generate_inquisitor_probes
+    from rightsize_llm.task import TaskSpec
+
+    # 1. Truncated JSON array still recovers all completed probe objects before cutoff
+    truncated = (
+        '[{"prompt": "Edge case #1", "category": "cal", "target_error": "json"}, '
+        '{"prompt": "Edge case #2", "category": "cal", "target_error": "tone"}, '
+        '{"prompt": "Cut off in the mid'
+    )
+    recovered = _parse_probe_specs(truncated)
+    assert len(recovered) == 2
+    assert recovered[1]["prompt"] == "Edge case #2"
+
+    # 2. Inquisitor uses teacher_system_prompt from train meta for teacher_fn while keeping compact prompt for student
+    cfg = ExperimentConfig(name="inq-ctx-distill")
+    task = TaskSpec(cfg)
+    train_rows = [
+        {
+            "messages": [
+                {"role": "system", "content": "COMPACT_STUDENT_PROMPT"},
+                {"role": "user", "content": "Train prompt 1"},
+                {"role": "assistant", "content": "Train reply 1"},
+            ],
+            "meta": {"category": "ops", "prompt": "Train prompt 1", "teacher_system_prompt": "FULL_RICH_TEACHER_PROMPT"},
+        }
+    ]
+    eval_rows = [
+        {
+            "prompt": "Eval prompt 1",
+            "category": "ops",
+            "student_messages": [{"role": "system", "content": "COMPACT_STUDENT_PROMPT"}, {"role": "user", "content": "Eval prompt 1"}],
+        }
+    ]
+    seen_solve_sys: list[str] = []
+
+    def fake_teacher(msgs: list[dict[str, str]]) -> str:
+        if "adversarial QA red-teamer" in msgs[0]["content"]:
+            return json.dumps([{"prompt": "Fresh stress probe #1", "category": "ops", "target_error": "err"}])
+        seen_solve_sys.append(msgs[0]["content"])
+        return "Ideal rich teacher answer"
+
+    probes = generate_inquisitor_probes(
+        task=task,
+        teacher_fn=fake_teacher,
+        error_breakdown={"err": 3},
+        sample_failures=[],
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+        num_probes=20,
+        workers=1,
+    )
+    assert probes
+    assert any("FULL_RICH_TEACHER_PROMPT" in s for s in seen_solve_sys)
+    assert probes[0].messages[0]["content"] == "COMPACT_STUDENT_PROMPT"
+
+
+def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: Path):
+    from unittest.mock import MagicMock
+    from rightsize_llm.config import EndpointConfig, TrainingConfig
+    from rightsize_llm.llm.client import LLMClient
+    from rightsize_llm.models.registry import ModelSpec
+
+    # 1. Exact Ollama eval_count / eval_duration telemetry in LLMClient.chat
+    client = LLMClient(EndpointConfig(provider="ollama", model="gemma4:e2b"))
+    mock_post_resp = MagicMock(status_code=200)
+    mock_post_resp.json.return_value = {
+        "message": {"content": "hello world"},
+        "prompt_eval_count": 10,
+        "eval_count": 50,
+        "eval_duration": 500_000_000,  # 0.5s -> 100.0 tok/s
+    }
+    mock_post_resp.raise_for_status = MagicMock()
+    client._client.post = MagicMock(return_value=mock_post_resp)
+    res = client.chat([{"role": "user", "content": "hi"}])
+    assert res.tokens_per_sec == 100.0
+    client.close()
+
+    # 2. Warmup called before eval, exact tok/s & expected saved, and losing/superseded tags pruned
+    class _DetailedMockBackend(_MockBackend):
+        def __init__(self, acc_schedule, latency_by_model):
+            super().__init__(acc_schedule, latency_by_model)
+            self.warmups: list[str] = []
+            self.cleaned_tags: list[str] = []
+
+        def warmup_model(self, tag: str) -> None:
+            self.warmups.append(tag)
+
+        def generate_reply_detailed(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float, float | None]:
+            txt, lat = self.generate_reply(served_tag, messages)
+            return txt, lat, 88.5
+
+        def cleanup_tag(self, tag: str) -> None:
+            self.cleaned_tags.append(tag)
+
+    data_path = _make_sample_dataset(tmp_path, n=20)
+    cfg = ExperimentConfig(
+        name="prune-test",
+        output_dir=str(tmp_path / "run_prune"),
+        students=["qwen2.5-0.5b", "qwen2.5-1.5b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+        training=TrainingConfig(inquisitor_enabled=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=2000.0,
+            max_params_b=4.0,
+            max_loops_per_model=2,
+            early_escalate_gap_pct=50.0,
+            preflight_latency_check=False,
+        ),
+        workers=1,
+    )
+    backend = _DetailedMockBackend(
+        acc_schedule={
+            ("qwen2.5-0.5b", 0): 0.7,
+            ("qwen2.5-0.5b", 1): 0.8,  # beats l0 -> prunes l0, loses to 1.5b -> pruned later
+            ("qwen2.5-1.5b", 0): 1.0,  # winner!
+        },
+        latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 300.0},
+    )
+    summary = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "", judge_fn=lambda _: "", progress_cb=lambda _: None).run()
+    assert summary["winner_model"] == "qwen2.5-1.5b"
+    assert summary["history"][0]["avg_tokens_per_sec"] == 88.5
+    assert "prune-test-qwen2.5-0.5b-l0" in backend.warmups
+    assert "prune-test-qwen2.5-0.5b-l0" in backend.cleaned_tags
+    assert "prune-test-qwen2.5-0.5b-l1" in backend.cleaned_tags
+    assert "prune-test-qwen2.5-1.5b-l0" not in backend.cleaned_tags
+    first_eval = json.loads((tmp_path / "run_prune" / "eval_outputs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert "expected" in first_eval and "ok" in first_eval["expected"]

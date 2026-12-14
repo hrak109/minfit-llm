@@ -110,6 +110,15 @@ class LocalQLoRABackend:
         self.config = config
         self.client = LLMClient(config.student_inference)
 
+    def warmup_model(self, tag: str) -> None:
+        """Load model weights into GPU/RAM once untimed so cold-start load doesn't skew latency or tok/s."""
+        if not tag or self.config.student_inference.provider != "ollama":
+            return
+        try:
+            self.client.chat([{"role": "user", "content": "hi"}], model=tag, max_tokens=1, temperature=0.0)
+        except Exception:
+            pass
+
     def preflight_check(self, spec: ModelSpec, eval_rows: list[dict]) -> tuple[bool, float, str]:
         if self.config.targets.max_weights_gb and spec.est_q4_size_gb > self.config.targets.max_weights_gb:
             return False, 0.0, f"est_weights_{spec.est_q4_size_gb}gb_exceeds_{self.config.targets.max_weights_gb}gb"
@@ -117,6 +126,7 @@ class LocalQLoRABackend:
             return True, 0.0, "ok"
         if self.config.student_inference.provider != "ollama":
             return True, 0.0, "ok"
+        self.warmup_model(spec.ollama_tag)
         # Quick 5-sample latency probe if base tag is already present in Ollama
         lats: list[float] = []
         for row in eval_rows[:5]:
@@ -189,6 +199,18 @@ class LocalQLoRABackend:
         res = self.client.chat(messages, model=served_tag, temperature=0.1)
         return res.text, res.latency_ms
 
+    def generate_reply_detailed(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float, float | None]:
+        """Return (reply_text, latency_ms, exact_tokens_per_sec) using engine telemetry when available."""
+        res = self.client.chat(messages, model=served_tag, temperature=0.1)
+        return res.text, res.latency_ms, res.tokens_per_sec
+
+    def cleanup_tag(self, tag: str) -> None:
+        """Evict and delete a superseded temporary Ollama tag to save scratch disk space."""
+        if not tag or self.config.student_inference.provider != "ollama":
+            return
+        self.client.unload_model(tag)
+        self.client.delete_model(tag)
+
 
 class AdaptiveSizingEngine:
     """Orchestrates dataset prep, iterative SFT/DPO sizing, verification, reporting, and optional routing."""
@@ -242,17 +264,25 @@ class AdaptiveSizingEngine:
             time.sleep(0.5)
 
     def _evaluate_served_model(self, served_tag: str, eval_rows: list[dict]) -> EvalOutput:
-        # Phase 1: Generate all student replies while student stays hot in VRAM (zero model-swapping)
-        def _gen_one(idx: int, row: dict) -> tuple[int, str, float]:
-            reply, lat_ms = self.backend.generate_reply(served_tag, row["student_messages"])
-            return idx, reply, lat_ms
+        # Warm up model weights before timing Phase 1 so disk-to-VRAM cold load doesn't distort P95/tok/s
+        if hasattr(self.backend, "warmup_model"):
+            self.backend.warmup_model(served_tag)
 
-        replies_by_idx: dict[int, tuple[str, float]] = {}
+        # Phase 1: Generate all student replies while student stays hot in VRAM (zero model-swapping)
+        def _gen_one(idx: int, row: dict) -> tuple[int, str, float, float | None]:
+            if hasattr(self.backend, "generate_reply_detailed"):
+                reply, lat_ms, tps = self.backend.generate_reply_detailed(served_tag, row["student_messages"])
+            else:
+                reply, lat_ms = self.backend.generate_reply(served_tag, row["student_messages"])
+                tps = None
+            return idx, reply, lat_ms, tps
+
+        replies_by_idx: dict[int, tuple[str, float, float | None]] = {}
         with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
             futs = [pool.submit(_gen_one, idx, r) for idx, r in enumerate(eval_rows)]
             for fut in as_completed(futs):
-                idx, reply, lat_ms = fut.result()
-                replies_by_idx[idx] = (reply, lat_ms)
+                idx, reply, lat_ms, tps = fut.result()
+                replies_by_idx[idx] = (reply, lat_ms, tps)
 
         # Free student VRAM and give Ollama a moment to reclaim GPU before loading Gate-2 judge
         if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
@@ -271,7 +301,7 @@ class AdaptiveSizingEngine:
                 metadata=row.get("metadata") or {},
                 system_prompt=sys_p,
             )
-            reply, lat_ms = replies_by_idx[idx]
+            reply, lat_ms, tps = replies_by_idx[idx]
             verdict = evaluate_two_gate(
                 self.task,
                 sample,
@@ -281,9 +311,11 @@ class AdaptiveSizingEngine:
             )
             return idx, {
                 "prompt": sample.prompt,
+                "expected": sample.answer or "",
                 "category": sample.category,
                 "reply": reply,
                 "latency_ms": lat_ms,
+                "tokens_per_sec": tps,
                 "passed": verdict.passed,
                 "gate1_ok": verdict.gate1_ok,
                 "gate2_ok": verdict.gate2_ok,
@@ -306,7 +338,9 @@ class AdaptiveSizingEngine:
         g2_pct = round(100.0 * sum(1 for r in ordered if r["gate2_ok"]) / max(len(ordered), 1), 2)
         lats = latency_summary([r["latency_ms"] for r in ordered])
         tps_vals = [
-            max(1.0, len(str(r.get("reply", "")).strip()) / 4.0) / max(float(r["latency_ms"]) / 1000.0, 0.001)
+            float(r["tokens_per_sec"])
+            if (r.get("tokens_per_sec") is not None and float(r["tokens_per_sec"]) > 0)
+            else max(1.0, len(str(r.get("reply", "")).strip()) / 4.0) / max(float(r["latency_ms"]) / 1000.0, 0.001)
             for r in ordered
         ]
         avg_tps = round(sum(tps_vals) / max(len(tps_vals), 1), 1)
@@ -715,9 +749,14 @@ class AdaptiveSizingEngine:
             )
 
             if best_rec is None or ev.pass_rate_pct >= best_rec.pass_rate_pct:
+                prev_best_tag = best_tag
                 best_rec = rec
                 best_tag = served_tag
                 best_outcomes = ev.outcomes
+                if prev_best_tag and prev_best_tag != served_tag and hasattr(self.backend, "cleanup_tag"):
+                    self.backend.cleanup_tag(prev_best_tag)
+            elif served_tag != best_tag and hasattr(self.backend, "cleanup_tag"):
+                self.backend.cleanup_tag(served_tag)
 
             if ev.pass_rate_pct >= self._overall_best_pass_rate:
                 self._overall_best_pass_rate = ev.pass_rate_pct
@@ -851,6 +890,12 @@ class AdaptiveSizingEngine:
         overall_best: LoopRecord | None = None
         overall_best_tag = ""
 
+        def _keep_only(cand_tag: str, prev_best_tag: str) -> None:
+            if prev_best_tag and prev_best_tag not in {cand_tag, winner_tag, overall_best_tag} and hasattr(self.backend, "cleanup_tag"):
+                self.backend.cleanup_tag(prev_best_tag)
+            if cand_tag and cand_tag not in {winner_tag, overall_best_tag} and hasattr(self.backend, "cleanup_tag"):
+                self.backend.cleanup_tag(cand_tag)
+
         if self.config.targets.search_strategy == "binary" and len(candidates) > 2:
             lo, hi = 0, len(candidates) - 1
             while lo <= hi:
@@ -865,6 +910,8 @@ class AdaptiveSizingEngine:
                     resume=resume,
                     has_larger_candidate=(mid < hi),
                 )
+                prev_overall = overall_best_tag
+                prev_winner = winner_tag
                 if best_r and (overall_best is None or best_r.pass_rate_pct > overall_best.pass_rate_pct):
                     overall_best, overall_best_tag = best_r, best_t
                 if met and best_r:
@@ -872,6 +919,9 @@ class AdaptiveSizingEngine:
                     hi = mid - 1
                 else:
                     lo = mid + 1
+                _keep_only(best_t, prev_overall)
+                if prev_winner and prev_winner != prev_overall:
+                    _keep_only("", prev_winner)
                 self._persist_reports(bundle, history, winner, winner or overall_best)
         else:
             for idx, spec in enumerate(candidates):
@@ -885,12 +935,15 @@ class AdaptiveSizingEngine:
                     resume=resume,
                     has_larger_candidate=(idx + 1 < len(candidates)),
                 )
+                prev_overall = overall_best_tag
                 if best_r and (overall_best is None or best_r.pass_rate_pct > overall_best.pass_rate_pct):
                     overall_best, overall_best_tag = best_r, best_t
                 if met and best_r:
                     winner, winner_tag = best_r, best_t
+                    _keep_only(best_t, prev_overall)
                     self._persist_reports(bundle, history, winner, winner)
                     break
+                _keep_only(best_t, prev_overall)
                 self._persist_reports(bundle, history, winner, overall_best)
 
         selected = winner or overall_best

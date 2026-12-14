@@ -28,17 +28,34 @@ class InquisitorProbe:
 
 
 def _parse_probe_specs(raw: str) -> list[dict[str, str]]:
-    """Parse JSON array of probe dicts or plain strings from teacher output."""
+    """Parse JSON array of probe dicts or plain strings, recovering completed objects on truncation."""
     cleaned = _CODE_FENCE_RE.sub("", (raw or "").strip()).strip()
+    arr: list[Any] | None = None
     m = _JSON_ARRAY_RE.search(cleaned)
-    if not m:
-        return []
-    try:
-        arr = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(arr, list):
-        return []
+    if m:
+        try:
+            loaded = json.loads(m.group(0))
+            if isinstance(loaded, list):
+                arr = loaded
+        except json.JSONDecodeError:
+            arr = None
+
+    if arr is None:
+        # Recover individual complete JSON objects when the array closing bracket is truncated
+        decoder = json.JSONDecoder()
+        arr = []
+        pos = 0
+        while pos < len(cleaned):
+            brace = cleaned.find("{", pos)
+            if brace < 0:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(cleaned, brace)
+                arr.append(obj)
+                pos = max(end_idx, brace + 1)
+            except json.JSONDecodeError:
+                pos = brace + 1
+
     out: list[dict[str, str]] = []
     for item in arr:
         if isinstance(item, dict):
@@ -98,9 +115,10 @@ def generate_inquisitor_probes(
             eval_prompts.append(p)
     guard = LeakageGuard(eval_prompts)
 
-    # Collect prompt conventions & per-sample system prompts from train_rows
+    # Collect prompt conventions & per-sample system prompts (plus richer teacher prompts) from train_rows
     by_cat_sys: dict[str, list[str]] = {}
     all_sys: list[str] = []
+    teacher_sys_by_student_sys: dict[str, str] = {}
     train_examples: list[tuple[str, str]] = []
     for r in train_rows:
         msgs = r.get("messages") or []
@@ -110,6 +128,9 @@ def generate_inquisitor_probes(
             sys_txt = str(msgs[0]["content"])
             by_cat_sys.setdefault(cat, []).append(sys_txt)
             all_sys.append(sys_txt)
+            rich_teacher = str(meta.get("teacher_system_prompt") or "").strip()
+            if rich_teacher and rich_teacher != sys_txt:
+                teacher_sys_by_student_sys.setdefault(sys_txt, rich_teacher)
         if len(msgs) >= 2:
             p_txt = str(meta.get("prompt") or msgs[-2].get("content") or "").strip()
             if p_txt:
@@ -124,63 +145,80 @@ def generate_inquisitor_probes(
         if f_errs:
             fail_snippets.append(f"- [{f_cat}] {f_errs}")
 
-    sampled_train = rng.sample(train_examples, k=min(4, len(train_examples))) if train_examples else []
-    style_lines = [f"- [{c}] {p[:180]}" for c, p in sampled_train]
-
-    sys_msg = (
-        "You are an adversarial QA red-teamer creating targeted training test cases for an AI model.\n"
-        f"Generate exactly {num_probes} brand-new, realistic user prompts that stress-test the failure modes below.\n"
-        "IMPORTANT RULES:\n"
-        "- Do NOT copy or lightly rephrase evaluation questions; invent fresh scenarios, inputs, and edge cases.\n"
-        "- Match the dataset's languages, formatting conventions, prefixes, and domain style shown in the style examples.\n"
-        '- Return ONLY a valid JSON array of objects: [{"prompt": "...", "category": "...", "target_error": "..."}].'
-    )
-    user_parts = []
-    if task.config.data.goal_description.strip():
-        user_parts.append(f"Task context:\n{task.config.data.goal_description.strip()}")
-    if err_lines:
-        user_parts.append("Top observed failure modes:\n" + "\n".join(err_lines))
-    if fail_snippets:
-        user_parts.append("Specific recent error descriptions:\n" + "\n".join(fail_snippets))
-    if style_lines:
-        user_parts.append("Representative training prompt format & language conventions:\n" + "\n".join(style_lines))
-    user_msg = "\n\n".join(user_parts) or f"Generate {num_probes} challenging edge-case prompts."
-
-    try:
-        raw_specs = teacher_fn(
-            [
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": user_msg},
-            ]
-        )
-    except Exception:
-        return []
-
-    parsed = _parse_probe_specs(raw_specs)
-    if not parsed:
-        return []
-
     default_sys = task.config.effective_student_prompt()
     seen_norms: set[str] = set()
     candidate_samples: list[tuple[TaskSample, str]] = []
-    for spec in parsed:
-        p = spec["prompt"]
-        norm = normalize_text(p)
-        if not norm or norm in seen_norms:
-            continue
-        leaked, _ = guard.is_overlap(p)
-        if leaked:
-            continue
-        seen_norms.add(norm)
-        sys_p = _pick_system_prompt(spec["category"], by_cat_sys, all_sys, default_sys, rng)
-        sample = TaskSample(
-            prompt=p,
-            answer=None,
-            category=spec["category"],
-            system_prompt=sys_p,
-        )
-        candidate_samples.append((sample, spec["target_error"]))
+    chunk_size = 15
+    max_attempts = max(1, (num_probes + chunk_size - 1) // chunk_size + 1)
+
+    for _attempt in range(max_attempts):
         if len(candidate_samples) >= num_probes:
+            break
+        batch_need = min(chunk_size, num_probes - len(candidate_samples))
+        sampled_train = rng.sample(train_examples, k=min(4, len(train_examples))) if train_examples else []
+        style_lines = [f"- [{c}] {p[:180]}" for c, p in sampled_train]
+
+        sys_msg = (
+            "You are an adversarial QA red-teamer creating targeted training test cases for an AI model.\n"
+            f"Generate exactly {batch_need} brand-new, realistic user prompts that stress-test the failure modes below.\n"
+            "IMPORTANT RULES:\n"
+            "- Do NOT copy or lightly rephrase evaluation questions; invent fresh scenarios, inputs, and edge cases.\n"
+            "- Match the dataset's languages, formatting conventions, prefixes, and domain style shown in the style examples.\n"
+            '- Return ONLY a valid JSON array of objects: [{"prompt": "...", "category": "...", "target_error": "..."}].'
+        )
+        user_parts = []
+        if task.config.data.goal_description.strip():
+            user_parts.append(f"Task context:\n{task.config.data.goal_description.strip()}")
+        if err_lines:
+            user_parts.append("Top observed failure modes:\n" + "\n".join(err_lines))
+        if fail_snippets:
+            user_parts.append("Specific recent error descriptions:\n" + "\n".join(fail_snippets))
+        if style_lines:
+            user_parts.append("Representative training prompt format & language conventions:\n" + "\n".join(style_lines))
+        user_msg = "\n\n".join(user_parts) or f"Generate {batch_need} challenging edge-case prompts."
+
+        try:
+            raw_specs = teacher_fn(
+                [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": user_msg},
+                ]
+            )
+        except Exception:
+            break
+
+        parsed = _parse_probe_specs(raw_specs)
+        if not parsed:
+            break
+
+        added_here = 0
+        for spec in parsed:
+            p = spec["prompt"]
+            norm = normalize_text(p)
+            if not norm or norm in seen_norms:
+                continue
+            leaked, _ = guard.is_overlap(p)
+            if leaked:
+                continue
+            seen_norms.add(norm)
+            sys_p = _pick_system_prompt(spec["category"], by_cat_sys, all_sys, default_sys, rng)
+            meta_sample = (
+                {"teacher_system_prompt": teacher_sys_by_student_sys[sys_p]}
+                if (sys_p and sys_p in teacher_sys_by_student_sys)
+                else {}
+            )
+            sample = TaskSample(
+                prompt=p,
+                answer=None,
+                category=spec["category"],
+                metadata=meta_sample,
+                system_prompt=sys_p,
+            )
+            candidate_samples.append((sample, spec["target_error"]))
+            added_here += 1
+            if len(candidate_samples) >= num_probes:
+                break
+        if added_here == 0:
             break
 
     if not candidate_samples:

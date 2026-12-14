@@ -541,3 +541,29 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
     assert "#SBATCH --cpus-per-task=8" in sb_txt
     shard_sb_txt = (tmp_path / "run_slurm_shards.sbatch").read_text(encoding="utf-8")
     assert "#SBATCH --mem=32G" in shard_sb_txt
+
+
+def test_inspect_displays_expected_on_failures(tmp_path: Path):
+    run_dir = tmp_path / "runs" / "exp_inspect"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "eval_outputs.jsonl").write_text(
+        json.dumps(
+            {
+                "model_key": "gemma4-e4b",
+                "loop": 0,
+                "loop_type": "sft",
+                "category": "cal_tracker",
+                "prompt": "Calories in 150g steak?",
+                "reply": "999 kcal",
+                "expected": "360 kcal grounded",
+                "passed": False,
+                "errors": ["calorie mismatch"],
+                "latency_ms": 120.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res = runner.invoke(cli.app, ["inspect", str(run_dir), "--status", "fail"])
+    assert res.exit_code == 0
+    assert "EXP: 360 kcal grounded" in res.output

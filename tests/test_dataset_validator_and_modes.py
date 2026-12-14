@@ -311,3 +311,79 @@ def test_retrieve_reference_context_ignores_stopwords_and_unrelated_roles(tmp_pa
     # Nutrition role prompt & Korean particle user query must match accurately
     assert retrieve_reference_context("Role: cal_tracker | calorie_event food calories protein", chunks, min_hits=2) != ""
     assert "스테이크" in retrieve_reference_context("스테이크를 150g 먹었는데 칼로리 알려줘", chunks, min_hits=1)
+
+
+def test_merge_shards_composite_dedup_and_domain_knowledge_shard_looping(tmp_path: Path):
+    from rightsize_llm.data.dataset_builder import generate_dataset_shard, merge_dataset_shards
+
+    # 1. merge_dataset_shards preserves identical user prompt when system_prompt differs
+    shards_dir = tmp_path / "run_merge" / "data" / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    row_a = {
+        "prompt": "Log 2 eggs for breakfast",
+        "answer": "Answer A",
+        "category": "cal_roast",
+        "history": [],
+        "metadata": {},
+        "system_prompt": "Role: cal_tracker | Tone: roast | Lang: English",
+    }
+    row_b = {
+        "prompt": "Log 2 eggs for breakfast",
+        "answer": "Answer B",
+        "category": "cal_loving",
+        "history": [],
+        "metadata": {},
+        "system_prompt": "Role: cal_tracker | Tone: loving | Lang: English",
+    }
+    row_dup = {**row_a, "answer": "Dup answer"}
+    # Add extra rows so train/eval split + leakage guard keeps both distinct system_prompt rows
+    extra_rows = [
+        {
+            "prompt": f"Unique workout #{i}",
+            "answer": f"Workout reply #{i}",
+            "category": "workout",
+            "history": [],
+            "metadata": {},
+            "system_prompt": "Role: workout",
+        }
+        for i in range(10)
+    ]
+    (shards_dir / "shard_0_of_2.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in [row_a, row_b, row_dup, *extra_rows]) + "\n",
+        encoding="utf-8",
+    )
+    cfg_m = ExperimentConfig(
+        name="merge-dedup",
+        output_dir=str(tmp_path / "run_merge"),
+        data=DataConfig(mode="system_prompts", has_per_sample_system=True, eval_split_ratio=0.15),
+    )
+    bundle_m = merge_dataset_shards(cfg_m, TaskSpec(cfg_m), work_dir=tmp_path / "run_merge")
+    # 12 unique (system_prompt, prompt) pairs total (dup removed, row_a + row_b kept)
+    assert bundle_m.train_count + bundle_m.eval_count == 12
+
+    # 2. domain_knowledge sharding loops multiple rounds to hit target_for_shard
+    doc = tmp_path / "guide.md"
+    doc.write_text("# Section 1\nUse TLS 1.3 everywhere.\n\n# Section 2\nRotate keys every 90 days.\n", encoding="utf-8")
+    cfg_dk = ExperimentConfig(
+        name="dk-shard",
+        output_dir=str(tmp_path / "run_dk"),
+        data=DataConfig(
+            mode="domain_knowledge",
+            context_path=str(doc),
+            num_synthetic_train=16,
+            num_synthetic_eval=4,
+        ),
+    )
+    dk_call = 0
+
+    def fake_dk_teacher(_msgs: list[dict[str, str]]) -> str:
+        nonlocal dk_call
+        dk_call += 1
+        return json.dumps(
+            [{"prompt": f"DK Question {dk_call}_{i}?", "response": f"DK Answer {dk_call}_{i}.", "category": "sec"} for i in range(4)]
+        )
+
+    shard_p = generate_dataset_shard(cfg_dk, TaskSpec(cfg_dk), fake_dk_teacher, shard_id=0, num_shards=2)
+    dk_lines = [ln for ln in shard_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(dk_lines) >= 10
+    assert dk_call >= 3

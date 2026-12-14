@@ -28,6 +28,7 @@ class ChatResult:
     latency_ms: float
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    tokens_per_sec: float | None = None
 
 
 class LLMClient:
@@ -91,6 +92,21 @@ class LLMClient:
             pass
         return evicted
 
+    def delete_model(self, model: str) -> bool:
+        """Delete a temporary local Ollama model tag to reclaim scratch disk space."""
+        if not self._is_native_ollama() or not model:
+            return False
+        try:
+            resp = self._client.request(
+                "DELETE",
+                f"{self._ollama_root()}/api/delete",
+                json={"name": model},
+                timeout=15.0,
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
+
     def chat(
         self,
         messages: list[dict[str, str]],
@@ -130,11 +146,19 @@ class LLMClient:
                     data = resp.json()
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     raw_text = (data.get("message") or {}).get("content", "")
+                    eval_cnt = int(data.get("eval_count") or 0)
+                    eval_dur_ns = int(data.get("eval_duration") or 0)
+                    tps = (
+                        round(eval_cnt / (eval_dur_ns / 1e9), 2)
+                        if (eval_cnt > 0 and eval_dur_ns > 0)
+                        else None
+                    )
                     return ChatResult(
                         text=strip_thoughts(raw_text),
                         latency_ms=round(elapsed_ms, 2),
                         prompt_tokens=int(data.get("prompt_eval_count") or 0),
-                        completion_tokens=int(data.get("eval_count") or 0),
+                        completion_tokens=eval_cnt,
+                        tokens_per_sec=tps,
                     )
 
                 base = self.config.base_url.rstrip("/")
@@ -154,11 +178,18 @@ class LLMClient:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 raw_text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
                 usage = data.get("usage") or {}
+                comp_toks = int(usage.get("completion_tokens") or 0)
+                tps = (
+                    round(comp_toks / (elapsed_ms / 1000.0), 2)
+                    if (comp_toks > 0 and elapsed_ms > 0)
+                    else None
+                )
                 return ChatResult(
                     text=strip_thoughts(raw_text),
                     latency_ms=round(elapsed_ms, 2),
                     prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    completion_tokens=comp_toks,
+                    tokens_per_sec=tps,
                 )
             except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as exc:
                 last_exc = exc
