@@ -580,14 +580,21 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
             state["dataset_confirmed"] = ""
         return
 
-    # Teacher batch preview gate (10 examples to verify format & diversity while saving compute time)
+    # Teacher batch preview gate (optional but recommended: 10 examples to verify format before full training)
     console.print(
-        f"\n[bold cyan]Teacher Batch Preview (10 examples via {spec['teacher_model']} — saves compute time)[/bold cyan]\n"
-        "[dim]The teacher model will generate/parse 10 sample blocks so you can verify the format before full training:\n"
+        f"\n[bold cyan]Teacher Batch Preview (Optional, Recommended — 10 examples via {spec['teacher_model']})[/bold cyan]\n"
+        "[dim]Verify the teacher's output format before committing full GPU time:\n"
         "  1. Run 10-example preview now (requires local GPU / running Ollama)\n"
-        "  2. Show the command to run on your GPU node / HPC (with optional editable Slurm template — nothing auto-submitted)[/dim]"
+        "  2. Show the command to run on your GPU node / HPC (with optional editable Slurm template — nothing auto-submitted)\n"
+        "  3. Skip preview & confirm dataset now (generate full dataset directly during Step 7)[/dim]"
     )
-    exec_mode = Prompt.ask("How would you like to run the preview batch? (1 or 2)", choices=["1", "2"], default="1")
+    exec_mode = Prompt.ask("How would you like to proceed? (1-3)", choices=["1", "2", "3"], default="1")
+    if exec_mode == "3":
+        state["dataset_confirmed"] = "yes"
+        state.pop("dataset_preview_pending", None)
+        console.print(f"[bold green]Dataset confirmed (preview skipped) -> {spec_path}[/bold green]")
+        console.print("[dim]Proceed to Step 5 (Configure experiment).[/dim]")
+        return
     if exec_mode == "1":
         try:
             cli.dataset_preview(spec_path=spec_path, out=preview_path, count=10)
