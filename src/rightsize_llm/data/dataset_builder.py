@@ -16,7 +16,9 @@ from rightsize_llm.data.dataset_validator import (
     PROMPT_FIELD_ALIASES,
     generate_domain_knowledge_batch,
     generate_few_shot_batch,
+    generate_from_system_prompts_batch,
     load_domain_knowledge,
+    load_system_prompts_file,
     parse_messy_file_with_teacher,
 )
 from rightsize_llm.eval.leakage import LeakageGuard, LeakageReport
@@ -267,6 +269,60 @@ def build_or_load_dataset(
         raw_eval = generated[: dcfg.num_synthetic_eval]
         raw_train = generated[dcfg.num_synthetic_eval :]
 
+    elif dcfg.mode == "system_prompts":
+        if not dcfg.train_path:
+            raise ValueError("Mode 'system_prompts' requires data.train_path.")
+        if teacher_fn is None:
+            raise ValueError("Mode 'system_prompts' requires an active teacher endpoint.")
+        entries, sp_errs = load_system_prompts_file(expand_path(dcfg.train_path))
+        if not entries:
+            raise ValueError("; ".join(sp_errs or ["No system prompts loaded."]))
+        ref_chunks = (
+            load_domain_knowledge(expand_path(dcfg.reference_knowledge_path)).chunks
+            if dcfg.reference_knowledge_path
+            else []
+        )
+        total_needed = dcfg.num_synthetic_train + dcfg.num_synthetic_eval
+        generated: list[TaskSample] = []
+        seen_keys: set[tuple[str, str]] = set()
+        batch_sz = max(10, min(20, len(entries) * 2))
+        max_rounds = max(5, (total_needed // batch_sz + 1) * 3)
+        pool = list(entries)
+        for _ in range(max_rounds):
+            if len(generated) >= total_needed:
+                break
+            rng.shuffle(pool)
+            n_req = min(batch_sz, total_needed - len(generated))
+            raw_pairs = generate_from_system_prompts_batch(
+                pool,
+                teacher_fn=teacher_fn,
+                count=n_req,
+                reference_chunks=ref_chunks,
+                reference_note=dcfg.reference_knowledge_note,
+            )
+            added = 0
+            for item in raw_pairs:
+                sp_eff = item.get("system") or config.system_prompt
+                key = (sp_eff[:120], item["prompt"])
+                if key in seen_keys:
+                    continue
+                sample = TaskSample(
+                    prompt=item["prompt"],
+                    answer=item["response"],
+                    category=item.get("category", "general"),
+                    system_prompt=sp_eff,
+                )
+                if sample.answer and task.validate_deterministic(sample.answer, sample).ok:
+                    seen_keys.add(key)
+                    generated.append(sample)
+                    added += 1
+            if added == 0:
+                break
+        rng.shuffle(generated)
+        n_eval = max(1, min(dcfg.num_synthetic_eval, int(len(generated) * dcfg.eval_split_ratio))) if generated else 0
+        raw_eval = generated[:n_eval]
+        raw_train = generated[n_eval:]
+
     elif dcfg.mode == "prompts_only":
         if not dcfg.train_path:
             raise ValueError("Mode 'prompts_only' requires data.train_path.")
@@ -499,6 +555,36 @@ def generate_dataset_shard(
         all_samples = [_record_to_sample(r, config) for r in _load_records(expand_path(dcfg.train_path))]
         slice_samples = [s for idx, s in enumerate(all_samples) if idx % num_shards == shard_id]
         samples = _distill_answers(slice_samples, task, teacher_fn, workers=config.workers)
+    elif dcfg.mode == "system_prompts":
+        if not dcfg.train_path:
+            raise ValueError("Mode 'system_prompts' requires data.train_path.")
+        entries, sp_errs = load_system_prompts_file(expand_path(dcfg.train_path))
+        if not entries:
+            raise ValueError("; ".join(sp_errs or ["No system prompts loaded."]))
+        shard_entries = [e for idx, e in enumerate(entries) if idx % num_shards == shard_id] or entries
+        ref_chunks = (
+            load_domain_knowledge(expand_path(dcfg.reference_knowledge_path)).chunks
+            if dcfg.reference_knowledge_path
+            else []
+        )
+        total = dcfg.num_synthetic_train + dcfg.num_synthetic_eval
+        target_for_shard = (total + num_shards - 1) // num_shards
+        raw_pairs = generate_from_system_prompts_batch(
+            shard_entries,
+            teacher_fn=teacher_fn,
+            count=target_for_shard,
+            reference_chunks=ref_chunks,
+            reference_note=dcfg.reference_knowledge_note,
+        )
+        for item in raw_pairs:
+            s = TaskSample(
+                prompt=item["prompt"],
+                answer=item["response"],
+                category=item.get("category", "general"),
+                system_prompt=item.get("system") or config.system_prompt,
+            )
+            if s.answer and task.validate_deterministic(s.answer, s).ok:
+                samples.append(s)
     elif dcfg.mode == "goal_description":
         total = dcfg.num_synthetic_train + dcfg.num_synthetic_eval
         target_for_shard = (total + num_shards - 1) // num_shards

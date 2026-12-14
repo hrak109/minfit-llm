@@ -201,3 +201,66 @@ def test_teacher_parsed_messy_file_preview(tmp_path: Path):
     res = run_dataset_preview(spec, fake_teacher, count=10)
     assert res["ok"] is True
     assert len(res["samples"]) == 10
+
+
+def test_system_prompts_mode_preview_and_build(tmp_path: Path):
+    from rightsize_llm.data.dataset_validator import load_system_prompts_file
+
+    sp_file = tmp_path / "system_prompts.jsonl"
+    sp_file.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "system_prompt": "Full detailed cloud nutrition prompt with rules.",
+                        "student_system_prompt": "Role: cal_tracker | Compact",
+                        "category": "cal_tracker_en",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "system_prompt": "Full detailed workout coach prompt.",
+                        "student_system_prompt": "Role: workout | Compact",
+                        "category": "workout_en",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    entries, errs = load_system_prompts_file(sp_file)
+    assert not errs
+    assert len(entries) == 2
+
+    call_idx = 0
+
+    def fake_teacher(_msgs: list[dict[str, str]]) -> str:
+        nonlocal call_idx
+        call_idx += 1
+        return json.dumps(
+            [{"prompt": f"Unique user msg {call_idx}_{i}", "response": f"Ideal grounded reply {call_idx}_{i}"} for i in range(6)]
+        )
+
+    prev = run_dataset_preview({"mode": "system_prompts", "train_path": str(sp_file)}, fake_teacher, count=6)
+    assert prev["ok"] is True
+    assert len(prev["samples"]) == 6
+    assert prev["samples"][0]["system"] in {"Role: cal_tracker | Compact", "Role: workout | Compact"}
+
+    cfg = ExperimentConfig(
+        name="sys-prompts-test",
+        output_dir=str(tmp_path / "run"),
+        data=DataConfig(
+            mode="system_prompts",
+            train_path=str(sp_file),
+            has_per_sample_system=True,
+            num_synthetic_train=8,
+            num_synthetic_eval=2,
+        ),
+    )
+    bundle = build_or_load_dataset(cfg, TaskSpec(cfg), teacher_fn=fake_teacher)
+    assert bundle.train_count >= 6
+    assert bundle.eval_count >= 1
+    first_row = json.loads(bundle.train_path.read_text(encoding="utf-8").splitlines()[0])
+    assert first_row["messages"][0]["content"] in {"Role: cal_tracker | Compact", "Role: workout | Compact"}

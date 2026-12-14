@@ -32,6 +32,7 @@ class DataConfig(BaseModel):
 
     mode: Literal[
         "goal_description",
+        "system_prompts",
         "prompts_only",
         "prompt_answer_pairs",
         "direct_dataset",

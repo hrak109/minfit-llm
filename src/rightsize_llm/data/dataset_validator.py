@@ -378,6 +378,134 @@ def retrieve_reference_context(query: str, chunks: list[dict[str, str]], top_k: 
     return "\n\n---\n\n".join(out_parts)
 
 
+def load_system_prompts_file(path: Path) -> tuple[list[dict[str, str]], list[str]]:
+    """Load a list of system prompts / persona instructions (.jsonl, .json, .csv, .txt, .md)."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return [], [f"File not found: {p}"]
+    if p.is_dir():
+        return [], [f"Expected a file, got a directory: {p}"]
+
+    ext = p.suffix.lower()
+    raw_items: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    def _normalize(rec: Any, idx: int) -> dict[str, str] | None:
+        if isinstance(rec, str) and rec.strip():
+            return {"system_prompt": rec.strip(), "student_system_prompt": "", "category": f"persona_{idx}"}
+        if isinstance(rec, dict):
+            sp = (
+                rec.get("system_prompt")
+                or rec.get("system")
+                or rec.get("instruction")
+                or rec.get("instructions")
+                or ""
+            )
+            sp_s = str(sp).strip()
+            if not sp_s:
+                return None
+            stu = str(rec.get("student_system_prompt") or rec.get("compact_system_prompt") or "").strip()
+            cat = str(rec.get("category") or rec.get("role") or rec.get("name") or f"persona_{idx}").strip()
+            return {"system_prompt": sp_s, "student_system_prompt": stu, "category": cat}
+        return None
+
+    try:
+        if ext == ".jsonl":
+            for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                norm = _normalize(obj, i)
+                if norm:
+                    raw_items.append(norm)
+                else:
+                    errors.append(f"Line {i}: missing 'system_prompt' (or 'instruction'/'system') field.")
+        elif ext == ".json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data = [data]
+            if not isinstance(data, list):
+                return [], ["JSON file must contain an object or array of system prompts."]
+            for i, obj in enumerate(data, 1):
+                norm = _normalize(obj, i)
+                if norm:
+                    raw_items.append(norm)
+        elif ext == ".csv":
+            with p.open("r", encoding="utf-8", newline="") as f:
+                for i, row in enumerate(csv.DictReader(f), 1):
+                    norm = _normalize(row, i)
+                    if norm:
+                        raw_items.append(norm)
+        else:
+            text = p.read_text(encoding="utf-8", errors="replace").strip()
+            blocks = [b.strip() for b in re.split(r"\n\s*---+\s*\n", text) if b.strip()]
+            if not blocks and text:
+                blocks = [text]
+            for i, blk in enumerate(blocks, 1):
+                raw_items.append({"system_prompt": blk, "student_system_prompt": "", "category": f"persona_{i}"})
+    except Exception as exc:
+        return [], [f"Failed to parse {p.name}: {exc}"]
+
+    if not raw_items:
+        errors.append(f"No valid system prompts found in {p.name}.")
+    return raw_items, errors
+
+
+def generate_from_system_prompts_batch(
+    system_entries: list[dict[str, str]],
+    teacher_fn: Callable[[list[dict[str, str]]], str],
+    count: int = 10,
+    reference_chunks: list[dict[str, str]] | None = None,
+    reference_note: str = "",
+) -> list[dict[str, str]]:
+    """Synthesize realistic (user prompt, assistant response) pairs for each provided system prompt."""
+    if not system_entries:
+        return []
+    results: list[dict[str, str]] = []
+    per_entry = max(1, (count + len(system_entries) - 1) // len(system_entries))
+    for entry in system_entries:
+        if len(results) >= count:
+            break
+        need = min(per_entry, count - len(results))
+        teacher_sys = entry["system_prompt"]
+        student_sys = entry.get("student_system_prompt") or teacher_sys
+        cat = entry.get("category") or "general"
+
+        ref_txt = retrieve_reference_context(f"{cat} {teacher_sys[:300]}", reference_chunks or [])
+        ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
+        ref_block = f"\n{ref_hdr}\n{ref_txt}\n" if ref_txt else ""
+
+        sys_msg = (
+            "You are an expert dataset creator. Given an assistant's SYSTEM PROMPT below, invent "
+            f"{need} diverse, realistic user prompts and ideal assistant responses that strictly obey "
+            "every rule, tone, language, and output format in the SYSTEM PROMPT.\n"
+            'Return ONLY a JSON array: [{"prompt": "...", "response": "..."}].'
+        )
+        usr_msg = (
+            f"CATEGORY: {cat}\n"
+            f"SYSTEM PROMPT:\n{teacher_sys}\n"
+            f"{ref_block}\n"
+            f"Generate {need} distinct, realistic (prompt, response) pairs."
+        )
+        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
+        parsed, err = extract_json_payload(raw)
+        if not err and isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict) and item.get("prompt") and (item.get("response") or item.get("answer")):
+                    results.append(
+                        {
+                            "system": student_sys,
+                            "teacher_system": teacher_sys,
+                            "prompt": str(item["prompt"]).strip(),
+                            "response": str(item.get("response") or item.get("answer")).strip(),
+                            "category": cat,
+                        }
+                    )
+                    if len(results) >= count:
+                        break
+    return results[:count]
+
+
 def parse_messy_file_with_teacher(
     path: Path,
     instructions: str,
@@ -582,6 +710,19 @@ def run_dataset_preview(
             reference_note=str(spec.get("reference_knowledge_note") or ""),
         )
         notes.append(f"Teacher generated {len(samples)} preview pair(s) from {len(seeds)} seed example(s).")
+
+    elif mode == "system_prompts":
+        entries, sp_errs = load_system_prompts_file(Path(spec["train_path"]))
+        if sp_errs and not entries:
+            return {"ok": False, "mode": mode, "errors": sp_errs, "samples": []}
+        samples = generate_from_system_prompts_batch(
+            entries,
+            teacher_fn,
+            count=count,
+            reference_chunks=ref_chunks,
+            reference_note=str(spec.get("reference_knowledge_note") or ""),
+        )
+        notes.append(f"Teacher generated {len(samples)} preview pair(s) across {len(entries)} system prompt(s).")
 
     elif mode == "prompts_only":
         rep = validate_dataset_file(Path(spec["train_path"]), require_answers=False, max_preview=count)

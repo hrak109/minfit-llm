@@ -383,11 +383,12 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
         else:
             console.print(
                 "\n[dim]How should the teacher model create your new dataset?\n"
-                "  1. Plain-English description of what you want\n"
-                "  2. A file of raw prompts (teacher generates all responses)\n"
-                "  3. A few example (prompt, response) pairs (teacher generates more in the same style)[/dim]"
+                "  1. Plain-English goal description   (describe what you want; teacher invents prompts & responses)\n"
+                "  2. System prompt / instruction list (upload system prompts/personas; teacher invents realistic user prompts & responses)\n"
+                "  3. User prompt list                 (upload real user inputs; teacher generates the gold responses)\n"
+                "  4. Few-shot examples                (provide 1-3 ideal prompt:response pairs; teacher generates more in the same style)[/dim]"
             )
-            gen_src = Prompt.ask("Choose generation method (1-3)", choices=["1", "2", "3"], default="1")
+            gen_src = Prompt.ask("Choose generation method (1-4)", choices=["1", "2", "3", "4"], default="1")
             if gen_src == "1":
                 spec["mode"] = "goal_description"
                 while not str(spec.get("goal_description") or "").strip():
@@ -397,8 +398,36 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
                 spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
                 spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
             elif gen_src == "2":
+                from rightsize_llm.data.dataset_validator import load_system_prompts_file
+
                 while True:
-                    _, p_path = _prompt_path(console, "Path to raw prompts file (.txt / .jsonl / .json / .csv)")
+                    _, sp_path = _prompt_path(
+                        console,
+                        "Path to system prompt / instruction list (.jsonl / .json / .csv / .md / .txt)",
+                    )
+                    assert sp_path is not None
+                    entries, sp_errs = load_system_prompts_file(sp_path)
+                    if not entries:
+                        console.print(f"[bold red]Invalid system prompts file:[/bold red] {'; '.join(sp_errs[:5])}")
+                        if not Confirm.ask("Try another file path?", default=True):
+                            raise _CancelToMenu()
+                        continue
+                    has_compact = sum(1 for e in entries if e.get("student_system_prompt"))
+                    console.print(
+                        f"[green]✓ Loaded {len(entries)} system prompt(s) from {sp_path.name}[/green]"
+                        + (f" [dim]({has_compact} with compact student_system_prompt for context distillation)[/dim]" if has_compact else "")
+                    )
+                    spec["mode"] = "system_prompts"
+                    spec["train_path"] = str(sp_path)
+                    spec["has_per_sample_system"] = True
+                    summary_label = f"system prompts: {sp_path.name} ({len(entries)})"
+                    target_n = IntPrompt.ask("Target total synthetic dataset size (for full training run)", default=500)
+                    spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
+                    spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
+                    break
+            elif gen_src == "3":
+                while True:
+                    _, p_path = _prompt_path(console, "Path to user prompt list (.txt / .jsonl / .json / .csv)")
                     assert p_path is not None
                     rep = validate_dataset_file(p_path, require_answers=False, small_threshold=SMALL_DATASET_THRESHOLD)
                     if not rep.ok:
