@@ -496,6 +496,7 @@ class AdaptiveSizingEngine:
         history: list[LoopRecord],
         completed_map: dict[tuple[str, int], LoopRecord] | None = None,
         resume: bool = False,
+        has_larger_candidate: bool = True,
     ) -> tuple[bool, LoopRecord | None, str]:
         """Run SFT + iterative DPO loops for one student model. Returns (met_sla, best_record, best_tag)."""
         targets = self.config.targets
@@ -670,7 +671,7 @@ class AdaptiveSizingEngine:
 
             if meets_acc and meets_tps and meets_lat and meets_size:
                 decision = "SLA_MET"
-            elif loop_idx == 0 and ev.pass_rate_pct < (targets.min_accuracy_pct - targets.early_escalate_gap_pct):
+            elif has_larger_candidate and loop_idx == 0 and ev.pass_rate_pct < (targets.min_accuracy_pct - targets.early_escalate_gap_pct):
                 decision = "early_escalate_too_far"
             elif best_rec and delta_pct < targets.min_marginal_gain_pct:
                 no_improve_streak += 1
@@ -855,7 +856,14 @@ class AdaptiveSizingEngine:
             while lo <= hi:
                 mid = (lo + hi) // 2
                 met, best_r, best_t = self._evaluate_student_candidate(
-                    candidates[mid], bundle, train_rows, eval_rows, history, completed_map=completed_map, resume=resume
+                    candidates[mid],
+                    bundle,
+                    train_rows,
+                    eval_rows,
+                    history,
+                    completed_map=completed_map,
+                    resume=resume,
+                    has_larger_candidate=(mid < hi),
                 )
                 if best_r and (overall_best is None or best_r.pass_rate_pct > overall_best.pass_rate_pct):
                     overall_best, overall_best_tag = best_r, best_t
@@ -866,9 +874,16 @@ class AdaptiveSizingEngine:
                     lo = mid + 1
                 self._persist_reports(bundle, history, winner, winner or overall_best)
         else:
-            for spec in candidates:
+            for idx, spec in enumerate(candidates):
                 met, best_r, best_t = self._evaluate_student_candidate(
-                    spec, bundle, train_rows, eval_rows, history, completed_map=completed_map, resume=resume
+                    spec,
+                    bundle,
+                    train_rows,
+                    eval_rows,
+                    history,
+                    completed_map=completed_map,
+                    resume=resume,
+                    has_larger_candidate=(idx + 1 < len(candidates)),
                 )
                 if best_r and (overall_best is None or best_r.pass_rate_pct > overall_best.pass_rate_pct):
                     overall_best, overall_best_tag = best_r, best_t

@@ -1,6 +1,7 @@
 """Deterministic dataset validation, domain-knowledge document loading, and teacher batch previews."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import asdict, dataclass, field
 import json
@@ -351,18 +352,63 @@ def load_domain_knowledge(path: Path, chunk_chars: int = 1800) -> DomainKnowledg
     )
 
 
-def retrieve_reference_context(query: str, chunks: list[dict[str, str]], top_k: int = 3, max_chars: int = 2400) -> str:
+_RETRIEVER_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "you", "your", "are", "this", "that", "from", "have", "not",
+        "all", "can", "any", "one", "use", "user", "role", "tone", "lang", "language", "system",
+        "prompt", "response", "output", "json", "text", "name", "style", "format", "rules", "rule",
+        "only", "must", "never", "always", "into", "about", "when", "what", "how", "will", "should",
+        "keep", "make", "give", "then", "than", "also", "very", "just", "like", "more", "some",
+        "such", "each", "both", "other", "over", "after", "before", "under", "between", "through",
+        "during", "without", "within", "but", "per", "via", "now", "today", "time", "date",
+        "message", "messages", "assistant", "reply", "answer", "context", "session", "block",
+        "line", "compact", "single", "active", "character", "strictly", "mention", "call",
+        "exact", "english", "korean", "casual", "formal", "loving", "roast", "hype", "concise",
+        "supportive",
+    }
+)
+
+
+def retrieve_reference_context(
+    query: str,
+    chunks: list[dict[str, str]],
+    top_k: int = 3,
+    max_chars: int = 2400,
+    min_hits: int = 1,
+) -> str:
     """Fast zero-dependency lexical retriever for grounding teacher/judge prompts with reference knowledge."""
     if not chunks or not query.strip():
         return ""
-    q_tokens = {tok for tok in "".join(c if c.isalnum() else " " for c in query.lower()).split() if len(tok) >= 2}
-    if not q_tokens:
+    q_lower = query.lower()
+    q_ascii = {w for w in re.findall(r"[a-z0-9]{3,}", q_lower) if w not in _RETRIEVER_STOPWORDS and not w.isdigit()}
+    q_non_ascii = {w for w in re.findall(r"[^\x00-\x7f]{2,}", q_lower)}
+    if not q_ascii and not q_non_ascii:
         return ""
+
     scored: list[tuple[int, dict[str, str]]] = []
     for ch in chunks:
         txt_lower = ch["text"].lower()
-        hits = sum(1 for t in q_tokens if t in txt_lower)
-        if hits > 0:
+        chunk_ascii = set(re.findall(r"[a-z0-9]{3,}", txt_lower))
+        ascii_hits = sum(
+            1
+            for t in q_ascii
+            if (
+                t in chunk_ascii
+                or (t.endswith("s") and len(t) >= 4 and t[:-1] in chunk_ascii)
+                or f"{t}s" in chunk_ascii
+            )
+        )
+        matched_non_ascii: set[str] = set()
+        if q_non_ascii:
+            chunk_non_ascii = set(re.findall(r"[^\x00-\x7f]{2,}", txt_lower))
+            for w in chunk_non_ascii:
+                if w in q_lower:
+                    matched_non_ascii.add(w)
+            for t in q_non_ascii:
+                if t in txt_lower:
+                    matched_non_ascii.add(t)
+        hits = ascii_hits + len(matched_non_ascii)
+        if hits >= min_hits:
             scored.append((hits, ch))
     scored.sort(key=lambda x: x[0], reverse=True)
     picked = [ch for _, ch in scored[:top_k]]
@@ -458,52 +504,92 @@ def generate_from_system_prompts_batch(
     count: int = 10,
     reference_chunks: list[dict[str, str]] | None = None,
     reference_note: str = "",
+    workers: int = 1,
 ) -> list[dict[str, str]]:
-    """Synthesize realistic (user prompt, assistant response) pairs for each provided system prompt."""
-    if not system_entries:
+    """Two-step synthesis: invent role-aligned user prompts, then answer each with its real system prompt."""
+    if not system_entries or count <= 0:
         return []
-    results: list[dict[str, str]] = []
+
+    ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
+    pending: list[tuple[dict[str, str], str, str]] = []
     per_entry = max(1, (count + len(system_entries) - 1) // len(system_entries))
+
     for entry in system_entries:
-        if len(results) >= count:
+        if len(pending) >= count:
             break
-        need = min(per_entry, count - len(results))
+        need = min(per_entry, 8, count - len(pending))
         teacher_sys = entry["system_prompt"]
-        student_sys = entry.get("student_system_prompt") or teacher_sys
         cat = entry.get("category") or "general"
 
-        ref_txt = retrieve_reference_context(f"{cat} {teacher_sys[:300]}", reference_chunks or [])
-        ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
-        ref_block = f"\n{ref_hdr}\n{ref_txt}\n" if ref_txt else ""
+        role_ref = retrieve_reference_context(f"{cat} {teacher_sys}", reference_chunks or [], top_k=2, max_chars=1200, min_hits=2)
+        ref_block = f"\n{ref_hdr}\n{role_ref}\n" if role_ref else ""
 
-        sys_msg = (
-            "You are an expert dataset creator. Given an assistant's SYSTEM PROMPT below, invent "
-            f"{need} diverse, realistic user prompts and ideal assistant responses that strictly obey "
-            "every rule, tone, language, and output format in the SYSTEM PROMPT.\n"
-            'Return ONLY a JSON array: [{"prompt": "...", "response": "..."}].'
+        sys_step_a = (
+            "You are an expert dataset designer. Given an assistant's SYSTEM PROMPT below, invent "
+            f"{need} diverse, realistic user messages that a real user would send to this assistant. "
+            "Strictly match the target role, domain, topic, and language implied by the SYSTEM PROMPT.\n"
+            'Return ONLY a JSON array of user prompt strings: ["user message 1", "user message 2", ...].'
         )
-        usr_msg = (
+        usr_step_a = (
             f"CATEGORY: {cat}\n"
             f"SYSTEM PROMPT:\n{teacher_sys}\n"
             f"{ref_block}\n"
-            f"Generate {need} distinct, realistic (prompt, response) pairs."
+            f"Invent {need} distinct, realistic user prompts only (do NOT include assistant replies)."
         )
-        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
-        parsed, err = extract_json_payload(raw)
-        if not err and isinstance(parsed, list):
-            for item in parsed:
-                if isinstance(item, dict) and item.get("prompt") and (item.get("response") or item.get("answer")):
-                    results.append(
-                        {
-                            "system": student_sys,
-                            "teacher_system": teacher_sys,
-                            "prompt": str(item["prompt"]).strip(),
-                            "response": str(item.get("response") or item.get("answer")).strip(),
-                            "category": cat,
-                        }
-                    )
-                    if len(results) >= count:
+        raw_a = teacher_fn([{"role": "system", "content": sys_step_a}, {"role": "user", "content": usr_step_a}])
+        parsed_a, err_a = extract_json_payload(raw_a)
+        if err_a or not isinstance(parsed_a, list):
+            continue
+        for item in parsed_a:
+            u_prompt = ""
+            if isinstance(item, str):
+                u_prompt = item.strip()
+            elif isinstance(item, dict):
+                for key in PROMPT_FIELD_ALIASES:
+                    if item.get(key):
+                        u_prompt = str(item[key]).strip()
                         break
+            if u_prompt:
+                pending.append((entry, u_prompt, role_ref))
+                if len(pending) >= count:
+                    break
+
+    def _answer_one(task_item: tuple[dict[str, str], str, str]) -> dict[str, str] | None:
+        entry, u_prompt, role_ref = task_item
+        teacher_sys = entry["system_prompt"]
+        student_sys = entry.get("student_system_prompt") or teacher_sys
+        cat = entry.get("category") or "general"
+        prompt_ref = retrieve_reference_context(u_prompt, reference_chunks or [], top_k=3, max_chars=2400, min_hits=1)
+        eff_ref = prompt_ref or role_ref
+        sys_content = f"{teacher_sys}\n\n{ref_hdr}\n{eff_ref}" if eff_ref else teacher_sys
+        reply = teacher_fn([{"role": "system", "content": sys_content}, {"role": "user", "content": u_prompt}]).strip()
+        if not reply:
+            return None
+        return {
+            "system": student_sys,
+            "teacher_system": teacher_sys,
+            "prompt": u_prompt,
+            "response": reply,
+            "category": cat,
+        }
+
+    results: list[dict[str, str]] = []
+    if workers > 1 and len(pending) > 1:
+        ordered: dict[int, dict[str, str]] = {}
+        with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
+            futs = {pool.submit(_answer_one, item): idx for idx, item in enumerate(pending)}
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                res = fut.result()
+                if res is not None:
+                    ordered[idx] = res
+        for idx in sorted(ordered):
+            results.append(ordered[idx])
+    else:
+        for item in pending:
+            res = _answer_one(item)
+            if res is not None:
+                results.append(res)
     return results[:count]
 
 

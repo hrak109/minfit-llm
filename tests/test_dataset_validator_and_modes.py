@@ -203,7 +203,8 @@ def test_teacher_parsed_messy_file_preview(tmp_path: Path):
     assert len(res["samples"]) == 10
 
 
-def test_system_prompts_mode_preview_and_build(tmp_path: Path):
+def test_system_prompts_mode_preview_build_and_shards(tmp_path: Path):
+    from rightsize_llm.data.dataset_builder import generate_dataset_shard
     from rightsize_llm.data.dataset_validator import load_system_prompts_file
 
     sp_file = tmp_path / "system_prompts.jsonl"
@@ -236,17 +237,20 @@ def test_system_prompts_mode_preview_and_build(tmp_path: Path):
 
     call_idx = 0
 
-    def fake_teacher(_msgs: list[dict[str, str]]) -> str:
+    def fake_teacher(msgs: list[dict[str, str]]) -> str:
         nonlocal call_idx
         call_idx += 1
-        return json.dumps(
-            [{"prompt": f"Unique user msg {call_idx}_{i}", "response": f"Ideal grounded reply {call_idx}_{i}"} for i in range(6)]
-        )
+        sys_txt = msgs[0]["content"]
+        if "Return ONLY a JSON array of user prompt strings" in sys_txt:
+            return json.dumps([f"Unique user msg {call_idx}_{i}" for i in range(6)])
+        # Step B: assistant reply with embedded ```json [...] ``` block preserved verbatim
+        return f'Ideal grounded reply for {msgs[-1]["content"]}\n```json\n[{{"ok": true}}]\n```'
 
     prev = run_dataset_preview({"mode": "system_prompts", "train_path": str(sp_file)}, fake_teacher, count=6)
     assert prev["ok"] is True
     assert len(prev["samples"]) == 6
     assert prev["samples"][0]["system"] in {"Role: cal_tracker | Compact", "Role: workout | Compact"}
+    assert "```json" in prev["samples"][0]["response"]
 
     cfg = ExperimentConfig(
         name="sys-prompts-test",
@@ -255,12 +259,55 @@ def test_system_prompts_mode_preview_and_build(tmp_path: Path):
             mode="system_prompts",
             train_path=str(sp_file),
             has_per_sample_system=True,
-            num_synthetic_train=8,
+            num_synthetic_train=10,
             num_synthetic_eval=2,
         ),
     )
     bundle = build_or_load_dataset(cfg, TaskSpec(cfg), teacher_fn=fake_teacher)
-    assert bundle.train_count >= 6
+    assert bundle.train_count + bundle.eval_count == 12
     assert bundle.eval_count >= 1
     first_row = json.loads(bundle.train_path.read_text(encoding="utf-8").splitlines()[0])
     assert first_row["messages"][0]["content"] in {"Role: cal_tracker | Compact", "Role: workout | Compact"}
+
+    # Verify sharded generation loops across multiple rounds to hit target_for_shard (>= 10 rows)
+    cfg_shard = ExperimentConfig(
+        name="sys-prompts-shard",
+        output_dir=str(tmp_path / "run_shard"),
+        data=DataConfig(
+            mode="system_prompts",
+            train_path=str(sp_file),
+            has_per_sample_system=True,
+            num_synthetic_train=16,
+            num_synthetic_eval=4,
+        ),
+    )
+    shard_p = generate_dataset_shard(cfg_shard, TaskSpec(cfg_shard), fake_teacher, shard_id=0, num_shards=2)
+    shard_lines = [ln for ln in shard_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(shard_lines) >= 10
+
+
+def test_retrieve_reference_context_ignores_stopwords_and_unrelated_roles(tmp_path: Path):
+    from rightsize_llm.data.dataset_validator import load_domain_knowledge, retrieve_reference_context
+
+    ref = tmp_path / "nutrition_ref.json"
+    ref.write_text(
+        json.dumps(
+            {
+                "foods": [
+                    {"name_en": "Steak", "name_ko": "스테이크", "calories": 480, "protein": 52},
+                    {"name_en": "Korean Ramen", "name_ko": "라면", "calories": 500, "protein": 10},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    chunks = load_domain_knowledge(ref, chunk_chars=800).chunks
+    assert chunks
+
+    # Unrelated role prompts must NOT match generic stopwords like "Role", "Tone", "Lang", "Korean", "casual"
+    assert retrieve_reference_context("Role: notes | Tone: casual | Lang: Korean\nSchema: notes_event", chunks, min_hits=2) == ""
+    assert retrieve_reference_context("Role: christian | Tone: formal | Lang: Korean\nNo JSON.", chunks, min_hits=2) == ""
+    # Nutrition role prompt & Korean particle user query must match accurately
+    assert retrieve_reference_context("Role: cal_tracker | calorie_event food calories protein", chunks, min_hits=2) != ""
+    assert "스테이크" in retrieve_reference_context("스테이크를 150g 먹었는데 칼로리 알려줘", chunks, min_hits=1)

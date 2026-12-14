@@ -353,3 +353,42 @@ def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
     assert "DPO+Inq:" in lb
     assert "| **Generator / Inquisitor Loops** |" in rep
     assert "| Model | Params | Quant | Loop (Type) |" in rep
+
+
+def test_final_candidate_runs_dpo_instead_of_early_escalate(tmp_path: Path):
+    """Earlier candidates early-escalate when too far below target, but the final candidate still runs DPO."""
+    from rightsize_llm.config import TrainingConfig
+
+    data_path = _make_sample_dataset(tmp_path, n=20)
+    cfg = ExperimentConfig(
+        name="final-dpo-test",
+        output_dir=str(tmp_path / "run_final_dpo"),
+        students=["qwen2.5-0.5b", "qwen2.5-1.5b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+        training=TrainingConfig(inquisitor_enabled=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=1000.0,
+            max_params_b=4.0,
+            max_loops_per_model=2,
+            early_escalate_gap_pct=25.0,
+            preflight_latency_check=False,
+        ),
+        workers=1,
+    )
+    backend = _MockBackend(
+        acc_schedule={
+            ("qwen2.5-0.5b", 0): 0.4,  # 40% (< 65%) -> HAS larger model -> early_escalate_too_far
+            ("qwen2.5-1.5b", 0): 0.4,  # 40% (< 65%) -> FINAL model -> must NOT early escalate, runs DPO Loop 1!
+            ("qwen2.5-1.5b", 1): 0.9,  # 90% -> SLA_MET via DPO!
+        },
+        latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 300.0},
+    )
+    engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "", judge_fn=lambda _: "", progress_cb=lambda _: None)
+    summary = engine.run()
+
+    assert summary["winner_model"] == "qwen2.5-1.5b"
+    assert summary["history"][0]["model_key"] == "qwen2.5-0.5b"
+    assert summary["history"][0]["decision"] == "early_escalate_too_far"
+    assert any(h["model_key"] == "qwen2.5-1.5b" and h["loop"] == 1 and h["decision"] == "SLA_MET" for h in summary["history"])
