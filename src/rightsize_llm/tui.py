@@ -1031,12 +1031,17 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                     gpu_constraint = "|".join(p.strip() for p in raw_constraint.replace(",", "|").split("|") if p.strip())
                     state["slurm_constraint"] = gpu_constraint
 
-                if cfg.data.mode in GEN_MODES or cfg.data.augment_with_teacher:
+                if (cfg.data.mode in GEN_MODES or cfg.data.augment_with_teacher) and est.gen_rows > 0:
+                    console.print(
+                        f"\n[dim]Dataset generation: ~{est.gen_rows} rows (~{est.data_gen_min} min on 1 GPU job).\n"
+                        f"Splitting across N parallel Slurm array jobs speeds up generation, but too many jobs add Slurm queue/straggler waits & cold-start overhead "
+                        f"(recommended: {est.rec_shards}; keep 1 for simplest single-job submission).[/dim]"
+                    )
                     shards = max(
                         1,
                         IntPrompt.ask(
-                            "Parallel teacher GPU shards (1 = single GPU)",
-                            default=int(state.get("slurm_shards", "1")),
+                            f"Parallel dataset-generation Slurm array jobs (1 = single job, recommended: {est.rec_shards})",
+                            default=int(state.get("slurm_shards", str(est.rec_shards))),
                         ),
                     )
                     state["slurm_shards"] = str(shards)

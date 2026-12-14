@@ -42,6 +42,18 @@ class ResourceEstimate:
     teacher_b: float
     judge_b: float
     summary_lines: list[str]
+    rec_shards: int = 1
+
+
+def recommend_shards(data_gen_min_single: int, gen_rows: int) -> int:
+    """Recommend Slurm array shard count balancing speedup vs queue/cold-start overhead."""
+    if gen_rows <= 0 or data_gen_min_single < 20:
+        return 1
+    if data_gen_min_single < 60:
+        return 2
+    if data_gen_min_single < 150:
+        return 4
+    return min(8, max(4, math.ceil(data_gen_min_single / 45)))
 
 
 def parse_params_b(model_name: str) -> float:
@@ -209,7 +221,9 @@ def estimate_slurm_resources(
 
     # Walltime estimation
     sec_per_gen_row = 3.5 if teacher_b >= 60 else (1.8 if teacher_b >= 24 else (1.1 if teacher_b >= 11 else 0.7))
-    data_gen_min = math.ceil((gen_rows * sec_per_gen_row / 60.0) / shards) if gen_rows > 0 else 0
+    data_gen_min_single = math.ceil(gen_rows * sec_per_gen_row / 60.0) if gen_rows > 0 else 0
+    rec_shards = recommend_shards(data_gen_min_single, gen_rows)
+    data_gen_min = math.ceil(data_gen_min_single / shards) if gen_rows > 0 else 0
 
     train_eval_float = 0.0
     row_scale = max(0.5, total_rows / 1000.0)
@@ -278,6 +292,7 @@ def estimate_slurm_resources(
         teacher_b=teacher_b,
         judge_b=judge_b,
         summary_lines=summary_lines,
+        rec_shards=rec_shards,
     )
 
 

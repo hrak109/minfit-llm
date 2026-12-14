@@ -85,6 +85,27 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     assert est_small.min_ram_gb <= 32
     assert est_small.cpus_rec == 4
     assert est_small.est_minutes < 90
+    assert est_small.rec_shards == 1
+
+    # Small synthetic generation (< 20 min) recommends 1 shard; larger generation scales to 2 and 4
+    cfg_syn_small = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="qwen2.5:7b"),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="goal_description", num_synthetic_train=300, num_synthetic_eval=50),
+    )
+    assert estimate_slurm_resources(cfg_syn_small).rec_shards == 1
+    cfg_syn_med = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="llama3.3:70b"),
+        students=["gemma4-e4b"],
+        data=DataConfig(mode="goal_description", num_synthetic_train=800, num_synthetic_eval=200),
+    )
+    assert estimate_slurm_resources(cfg_syn_med).rec_shards == 2
+    cfg_syn_large = ExperimentConfig(
+        teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
+        students=["gemma4-e4b"],
+        data=DataConfig(mode="goal_description", num_synthetic_train=2500, num_synthetic_eval=500),
+    )
+    assert estimate_slurm_resources(cfg_syn_large).rec_shards == 4
 
     # 2. Medium workload (31B teacher + Gate-2 judge + 4.5B student, 1600 rows)
     cfg_med = ExperimentConfig(
