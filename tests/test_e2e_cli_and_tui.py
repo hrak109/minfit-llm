@@ -324,3 +324,63 @@ def test_expand_path_and_mid_model_adapter_reuse(tmp_path: Path, monkeypatch):
     summary = engine.run(resume=True)
     assert backend.sft_calls == 0  # Reused saved adapter without re-running Loop 0 SFT
     assert summary["winner_model"] == "llama3.2-1b"
+
+
+def test_inspect_model_loop_filters_and_rich_bracket_escaping(tmp_path: Path):
+    """Verify `rightsize inspect --model --loop` reads per-loop archives and preserves literal [brackets]."""
+    run_dir = tmp_path / "runs" / "bracket-run"
+    p_l0 = run_dir / "models" / "llama3.2-1b" / "loop_0" / "eval_outputs.jsonl"
+    p_l2 = run_dir / "models" / "gemma4-e4b" / "loop_2" / "eval_outputs.jsonl"
+    p_l0.parent.mkdir(parents=True, exist_ok=True)
+    p_l2.parent.mkdir(parents=True, exist_ok=True)
+
+    p_l0.write_text(
+        json.dumps(
+            {
+                "model_key": "llama3.2-1b",
+                "loop": 0,
+                "loop_type": "sft",
+                "category": "ops",
+                "prompt": "[2026-01-01 09:00:00] first prompt",
+                "reply": "first reply",
+                "passed": False,
+                "errors": ["err_l0"],
+                "latency_ms": 50.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    p_l2.write_text(
+        json.dumps(
+            {
+                "model_key": "gemma4-e4b",
+                "loop": 2,
+                "loop_type": "dpo+inquisitor",
+                "category": "ops",
+                "prompt": "[2026-12-26 20:00:00] check brackets",
+                "reply": '```json\n[{"ok": true}]\n```',
+                "passed": False,
+                "errors": ["bad [tag] error"],
+                "latency_ms": 110.0,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res = runner.invoke(
+        cli.app,
+        ["inspect", str(run_dir), "--model", "gemma4-e4b", "--loop", "2", "--status", "fail"],
+    )
+    assert res.exit_code == 0
+    assert "gemma4-e4b" in res.output
+    assert "llama3.2-1b" not in res.output
+    assert "[2026-12-26 20:00:00]" in res.output
+    assert "[{\"ok\": true}]" in res.output
+    assert "[tag]" in res.output
+
+    res_missing = runner.invoke(cli.app, ["inspect", str(run_dir), "--model", "nonexistent"])
+    assert res_missing.exit_code == 0
+    assert "Available checkpoints" in res_missing.output
+    assert "gemma4-e4b (loop 2)" in res_missing.output

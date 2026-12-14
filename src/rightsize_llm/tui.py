@@ -872,7 +872,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             gpu_spec = "<YOUR_GPU>:1"
             gpu_constraint: str | None = None
             time_lim = state.get("slurm_time", "04:00:00")
-            mem = state.get("slurm_mem", "48G")
+            mem = state.get("slurm_mem", "64G")
             shards = 1
 
             if sb_mode == "2":
@@ -904,7 +904,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                 t_name = cfg.teacher.model.lower()
                 is_70b = any(tag in t_name for tag in ("70b", "72b"))
                 is_30b = any(tag in t_name for tag in ("27b", "31b", "32b"))
-                min_ram_g = 64 if (is_70b or max_s_b >= 12.0) else (32 if (is_30b or max_s_b >= 7.0) else 24)
+                min_ram_g = 96 if is_70b else (72 if (is_30b or max_s_b >= 4.0) else (48 if max_s_b >= 2.0 else 32))
                 est_hrs = max(2, min(8, n_students + (1 if cfg.validation.semantic_judge else 0)))
                 rec_time = f"{est_hrs:02d}:00:00"
                 console.print(
@@ -971,16 +971,35 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
     elif choice == "9":
         default_run = state.get("run_dir", "runs/my-distillation-run")
         auto_dir = Path(os.path.expandvars(default_run)).expanduser()
-        if (auto_dir / "eval_outputs.jsonl").exists():
+        has_auto_evals = (auto_dir / "eval_outputs.jsonl").exists() or bool(
+            list(auto_dir.glob("models/*/loop_*/eval_outputs.jsonl"))
+        )
+        if has_auto_evals:
             run_dir = auto_dir
-            console.print(f"[dim]Inspecting: {run_dir / 'eval_outputs.jsonl'}[/dim]")
+            console.print(f"[dim]Inspecting: {run_dir}[/dim]")
         else:
             raw_run = Prompt.ask("Run folder or eval_outputs.jsonl path", default=default_run)
             run_dir = Path(os.path.expandvars(raw_run)).expanduser()
+        per_loop_files = sorted(run_dir.glob("models/*/loop_*/eval_outputs.jsonl")) if run_dir.is_dir() else []
         target_eval = run_dir / "eval_outputs.jsonl" if run_dir.is_dir() else run_dir
-        if not target_eval.exists():
+        if not target_eval.exists() and not per_loop_files:
             console.print(f"[yellow]No eval outputs found at '{target_eval}' yet — run Step 7 first.[/yellow]")
             return
+        model_filter: str | None = None
+        loop_filter: int | None = None
+        if per_loop_files:
+            ckpts = sorted(
+                {f"{f.parent.parent.name} (loop {f.parent.name.replace('loop_', '')})" for f in per_loop_files}
+            )
+            console.print(f"[dim]Available checkpoints: {', '.join(ckpts)}[/dim]")
+            raw_m = Prompt.ask("Filter by model (press Enter for best/all)", default="").strip()
+            model_filter = raw_m or None
+            raw_l = Prompt.ask("Filter by loop # (press Enter for all)", default="").strip()
+            if raw_l:
+                try:
+                    loop_filter = int(raw_l)
+                except ValueError:
+                    console.print(f"[yellow]Ignoring non-integer loop '{raw_l}' — showing all loops.[/yellow]")
         status = Prompt.ask("Show which results?", choices=["all", "pass", "fail"], default="all")
         cat = Prompt.ask("Filter by category (press Enter for all)", default="")
         limit = IntPrompt.ask("How many examples to show?", default=15)
@@ -988,6 +1007,8 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             run_path=run_dir,
             status=status,
             category=cat.strip() or None,
+            model=model_filter,
+            loop=loop_filter,
             limit=limit,
         )
 

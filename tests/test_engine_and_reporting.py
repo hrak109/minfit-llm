@@ -205,3 +205,151 @@ def test_final_turn_only_loss_masking_excludes_poisoned_prior_turns():
     labels = [-100, -100, -100, -100, 10, 11, -100, -100, -100, -100, 20, 21]
     masked = mask_to_final_response_only(input_ids, labels, response_token_ids=[99, 100])
     assert masked == [-100, -100, -100, -100, -100, -100, -100, -100, -100, -100, 20, 21]
+
+
+def test_inquisitor_probe_generation_filters_leakage_and_invalid_outputs():
+    from rightsize_llm.engine.inquisitor import generate_inquisitor_probes
+    from rightsize_llm.task import TaskSpec
+
+    cfg = ExperimentConfig(
+        name="inq-unit",
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+    )
+    task = TaskSpec(cfg)
+    train_rows = [
+        {
+            "messages": [
+                {"role": "system", "content": "Format JSON"},
+                {"role": "user", "content": "Process unique record #10 for customer 10"},
+                {"role": "assistant", "content": '```json\n{"ok": true}\n```'},
+            ],
+            "meta": {"prompt": "Process unique record #10 for customer 10", "category": "ops"},
+        }
+    ]
+    eval_rows = [
+        {
+            "prompt": "Process unique record #0 for customer 0",
+            "category": "ops",
+            "student_messages": [
+                {"role": "system", "content": "Format JSON"},
+                {"role": "user", "content": "Process unique record #0 for customer 0"},
+            ],
+        }
+    ]
+
+    def fake_teacher(msgs: list[dict[str, str]]) -> str:
+        user_txt = msgs[-1]["content"]
+        if "Top observed failure modes" in user_txt:
+            return json.dumps(
+                [
+                    {"prompt": "Process unique record #0 for customer 0", "category": "ops", "target_error": "leaked"},
+                    {"prompt": "Handle billing edge case #99 with missing zip", "category": "ops", "target_error": "json"},
+                    {"prompt": "Handle billing edge case #100 with bad token", "category": "ops", "target_error": "json"},
+                ]
+            )
+        if "#100" in user_txt:
+            return "not json at all"
+        return '```json\n{"ok": true}\n```'
+
+    probes = generate_inquisitor_probes(
+        task=task,
+        teacher_fn=fake_teacher,
+        error_breakdown={"json_decode_error": 3},
+        sample_failures=[{"category": "ops", "errors": ["json_decode_error"]}],
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+        num_probes=5,
+        workers=1,
+    )
+    assert len(probes) == 1
+    assert "#99" in probes[0].prompt
+    assert all("record #0" not in p.prompt for p in probes)
+
+    # Graceful empty return on unparseable teacher output
+    assert (
+        generate_inquisitor_probes(
+            task=task,
+            teacher_fn=lambda _: "unparseable garbage",
+            error_breakdown={"json_decode_error": 1},
+            sample_failures=[],
+            train_rows=train_rows,
+            eval_rows=eval_rows,
+            num_probes=3,
+            workers=1,
+        )
+        == []
+    )
+
+
+def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
+    from rightsize_llm.config import TrainingConfig
+    from rightsize_llm.reporting.report import render_leaderboard_md, render_research_report_md
+
+    data_path = _make_sample_dataset(tmp_path, n=20)
+    cfg = ExperimentConfig(
+        name="inq-orch",
+        output_dir=str(tmp_path / "run_inq"),
+        students=["qwen2.5-0.5b", "qwen2.5-1.5b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+        training=TrainingConfig(inquisitor_enabled=True, inquisitor_probes_per_loop=2, dpo_mine_max_prompts=10),
+        targets=SizingTargets(
+            min_accuracy_pct=95.0,
+            max_p95_latency_ms=3000.0,
+            max_params_b=4.0,
+            max_loops_per_model=2,
+            early_escalate_gap_pct=25.0,
+        ),
+        workers=1,
+    )
+    backend = _MockBackend(
+        acc_schedule={
+            ("qwen2.5-0.5b", 0): 0.8,
+            ("qwen2.5-0.5b", 1): 0.9,  # < 95.0 -> max_loops_reached (also exercises winner=None report)
+            ("qwen2.5-1.5b", 0): 0.8,
+            ("qwen2.5-1.5b", 1): 0.7,  # worse than Loop 0 -> must not overwrite best eval_outputs.jsonl
+        },
+        latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 400.0},
+    )
+
+    def fake_teacher(msgs: list[dict[str, str]]) -> str:
+        user_txt = msgs[-1]["content"]
+        if "Top observed failure modes" in user_txt:
+            return json.dumps(
+                [
+                    {"prompt": "Synthetic stress case A #777", "category": "ops", "target_error": "json"},
+                    {"prompt": "Synthetic stress case B #888", "category": "ops", "target_error": "json"},
+                ]
+            )
+        return '```json\n{"ok": true}\n```'
+
+    engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=fake_teacher, judge_fn=lambda _: "", progress_cb=lambda _: None)
+    summary = engine.run()
+
+    assert summary["winner_model"] is None
+    lsum = summary["loop_summary"]
+    assert lsum["sft_generator_loops"] == 2
+    assert lsum["dpo_inquisitor_loops"] == 2
+    assert lsum["total_inquisitor_probes"] == 4
+    assert lsum["total_inquisitor_pairs"] > 0
+
+    h_05_l0, h_05_l1 = summary["history"][0], summary["history"][1]
+    assert h_05_l0["loop_type"] == "sft"
+    assert h_05_l1["loop_type"] == "dpo+inquisitor"
+    assert h_05_l1["inquisitor_probes"] == 2
+
+    run_dir = tmp_path / "run_inq"
+    assert (run_dir / "models" / "qwen2.5-0.5b" / "loop_0" / "eval_outputs.jsonl").exists()
+    assert (run_dir / "models" / "qwen2.5-0.5b" / "loop_1" / "eval_outputs.jsonl").exists()
+    assert (run_dir / "models" / "qwen2.5-1.5b" / "loop_1" / "eval_outputs.jsonl").exists()
+
+    # Best checkpoint across models (qwen2.5-0.5b Loop 1 @ 90%) must remain in root eval_outputs.jsonl
+    root_rows = [json.loads(ln) for ln in (run_dir / "eval_outputs.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert root_rows and all(r["model_key"] == "qwen2.5-0.5b" and r["loop"] == 1 for r in root_rows)
+
+    lb = render_leaderboard_md(summary)
+    rep = render_research_report_md(summary)
+    assert "**2** SFT generator + **2** DPO/Inquisitor refinement loops" in lb
+    assert "DPO+Inq:" in lb
+    assert "| **Generator / Inquisitor Loops** |" in rep
+    assert "| Model | Params | Quant | Loop (Type) |" in rep

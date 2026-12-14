@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 import typer
 
@@ -342,9 +343,11 @@ def init(
     load_in_4bit = True
     quants = ["q4_k_m"]
     router_on = False
+    max_loops = 3
+    inquisitor_on = True
 
     if typer.confirm(
-        "Configure advanced / non-default options? (vLLM/API teacher, custom plugin, 16-bit LoRA, extra GGUF quants, search strategy, ONNX router)",
+        "Configure advanced / non-default options? (vLLM/API teacher, custom plugin, 16-bit LoRA, extra GGUF quants, search strategy, Inquisitor/loops, ONNX router)",
         default=False,
     ):
         teacher_provider = typer.prompt("Teacher provider (ollama / vllm / openai_compat)", default=teacher_provider)
@@ -367,6 +370,8 @@ def init(
         load_in_4bit = typer.confirm("Use 4-bit QLoRA for student training? (No = 16-bit LoRA)", default=True)
         quants_raw = typer.prompt("Export GGUF quantizations (comma-separated: q4_k_m, q8_0, f16)", default="q4_k_m")
         quants = [q.strip().lower() for q in quants_raw.split(",") if q.strip()] or ["q4_k_m"]
+        max_loops = max(1, int(typer.prompt("Max loops per model (1 SFT + N-1 DPO/Inquisitor)", default="3")))
+        inquisitor_on = typer.confirm("Enable Inquisitor adversarial hard-probe generator during DPO loops?", default=True)
         router_on = typer.confirm("Train optional ONNX INT8 complexity router on the winning student?", default=False)
 
     resolved_students = order_students_by_size(students)
@@ -413,12 +418,13 @@ def init(
             semantic_judge=semantic_judge,
             semantic_rubric=semantic_rubric,
         ),
-        training=TrainingConfig(load_in_4bit=load_in_4bit, quants=quants),
+        training=TrainingConfig(load_in_4bit=load_in_4bit, quants=quants, inquisitor_enabled=inquisitor_on),
         targets=SizingTargets(
             min_accuracy_pct=min_acc,
             min_tokens_per_sec=min_tps,
             max_p95_latency_ms=None,
             max_params_b=max_params,
+            max_loops_per_model=max_loops,
             search_strategy=strategy,  # type: ignore[arg-type]
         ),
         router=RouterConfig(enabled=router_on),
@@ -578,15 +584,41 @@ def inspect(
     run_path: Path = typer.Argument(..., help="Path to run directory or eval_outputs.jsonl"),
     status: str = typer.Option("all", "--status", help="Filter: all, pass, or fail"),
     category: Optional[str] = typer.Option(None, "--category", help="Filter by sample category"),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Filter by student model key (e.g. gemma4-e4b)"),
+    loop: Optional[int] = typer.Option(None, "--loop", "-l", help="Filter by loop number (e.g. 0, 1, 2)"),
     limit: int = typer.Option(20, "--limit", help="Maximum entries to print"),
 ) -> None:
     """Inspect qualitative pass/fail model outputs from eval_outputs.jsonl."""
-    target = run_path / "eval_outputs.jsonl" if run_path.is_dir() else run_path
-    if not target.exists():
-        console.print(f"[red]File not found:[/red] {target}")
+    source_files: list[Path] = []
+    display_target: Path
+    if run_path.is_dir():
+        per_loop_files = sorted(run_path.glob("models/*/loop_*/eval_outputs.jsonl"))
+        root_eval = run_path / "eval_outputs.jsonl"
+        if model is not None or loop is not None:
+            source_files = per_loop_files if per_loop_files else ([root_eval] if root_eval.exists() else [])
+            display_target = run_path
+        elif root_eval.exists():
+            source_files = [root_eval]
+            display_target = root_eval
+        elif per_loop_files:
+            source_files = [per_loop_files[-1]]
+            display_target = per_loop_files[-1]
+        else:
+            display_target = root_eval
+    else:
+        display_target = run_path
+        if run_path.exists():
+            source_files = [run_path]
+
+    if not source_files:
+        console.print(f"[red]File not found:[/red] {display_target}")
         raise typer.Exit(code=1)
 
-    rows = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows: list[dict[str, Any]] = []
+    for sf in source_files:
+        rows.extend(json.loads(line) for line in sf.read_text(encoding="utf-8").splitlines() if line.strip())
+
+    model_q = model.strip().lower() if model else None
     filtered = []
     for r in rows:
         if status == "pass" and not r.get("passed"):
@@ -595,19 +627,31 @@ def inspect(
             continue
         if category and r.get("category") != category:
             continue
+        if model_q and model_q not in str(r.get("model_key", "")).lower():
+            continue
+        if loop is not None and r.get("loop") != loop:
+            continue
         filtered.append(r)
 
-    console.print(f"[bold]Showing {min(len(filtered), limit)} of {len(filtered)} matching outputs[/bold] ({target})\n")
+    if not filtered and rows:
+        avail = sorted({(str(r.get("model_key", "?")), r.get("loop")) for r in rows}, key=lambda x: (x[0], str(x[1])))
+        avail_str = ", ".join(f"{mk} (loop {lp})" for mk, lp in avail)
+        console.print(f"[yellow]No matching outputs for filter.[/yellow] Available checkpoints: {avail_str}")
+        return
+
+    console.print(f"[bold]Showing {min(len(filtered), limit)} of {len(filtered)} matching outputs[/bold] ({display_target})\n")
     for idx, r in enumerate(filtered[:limit], 1):
         badge = "[green]PASS[/green]" if r.get("passed") else "[red]FAIL[/red]"
+        ltype = f" ({r.get('loop_type')})" if r.get("loop_type") else ""
         console.print(
-            f"{badge} [cyan]#{idx}[/cyan] model={r.get('model_key')} loop={r.get('loop')} "
-            f"cat={r.get('category')} ({r.get('latency_ms')} ms)"
+            f"{badge} [cyan]#{idx}[/cyan] model={escape(str(r.get('model_key')))} loop={r.get('loop')}{escape(ltype)} "
+            f"cat={escape(str(r.get('category')))} ({r.get('latency_ms')} ms)"
         )
-        console.print(f"  [bold]IN :[/bold] {r.get('prompt', '')}")
-        console.print(f"  [bold]OUT:[/bold] {str(r.get('reply', '')).strip()}")
+        console.print(f"  [bold]IN :[/bold] {escape(str(r.get('prompt', '')))}")
+        console.print(f"  [bold]OUT:[/bold] {escape(str(r.get('reply', '')).strip())}")
         if not r.get("passed") and r.get("errors"):
-            console.print(f"  [red]ERR:[/red] {', '.join(r['errors'])}")
+            err_str = ", ".join(str(e) for e in r["errors"])
+            console.print(f"  [red]ERR:[/red] {escape(err_str)}")
         console.print()
 
 
@@ -843,7 +887,7 @@ def slurm_gen(
     gpu: str = typer.Option("<YOUR_GPU>:1", help="Slurm GPU gres spec (e.g. l40s:1, a100:1, or '1' with --gpu-constraint)"),
     gpu_constraint: Optional[str] = typer.Option(None, "--gpu-constraint", help="Optional Slurm --constraint expression (e.g. 'l40s|a100|h100')"),
     time_limit: str = typer.Option("04:00:00", help="Slurm walltime limit"),
-    mem: str = typer.Option("48G", help="Memory request"),
+    mem: str = typer.Option("64G", help="Memory request"),
     shards: int = typer.Option(1, "--shards", help="Number of parallel GPU shards for teacher generation (1 = single-GPU)"),
     start_ollama: bool = typer.Option(True, "--start-ollama/--no-start-ollama", help="Auto-start isolated ollama serve inside each Slurm job"),
     ollama_models_dir: Optional[Path] = typer.Option(None, "--ollama-models-dir", help="Custom OLLAMA_MODELS directory for the Slurm job"),

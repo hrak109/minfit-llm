@@ -14,6 +14,7 @@ from typing import Any, Callable, Protocol
 
 from rightsize_llm.config import ExperimentConfig, expand_path
 from rightsize_llm.data.dataset_builder import DatasetBundle, build_or_load_dataset
+from rightsize_llm.engine.inquisitor import InquisitorProbe, generate_inquisitor_probes
 from rightsize_llm.eval.validators import evaluate_two_gate
 from rightsize_llm.llm.client import LLMClient
 from rightsize_llm.models.registry import ModelSpec, order_students_by_size
@@ -42,6 +43,15 @@ class EvalOutput:
 
 
 @dataclass
+class DpoMiningStats:
+    total_pairs: int = 0
+    mined_pairs: int = 0
+    inquisitor_probes: int = 0
+    inquisitor_pairs: int = 0
+    extra_pairs: int = 0
+
+
+@dataclass
 class LoopRecord:
     model_key: str
     params_b: float
@@ -56,6 +66,10 @@ class LoopRecord:
     avg_latency_ms: float
     weights_gb: float
     decision: str
+    loop_type: str = "sft"
+    dpo_pairs: int = 0
+    inquisitor_probes: int = 0
+    inquisitor_pairs: int = 0
     avg_tokens_per_sec: float = 0.0
     delta_pct: float = 0.0
     mcnemar: dict[str, Any] | None = None
@@ -198,6 +212,7 @@ class AdaptiveSizingEngine:
         self.progress = progress_cb or print
         self.run_dir = Path(config.output_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        self._overall_best_pass_rate: float = -1.0
 
     def _free_ollama_vram(self, extra_tag: str | None = None) -> None:
         """Evict loaded Ollama models from GPU VRAM before PyTorch training or switching models."""
@@ -327,9 +342,33 @@ class AdaptiveSizingEngine:
         served_tag: str,
         train_rows: list[dict],
         out_path: Path,
-        max_prompts: int = 200,
-    ) -> int:
-        subset = train_rows[:max_prompts]
+        max_prompts: int | None = None,
+        inquisitor_probes: list[InquisitorProbe] | None = None,
+    ) -> DpoMiningStats:
+        limit = self.config.training.dpo_mine_max_prompts if max_prompts is None else max_prompts
+        subset = train_rows[:limit]
+        combined: list[tuple[dict, str]] = [(r, "train_mine") for r in subset]
+        probe_list = list(inquisitor_probes or [])
+        for probe in probe_list:
+            combined.append(
+                (
+                    {
+                        "messages": probe.messages,
+                        "meta": {
+                            "prompt": probe.prompt,
+                            "category": probe.category,
+                            "target_error": probe.target_error,
+                            "source": "inquisitor",
+                        },
+                    },
+                    "inquisitor",
+                )
+            )
+
+        if not combined:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text("", encoding="utf-8")
+            return DpoMiningStats(inquisitor_probes=len(probe_list))
 
         # Phase 1: Generate all student replies while student stays hot in VRAM
         def _gen_one(idx: int, row: dict) -> tuple[int, str]:
@@ -338,20 +377,22 @@ class AdaptiveSizingEngine:
 
         replies_by_idx: dict[int, str] = {}
         with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
-            futs = [pool.submit(_gen_one, idx, r) for idx, r in enumerate(subset)]
+            futs = [pool.submit(_gen_one, idx, r) for idx, (r, _) in enumerate(combined)]
             for fut in as_completed(futs):
                 idx, reply = fut.result()
                 replies_by_idx[idx] = reply
 
         if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
             getattr(self.backend, "client").unload_model(served_tag)
+            time.sleep(0.5)
 
         # Phase 2: Grade all replies (Gate 1 + optional Gate 2 judge) and collect DPO pairs
-        def _grade_one(idx: int, row: dict) -> tuple[int, dict | None]:
+        def _grade_one(idx: int, row: dict, source: str) -> tuple[int, dict | None, str]:
             msgs = row["messages"]
             prompt_msgs = msgs[:-1]
             chosen = msgs[-1]["content"]
-            meta = row.get("meta") or {}
+            meta = dict(row.get("meta") or {})
+            meta["source"] = source
             sys_p = msgs[0]["content"] if (msgs and msgs[0].get("role") == "system") else None
             sample = TaskSample(
                 prompt=meta.get("prompt", msgs[-2]["content"]),
@@ -375,23 +416,38 @@ class AdaptiveSizingEngine:
                 if syn and syn.strip() != chosen.strip():
                     rejected = syn.strip()
             if not rejected:
-                return idx, None
-            return idx, {
-                "prompt": prompt_msgs,
-                "chosen": [{"role": "assistant", "content": chosen}],
-                "rejected": [{"role": "assistant", "content": rejected}],
-                "meta": meta,
-            }
+                return idx, None, source
+            return (
+                idx,
+                {
+                    "prompt": prompt_msgs,
+                    "chosen": [{"role": "assistant", "content": chosen}],
+                    "rejected": [{"role": "assistant", "content": rejected}],
+                    "meta": meta,
+                },
+                source,
+            )
 
-        graded_by_idx: dict[int, dict | None] = {}
+        graded_by_idx: dict[int, tuple[dict | None, str]] = {}
         with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
-            futs = [pool.submit(_grade_one, idx, r) for idx, r in enumerate(subset)]
+            futs = [pool.submit(_grade_one, idx, r, src) for idx, (r, src) in enumerate(combined)]
             for fut in as_completed(futs):
-                idx, pair = fut.result()
-                graded_by_idx[idx] = pair
+                idx, pair, src = fut.result()
+                graded_by_idx[idx] = (pair, src)
 
-        pairs: list[dict] = [graded_by_idx[i] for i in range(len(subset)) if graded_by_idx.get(i) is not None]  # type: ignore[misc]
+        pairs: list[dict] = []
+        mined_cnt = 0
+        inq_cnt = 0
+        for i in range(len(combined)):
+            pair, src = graded_by_idx.get(i, (None, ""))
+            if pair is not None:
+                pairs.append(pair)
+                if src == "inquisitor":
+                    inq_cnt += 1
+                else:
+                    mined_cnt += 1
 
+        extra_cnt = 0
         extra_path = self.config.training.extra_dpo_path
         if extra_path:
             ep = expand_path(extra_path)
@@ -399,12 +455,19 @@ class AdaptiveSizingEngine:
                 extra_rows = [json.loads(line) for line in ep.read_text(encoding="utf-8").splitlines() if line.strip()]
                 for _ in range(max(1, self.config.training.extra_dpo_repeat)):
                     pairs.extend(extra_rows)
+                    extra_cnt += len(extra_rows)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", encoding="utf-8") as f:
             for p in pairs:
                 f.write(json.dumps(p, ensure_ascii=False) + "\n")
-        return len(pairs)
+        return DpoMiningStats(
+            total_pairs=len(pairs),
+            mined_pairs=mined_cnt,
+            inquisitor_probes=len(probe_list),
+            inquisitor_pairs=inq_cnt,
+            extra_pairs=extra_cnt,
+        )
 
     def _evaluate_student_candidate(
         self,
@@ -453,6 +516,7 @@ class AdaptiveSizingEngine:
                 avg_latency_ms=pre_p95,
                 weights_gb=spec.est_q4_size_gb,
                 decision=f"pruned:{pre_reason}",
+                loop_type="pruned",
             )
             history.append(rec)
             self._persist_reports(bundle, history, None, None)
@@ -481,6 +545,8 @@ class AdaptiveSizingEngine:
         for loop_idx in range(start_loop, targets.max_loops_per_model):
             loop_dir = model_root / f"loop_{loop_idx}"
             tag = f"{self.config.name}-{spec.key}-l{loop_idx}".lower().replace("_", "-")
+            dpo_stats = DpoMiningStats()
+            loop_type = "sft"
             if loop_idx == 0:
                 saved_sft = loop_dir / "sft" / "final"
                 if resume and (saved_sft / "adapter_config.json").exists():
@@ -493,21 +559,88 @@ class AdaptiveSizingEngine:
             else:
                 assert current_adapter is not None
                 saved_dpo = loop_dir / "dpo" / "final"
+                dpo_path = loop_dir / "dpo_pairs.jsonl"
+                inq_path = loop_dir / "inquisitor_probes.jsonl"
                 if resume and (saved_dpo / "adapter_config.json").exists():
                     self.progress(f"[RESUME] [{spec.key} | Loop {loop_idx}] Reusing existing DPO adapter -> {saved_dpo}")
                     current_adapter = saved_dpo
+                    inq_cnt = (
+                        sum(1 for ln in inq_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+                        if inq_path.exists()
+                        else 0
+                    )
+                    dpo_cnt = (
+                        sum(1 for ln in dpo_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+                        if dpo_path.exists()
+                        else 0
+                    )
+                    dpo_stats = DpoMiningStats(total_pairs=dpo_cnt, inquisitor_probes=inq_cnt)
+                    loop_type = "dpo+inquisitor" if inq_cnt > 0 else "dpo"
                 else:
-                    dpo_path = loop_dir / "dpo_pairs.jsonl"
-                    n_pairs = self._mine_dpo_pairs(best_tag, train_rows, dpo_path)
-                    if n_pairs == 0:
+                    inq_probes: list[InquisitorProbe] = []
+                    if (
+                        self.config.training.inquisitor_enabled
+                        and self.config.training.inquisitor_probes_per_loop > 0
+                        and best_rec is not None
+                        and (best_rec.error_breakdown or best_rec.sample_failures)
+                    ):
+                        self._free_ollama_vram(extra_tag=best_tag or None)
+                        self.progress(
+                            f"[{spec.key} | Loop {loop_idx}] Inquisitor synthesizing up to "
+                            f"{self.config.training.inquisitor_probes_per_loop} adversarial probes..."
+                        )
+                        inq_probes = generate_inquisitor_probes(
+                            task=self.task,
+                            teacher_fn=self.teacher_fn,
+                            error_breakdown=best_rec.error_breakdown,
+                            sample_failures=best_rec.sample_failures,
+                            train_rows=train_rows,
+                            eval_rows=eval_rows,
+                            num_probes=self.config.training.inquisitor_probes_per_loop,
+                            workers=self.config.workers,
+                            seed=self.config.training.seed + loop_idx,
+                        )
+                        if inq_probes:
+                            loop_dir.mkdir(parents=True, exist_ok=True)
+                            with inq_path.open("w", encoding="utf-8") as ipf:
+                                for pr in inq_probes:
+                                    ipf.write(json.dumps(asdict(pr), ensure_ascii=False) + "\n")
+                        if self._teacher_client:
+                            self._teacher_client.unload_model(self.config.teacher.model)
+                            time.sleep(0.5)
+
+                    dpo_stats = self._mine_dpo_pairs(best_tag, train_rows, dpo_path, inquisitor_probes=inq_probes)
+                    loop_type = "dpo+inquisitor" if dpo_stats.inquisitor_probes > 0 else "dpo"
+                    if dpo_stats.total_pairs == 0:
                         self.progress(f"[{spec.key} | Loop {loop_idx}] No DPO failure pairs mined; stopping loops.")
                         break
                     self._free_ollama_vram(extra_tag=best_tag or None)
-                    self.progress(f"[{spec.key} | Loop {loop_idx}] Running DPO on {n_pairs} mined/hard pairs...")
+                    self.progress(
+                        f"[{spec.key} | Loop {loop_idx}] Running DPO ({loop_type}) on {dpo_stats.total_pairs} pairs "
+                        f"(mined={dpo_stats.mined_pairs}, inquisitor={dpo_stats.inquisitor_pairs}/{dpo_stats.inquisitor_probes} probes)..."
+                    )
                     current_adapter = self.backend.train_dpo(spec, dpo_path, current_adapter, loop_dir / "dpo")
 
             served_tag, weights_gb = self.backend.export_student(spec, current_adapter, loop_dir / "gguf", tag)
             ev = self._evaluate_served_model(served_tag, eval_rows)
+
+            # Archive per-loop outputs so any (model, loop) checkpoint can be inspected later
+            loop_dir.mkdir(parents=True, exist_ok=True)
+            loop_eval_path = loop_dir / "eval_outputs.jsonl"
+            with loop_eval_path.open("w", encoding="utf-8") as lef:
+                for er in ev.all_rows:
+                    lef.write(
+                        json.dumps(
+                            {
+                                "model_key": spec.key,
+                                "loop": loop_idx,
+                                "loop_type": loop_type,
+                                **er,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
 
             delta_pct = round(ev.pass_rate_pct - best_rec.pass_rate_pct, 2) if best_rec else 0.0
             mc = mcnemar_test(best_outcomes, ev.outcomes) if best_outcomes else None
@@ -543,6 +676,10 @@ class AdaptiveSizingEngine:
                 avg_tokens_per_sec=ev.avg_tokens_per_sec,
                 weights_gb=weights_gb,
                 decision=decision,
+                loop_type=loop_type,
+                dpo_pairs=dpo_stats.total_pairs,
+                inquisitor_probes=dpo_stats.inquisitor_probes,
+                inquisitor_pairs=dpo_stats.inquisitor_pairs,
                 delta_pct=delta_pct,
                 mcnemar=mc,
                 by_category=ev.by_category,
@@ -551,9 +688,10 @@ class AdaptiveSizingEngine:
                 artifact_dir=str(loop_dir / "gguf"),
             )
             history.append(rec)
-            self._persist_reports(bundle, history, rec if decision == "SLA_MET" else None, best_rec or rec)
+            loop_best = best_rec if (best_rec and best_rec.pass_rate_pct > rec.pass_rate_pct) else rec
+            self._persist_reports(bundle, history, rec if decision == "SLA_MET" else None, loop_best)
             self.progress(
-                f"[{spec.key} | Loop {loop_idx}] Pass={ev.pass_rate_pct}% [{ev.ci_low_pct}-{ev.ci_high_pct}%] "
+                f"[{spec.key} | Loop {loop_idx} ({loop_type})] Pass={ev.pass_rate_pct}% [{ev.ci_low_pct}-{ev.ci_high_pct}%] "
                 f"| Speed={ev.avg_tokens_per_sec} tok/s | P95={ev.p95_latency_ms}ms | Size={weights_gb}GB -> {decision}"
             )
 
@@ -561,20 +699,10 @@ class AdaptiveSizingEngine:
                 best_rec = rec
                 best_tag = served_tag
                 best_outcomes = ev.outcomes
-                eval_out_path = self.run_dir / "eval_outputs.jsonl"
-                with eval_out_path.open("w", encoding="utf-8") as ef:
-                    for er in ev.all_rows:
-                        ef.write(
-                            json.dumps(
-                                {
-                                    "model_key": spec.key,
-                                    "loop": loop_idx,
-                                    **er,
-                                },
-                                ensure_ascii=False,
-                            )
-                            + "\n"
-                        )
+
+            if ev.pass_rate_pct >= self._overall_best_pass_rate:
+                self._overall_best_pass_rate = ev.pass_rate_pct
+                shutil.copyfile(loop_eval_path, self.run_dir / "eval_outputs.jsonl")
 
             if decision == "SLA_MET":
                 return True, best_rec, best_tag
@@ -582,6 +710,52 @@ class AdaptiveSizingEngine:
                 break
 
         return False, best_rec, best_tag
+
+    @staticmethod
+    def _build_loop_summary(history: list[LoopRecord]) -> dict[str, Any]:
+        non_pruned = [h for h in history if not h.decision.startswith("pruned:") and h.loop_type != "pruned"]
+        sft_loops = sum(1 for h in non_pruned if h.loop == 0)
+        dpo_inq_loops = sum(1 for h in non_pruned if h.loop >= 1)
+        total_inq_probes = sum(h.inquisitor_probes for h in non_pruned)
+        total_inq_pairs = sum(h.inquisitor_pairs for h in non_pruned)
+
+        per_model_map: dict[str, dict[str, Any]] = {}
+        for h in history:
+            entry = per_model_map.setdefault(
+                h.model_key,
+                {
+                    "model_key": h.model_key,
+                    "sft_loops": 0,
+                    "dpo_loops": 0,
+                    "inquisitor_loops": 0,
+                    "inquisitor_probes": 0,
+                    "inquisitor_pairs": 0,
+                    "best_pass_rate_pct": 0.0,
+                    "final_decision": h.decision,
+                },
+            )
+            is_pruned = h.decision.startswith("pruned:") or h.loop_type == "pruned"
+            if not is_pruned:
+                if h.loop == 0:
+                    entry["sft_loops"] += 1
+                else:
+                    entry["dpo_loops"] += 1
+                    if h.loop_type == "dpo+inquisitor" or h.inquisitor_probes > 0:
+                        entry["inquisitor_loops"] += 1
+                entry["inquisitor_probes"] += h.inquisitor_probes
+                entry["inquisitor_pairs"] += h.inquisitor_pairs
+                if h.pass_rate_pct > entry["best_pass_rate_pct"]:
+                    entry["best_pass_rate_pct"] = h.pass_rate_pct
+            entry["final_decision"] = h.decision
+
+        return {
+            "total_loops": len(non_pruned),
+            "sft_generator_loops": sft_loops,
+            "dpo_inquisitor_loops": dpo_inq_loops,
+            "total_inquisitor_probes": total_inq_probes,
+            "total_inquisitor_pairs": total_inq_pairs,
+            "per_model": list(per_model_map.values()),
+        }
 
     def _persist_reports(
         self,
@@ -602,6 +776,7 @@ class AdaptiveSizingEngine:
             "leakage": asdict(bundle.leakage),
             "winner_model": winner.model_key if winner else None,
             "winner_loop": winner.loop if winner else None,
+            "loop_summary": self._build_loop_summary(history),
             "best_record": asdict(selected) if selected else None,
             "history": [asdict(h) for h in history],
             "router_metrics": router_metrics,
@@ -647,7 +822,10 @@ class AdaptiveSizingEngine:
                 rec = LoopRecord(**{k: v for k, v in item.items() if k in valid_fields})
                 history.append(rec)
                 completed_map[(rec.model_key, rec.loop)] = rec
+            self._overall_best_pass_rate = max((h.pass_rate_pct for h in history), default=-1.0)
             self.progress(f"[RESUME] Loaded {len(history)} prior loop record(s) from {summary_path}")
+        else:
+            self._overall_best_pass_rate = -1.0
 
         winner: LoopRecord | None = None
         winner_tag = ""

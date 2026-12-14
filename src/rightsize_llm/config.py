@@ -105,6 +105,9 @@ class TrainingConfig(BaseModel):
     quants: list[str] = Field(default_factory=lambda: ["q4_k_m"])
     skip_merged_save: bool = True
     train_final_turn_only: bool = True
+    inquisitor_enabled: bool = True
+    inquisitor_probes_per_loop: int = 30
+    dpo_mine_max_prompts: int = 200
     extra_dpo_path: str | None = None
     extra_dpo_repeat: int = 3
     hf_token_env: str = "HF_TOKEN"

@@ -5,15 +5,107 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+def _resolve_loop_summary(run_summary: dict[str, Any]) -> dict[str, Any]:
+    """Read `loop_summary` or derive backward-compatible counts from `history`."""
+    if run_summary.get("loop_summary"):
+        return run_summary["loop_summary"]
+    history = run_summary.get("history") or []
+    non_pruned = [
+        h for h in history if not str(h.get("decision", "")).startswith("pruned:") and h.get("loop_type") != "pruned"
+    ]
+    sft_loops = sum(1 for h in non_pruned if int(h.get("loop", 0)) == 0)
+    dpo_loops = sum(1 for h in non_pruned if int(h.get("loop", 0)) >= 1)
+    inq_probes = sum(int(h.get("inquisitor_probes", 0)) for h in non_pruned)
+    inq_pairs = sum(int(h.get("inquisitor_pairs", 0)) for h in non_pruned)
+
+    per_model_map: dict[str, dict[str, Any]] = {}
+    for h in history:
+        mk = str(h.get("model_key", "unknown"))
+        entry = per_model_map.setdefault(
+            mk,
+            {
+                "model_key": mk,
+                "sft_loops": 0,
+                "dpo_loops": 0,
+                "inquisitor_loops": 0,
+                "inquisitor_probes": 0,
+                "inquisitor_pairs": 0,
+                "best_pass_rate_pct": 0.0,
+                "final_decision": h.get("decision", ""),
+            },
+        )
+        is_pruned = str(h.get("decision", "")).startswith("pruned:") or h.get("loop_type") == "pruned"
+        if not is_pruned:
+            if int(h.get("loop", 0)) == 0:
+                entry["sft_loops"] += 1
+            else:
+                entry["dpo_loops"] += 1
+                if h.get("loop_type") == "dpo+inquisitor" or int(h.get("inquisitor_probes", 0)) > 0:
+                    entry["inquisitor_loops"] += 1
+            entry["inquisitor_probes"] += int(h.get("inquisitor_probes", 0))
+            entry["inquisitor_pairs"] += int(h.get("inquisitor_pairs", 0))
+            pr = float(h.get("pass_rate_pct", 0.0))
+            if pr > entry["best_pass_rate_pct"]:
+                entry["best_pass_rate_pct"] = pr
+        entry["final_decision"] = h.get("decision", "")
+
+    return {
+        "total_loops": len(non_pruned),
+        "sft_generator_loops": sft_loops,
+        "dpo_inquisitor_loops": dpo_loops,
+        "total_inquisitor_probes": inq_probes,
+        "total_inquisitor_pairs": inq_pairs,
+        "per_model": list(per_model_map.values()),
+    }
+
+
+def _format_loop_cell(rec: dict[str, Any]) -> str:
+    lp = int(rec.get("loop", 0))
+    dec = str(rec.get("decision", ""))
+    ltype = rec.get("loop_type")
+    if ltype == "pruned" or dec.startswith("pruned:"):
+        return f"{lp} (pruned)"
+    if lp == 0:
+        return "0 (SFT)"
+    dpo_p = int(rec.get("dpo_pairs", 0))
+    inq_p = int(rec.get("inquisitor_probes", 0))
+    if inq_p > 0:
+        return f"{lp} (DPO+Inq: {dpo_p}p/{inq_p}inq)"
+    if dpo_p > 0:
+        return f"{lp} (DPO: {dpo_p}p)"
+    return f"{lp} (DPO)"
+
+
 def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
     """Render LEADERBOARD.md for all evaluated (student, loop) runs."""
     t = run_summary["targets"]
+    lsum = _resolve_loop_summary(run_summary)
     speed_parts: list[str] = []
     if t.get("min_tokens_per_sec") is not None:
         speed_parts.append(f"speed >= **{t['min_tokens_per_sec']} tok/s**")
     if t.get("max_p95_latency_ms") is not None:
         speed_parts.append(f"P95 latency <= **{t['max_p95_latency_ms']} ms**")
     speed_str = (", ".join(speed_parts) + ", ") if speed_parts else ""
+
+    winner_model = run_summary.get("winner_model")
+    if winner_model:
+        winner_line = f"- **Winner:** `{winner_model}` (loop {run_summary.get('winner_loop', 0)})"
+    else:
+        best = run_summary.get("best_record")
+        best_note = f"; best: `{best['model_key']}` @ **{best['pass_rate_pct']}%**" if best else ""
+        winner_line = (
+            f"- **Winner:** `NONE` (no candidate reached accuracy >= **{t['min_accuracy_pct']}%** "
+            f"after **{lsum['sft_generator_loops']}** SFT generator + "
+            f"**{lsum['dpo_inquisitor_loops']}** DPO/Inquisitor refinement loops{best_note})"
+        )
+
+    loops_line = (
+        f"- **Loops Executed:** **{lsum['total_loops']}** total "
+        f"(**{lsum['sft_generator_loops']}** SFT generator, "
+        f"**{lsum['dpo_inquisitor_loops']}** DPO/Inquisitor refinement; "
+        f"**{lsum['total_inquisitor_probes']}** Inquisitor probes -> **{lsum['total_inquisitor_pairs']}** hard DPO pairs)"
+    )
+
     lines = [
         f"# {run_summary['name']} — Model Sizing Leaderboard",
         "",
@@ -22,9 +114,10 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
         f"- **SLA Targets:** accuracy >= **{t['min_accuracy_pct']}%**, "
         f"{speed_str}"
         f"max params <= **{t['max_params_b']}B**",
-        f"- **Winner:** `{run_summary.get('winner_model') or 'NONE (no candidate met all SLA constraints)'}`",
+        winner_line,
+        loops_line,
         "",
-        "| Model | Params | Quant | Loop | Pass Rate (95% CI) | Gate-1 % | Gate-2 % | Speed | P95 Latency | Weights | Δ vs Prev (McNemar p) | Status |",
+        "| Model | Params | Quant | Loop (Type) | Pass Rate (95% CI) | Gate-1 % | Gate-2 % | Speed | P95 Latency | Weights | Δ vs Prev (McNemar p) | Status |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
     for rec in run_summary.get("history", []):
@@ -36,7 +129,7 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
             delta_str = f"{sign}{rec.get('delta_pct', 0.0)}% (p={mc['p_value']})"
         tps = f"{rec.get('avg_tokens_per_sec', 0.0)} tok/s"
         lines.append(
-            f"| `{rec['model_key']}` | {rec['params_b']}B | `{rec['quant']}` | {rec['loop']} | "
+            f"| `{rec['model_key']}` | {rec['params_b']}B | `{rec['quant']}` | {_format_loop_cell(rec)} | "
             f"**{ci}** | {rec['gate1_pct']}% | {rec['gate2_pct']}% | {tps} | {rec['p95_latency_ms']} ms | "
             f"{rec['weights_gb']} GB | {delta_str} | `{rec['decision']}` |"
         )
@@ -46,6 +139,14 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
 def render_research_report_md(run_summary: dict[str, Any]) -> str:
     """Render REPORT.md with provenance, leakage audit, breakdowns, and failure samples."""
     leak = run_summary.get("leakage") or {}
+    lsum = _resolve_loop_summary(run_summary)
+    per_model_parts = [
+        f"{pm['model_key']}: {pm['sft_loops']} SFT + {pm['dpo_loops']} DPO/Inq ({pm['final_decision']})"
+        for pm in (lsum.get("per_model") or [])
+    ]
+    loop_traj_str = " | ".join(per_model_parts) if per_model_parts else (
+        f"{lsum['sft_generator_loops']} SFT + {lsum['dpo_inquisitor_loops']} DPO/Inq"
+    )
     lines = [
         f"# Research Verification Report: `{run_summary['name']}`",
         "",
@@ -58,6 +159,7 @@ def render_research_report_md(run_summary: dict[str, Any]) -> str:
         f"| **Search Strategy** | `{run_summary['search_strategy']}` |",
         f"| **Dataset Fingerprint (SHA-256)** | `{run_summary.get('dataset_sha256', 'n/a')}` ({run_summary.get('train_count', 0)} train / {run_summary.get('eval_count', 0)} frozen eval) |",
         f"| **Contamination Audit** | **{'PASS (0.0% leakage)' if leak.get('passed', True) else 'FAIL'}** (exact={leak.get('exact_overlaps', 0)}, fuzzy={leak.get('fuzzy_overlaps', 0)}) |",
+        f"| **Generator / Inquisitor Loops** | {loop_traj_str} |",
         f"| **Selected Winner** | `{run_summary.get('winner_model') or 'None'}` (loop {run_summary.get('winner_loop', '-')}) |",
         "",
         "## 2. Adaptive Sizing Trajectory",
