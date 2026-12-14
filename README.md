@@ -107,6 +107,8 @@ pip install --upgrade pip
 <summary><b>HPC Cluster with Environment Modules (system python3 &lt; 3.10)</b></summary>
 
 ```bash
+git clone https://github.com/hrak109/rightsize-llm.git
+cd rightsize-llm
 module load anaconda3   # or: module load python/3.10
 python3 -m venv .venv
 source .venv/bin/activate
@@ -118,6 +120,8 @@ pip install --upgrade pip
 <summary><b>Rootless Setup via <code>uv</code> (no Python 3.10+, no modules, no sudo)</b></summary>
 
 ```bash
+git clone https://github.com/hrak109/rightsize-llm.git
+cd rightsize-llm
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 uv venv --python 3.11 --seed .venv
@@ -204,6 +208,9 @@ rightsize ui
 ```bash
 # 1. (Optional, Linux/HPC) Rootless Ollama install + teacher pull
 rightsize setup-ollama --pull gemma4:31b
+
+# (Optional) Export HuggingFace token if fine-tuning gated models (e.g. Gemma, Llama)
+export HF_TOKEN="hf_..."
 
 # 2. Browse curated teacher & student models (0.5B–72B)
 rightsize models --role student --max-params 8
@@ -304,6 +311,10 @@ task_plugin: path/to/my_task.py:MyTask
 On HPC clusters where login nodes have no GPU, `rightsize-llm` generates ready-to-submit `sbatch` scripts with isolated per-job `OLLAMA_PORT`, automatic `.venv` activation, and `OLLAMA_MODELS` / `HF_HOME` exports:
 
 ```bash
+# (Recommended on HPC clusters with small $HOME quotas) Point caches to scratch storage:
+export OLLAMA_MODELS="/path/to/scratch/ollama_models"
+export HF_HOME="/path/to/scratch/hf_cache"
+
 # Single-GPU Slurm job (with optional GPU type constraint):
 rightsize slurm-gen experiment.yaml --gpu l40s:1 --time-limit 02:00:00
 
@@ -312,6 +323,10 @@ rightsize slurm-gen experiment.yaml --gpu 1 --gpu-constraint "l40s|a100|h100" --
 
 # 4-GPU parallel teacher shard array + automatic merge & sizing job:
 rightsize slurm-gen experiment.yaml --shards 4 --gpu l40s:1 --time-limit 01:00:00
+
+# Submit and monitor your generated job:
+sbatch run_slurm.sbatch
+squeue -u "$USER"
 ```
 
 #### Manual Multi-Machine Sharding
