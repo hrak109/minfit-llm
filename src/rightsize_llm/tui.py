@@ -602,6 +602,56 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
         state.pop("dataset_ref_path", None)
         state.pop("dataset_ref_note", None)
 
+    if needs_teacher_preview:
+        console.print(
+            "\n[bold cyan]Auto-Gen Dataset Quality & Diversity Options[/bold cyan] [dim](runs during teacher synthesis)[/dim]\n"
+            "[dim]  1. Diversity memory & intra-train dedup — feed prior prompts into synthesis & drop near-duplicates (Jaccard >= 0.85)\n"
+            "  2. Balanced quotas & stratified split   — even coverage per category/persona + stratified train/eval split\n"
+            "  3. IDF smart reference retrieval        — BM25-lite weighting so reference docs only ground matching topics\n"
+            "  4. Gate-1 self-repair retry             — auto-retry malformed teacher outputs once with the exact error\n"
+            "  5. Compact single-line JSON blocks      — deterministically minify ```json ... ``` blocks in generated answers\n"
+            "  6. Multi-turn & format-drift synthesis  — synthesize ~20% multi-turn chats (robustness for chat/agent apps)\n"
+            "  7. Teacher-verified frozen eval split   — double-check generated eval rows to remove noisy teacher labels\n"
+            "  8. Scope reference addon by category    — restrict attached reference file to specific categories (optional)[/dim]"
+        )
+        raw_opts = Prompt.ask(
+            "Select auto-gen options (comma-separated # or ranges, e.g. '1-4', '1-6', 'all', or 'none')",
+            default=state.get("dataset_gen_opts", "1-4"),
+        )
+        sel_opts = cli._parse_gate1_selection(raw_opts, max_idx=8)
+        state["dataset_gen_opts"] = cli._format_index_selection(sorted(sel_opts))
+        spec["diversity_memory"] = 1 in sel_opts
+        spec["balanced_quotas"] = 2 in sel_opts
+        spec["idf_reference_retrieval"] = 3 in sel_opts
+        spec["self_repair_retries"] = 1 if 4 in sel_opts else 0
+        spec["minify_json_blocks"] = 5 in sel_opts
+        spec["verify_eval_with_judge"] = 7 in sel_opts
+        if 6 in sel_opts:
+            while True:
+                raw_mt = Prompt.ask(
+                    "Multi-turn synthesis ratio (0.05 to 0.50, e.g. 0.20)",
+                    default=state.get("dataset_multiturn_ratio", "0.2"),
+                ).strip()
+                try:
+                    mt_val = max(0.0, min(0.5, float(raw_mt)))
+                    spec["multiturn_ratio"] = mt_val
+                    state["dataset_multiturn_ratio"] = str(mt_val)
+                    break
+                except ValueError:
+                    console.print("[yellow]Please enter a decimal ratio (e.g. 0.20).[/yellow]")
+        else:
+            spec["multiturn_ratio"] = 0.0
+
+        if 8 in sel_opts and spec.get("reference_knowledge_path"):
+            raw_cats = Prompt.ask(
+                "Reference-enabled categories (comma-separated, e.g. cal_tracker,workout, or Enter for all)",
+                default=state.get("dataset_ref_cats", ""),
+            ).strip()
+            spec["reference_categories"] = [c.strip() for c in raw_cats.split(",") if c.strip()]
+            state["dataset_ref_cats"] = raw_cats
+        else:
+            spec["reference_categories"] = []
+
     # Remove any stale preview file from an older dataset config
     if preview_path.exists():
         preview_path.unlink()

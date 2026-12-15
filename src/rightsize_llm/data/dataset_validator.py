@@ -5,7 +5,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
+import random
 import re
 from typing import Any, Callable
 
@@ -379,8 +381,9 @@ def retrieve_reference_context(
     top_k: int = 3,
     max_chars: int = 2400,
     min_hits: int = 1,
+    use_idf: bool = True,
 ) -> str:
-    """Fast zero-dependency lexical retriever for grounding teacher/judge prompts with reference knowledge."""
+    """Fast zero-dependency BM25-lite / lexical retriever for grounding teacher/judge prompts."""
     if not chunks or not query.strip():
         return ""
     q_lower = query.lower()
@@ -389,19 +392,35 @@ def retrieve_reference_context(
     if not q_ascii and not q_non_ascii:
         return ""
 
-    scored: list[tuple[int, dict[str, str]]] = []
-    for ch in chunks:
+    chunk_tokens_list: list[set[str]] = [set(re.findall(r"[a-z0-9]{3,}", ch["text"].lower())) for ch in chunks]
+    df: dict[str, int] = {}
+    if use_idf and len(chunks) >= 2:
+        for toks in chunk_tokens_list:
+            for tok in toks:
+                df[tok] = df.get(tok, 0) + 1
+
+    def _idf(tok: str) -> float:
+        if not use_idf or len(chunks) < 2:
+            return 1.0
+        return math.log((len(chunks) + 1.0) / (df.get(tok, 1) + 0.5)) + 0.5
+
+    scored: list[tuple[float, int, dict[str, str]]] = []
+    for ch, chunk_ascii in zip(chunks, chunk_tokens_list):
         txt_lower = ch["text"].lower()
-        chunk_ascii = set(re.findall(r"[a-z0-9]{3,}", txt_lower))
-        ascii_hits = sum(
-            1
-            for t in q_ascii
-            if (
-                t in chunk_ascii
-                or (t.endswith("s") and len(t) >= 4 and t[:-1] in chunk_ascii)
-                or f"{t}s" in chunk_ascii
-            )
-        )
+        ascii_hits = 0
+        ascii_score = 0.0
+        for t in q_ascii:
+            matched_tok: str | None = None
+            if t in chunk_ascii:
+                matched_tok = t
+            elif t.endswith("s") and len(t) >= 4 and t[:-1] in chunk_ascii:
+                matched_tok = t[:-1]
+            elif f"{t}s" in chunk_ascii:
+                matched_tok = f"{t}s"
+            if matched_tok is not None:
+                ascii_hits += 1
+                ascii_score += _idf(matched_tok)
+
         matched_non_ascii: set[str] = set()
         if q_non_ascii:
             chunk_non_ascii = set(re.findall(r"[^\x00-\x7f]{2,}", txt_lower))
@@ -411,11 +430,17 @@ def retrieve_reference_context(
             for t in q_non_ascii:
                 if t in txt_lower:
                     matched_non_ascii.add(t)
+
         hits = ascii_hits + len(matched_non_ascii)
-        if hits >= min_hits:
-            scored.append((hits, ch))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    picked = [ch for _, ch in scored[:top_k]]
+        score = ascii_score + 2.0 * len(matched_non_ascii)
+        if hits < min_hits:
+            continue
+        if use_idf and min_hits >= 2 and len(chunks) >= 3 and score < (min_hits * 0.85):
+            continue
+        scored.append((score, hits, ch))
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    picked = [ch for _, _, ch in scored[:top_k]]
     if not picked:
         return ""
     out_parts: list[str] = []
@@ -429,7 +454,7 @@ def retrieve_reference_context(
     return "\n\n---\n\n".join(out_parts)
 
 
-def load_system_prompts_file(path: Path) -> tuple[list[dict[str, str]], list[str]]:
+def load_system_prompts_file(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     """Load a list of system prompts / persona instructions (.jsonl, .json, .csv, .txt, .md)."""
     p = Path(path).expanduser()
     if not p.exists():
@@ -438,12 +463,12 @@ def load_system_prompts_file(path: Path) -> tuple[list[dict[str, str]], list[str
         return [], [f"Expected a file, got a directory: {p}"]
 
     ext = p.suffix.lower()
-    raw_items: list[dict[str, str]] = []
+    raw_items: list[dict[str, Any]] = []
     errors: list[str] = []
 
-    def _normalize(rec: Any, idx: int) -> dict[str, str] | None:
+    def _normalize(rec: Any, idx: int) -> dict[str, Any] | None:
         if isinstance(rec, str) and rec.strip():
-            return {"system_prompt": rec.strip(), "student_system_prompt": "", "category": f"persona_{idx}"}
+            return {"system_prompt": rec.strip(), "student_system_prompt": "", "category": f"persona_{idx}", "weight": 1.0}
         if isinstance(rec, dict):
             sp = (
                 rec.get("system_prompt")
@@ -457,7 +482,23 @@ def load_system_prompts_file(path: Path) -> tuple[list[dict[str, str]], list[str
                 return None
             stu = str(rec.get("student_system_prompt") or rec.get("compact_system_prompt") or "").strip()
             cat = str(rec.get("category") or rec.get("role") or rec.get("name") or f"persona_{idx}").strip()
-            return {"system_prompt": sp_s, "student_system_prompt": stu, "category": cat}
+            try:
+                weight = max(0.1, float(rec.get("weight", 1.0) or 1.0))
+            except (TypeError, ValueError):
+                weight = 1.0
+            out: dict[str, Any] = {
+                "system_prompt": sp_s,
+                "student_system_prompt": stu,
+                "category": cat,
+                "weight": weight,
+            }
+            if "use_reference" in rec and rec["use_reference"] is not None and str(rec["use_reference"]).strip() != "":
+                raw_ur = rec["use_reference"]
+                if isinstance(raw_ur, bool):
+                    out["use_reference"] = raw_ur
+                else:
+                    out["use_reference"] = str(raw_ur).strip().lower() in {"true", "1", "yes", "y"}
+            return out
         return None
 
     try:
@@ -502,20 +543,79 @@ def load_system_prompts_file(path: Path) -> tuple[list[dict[str, str]], list[str
     return raw_items, errors
 
 
+def _category_allows_ref(entry: dict[str, Any], cat: str, reference_categories: list[str] | None) -> bool:
+    if entry.get("use_reference") is False:
+        return False
+    if entry.get("use_reference") is True:
+        return True
+    cats = [c.strip().lower() for c in (reference_categories or []) if c.strip()]
+    if not cats:
+        return True
+    cat_l = (cat or "").strip().lower()
+    return any(cat_l == rc or cat_l.startswith(rc) for rc in cats)
+
+
+def _synthesize_prior_history(
+    teacher_sys: str,
+    cat: str,
+    u_prompt: str,
+    teacher_fn: Callable[[list[dict[str, str]]], str],
+) -> list[dict[str, str]]:
+    """Synthesize a short 1-2 turn prior conversation (possibly conversational/off-format) before the final turn."""
+    sys_msg = (
+        "You create realistic prior conversation context leading up to a user's next message. "
+        "Generate 1 or 2 realistic (user, assistant) prior turns that could naturally precede the final prompt. "
+        "Keep prior assistant replies conversational (natural prose without structured blocks so the model must recover format on the final turn).\n"
+        'Return ONLY a JSON array: [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}, ...].'
+    )
+    usr_msg = (
+        f"CATEGORY: {cat}\nSYSTEM CONTEXT:\n{teacher_sys[:400]}\n\n"
+        f"UPCOMING FINAL USER MESSAGE:\n{u_prompt}\n\n"
+        "Generate 1-2 brief prior (user, assistant) turns."
+    )
+    try:
+        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
+        parsed, err = extract_json_payload(raw)
+        if err or not isinstance(parsed, list):
+            return []
+        history: list[dict[str, str]] = []
+        expected_role = "user"
+        for msg in parsed[:4]:
+            if not isinstance(msg, dict):
+                continue
+            r = str(msg.get("role") or "").strip().lower()
+            c = str(msg.get("content") or "").strip()
+            if r == expected_role and c:
+                history.append({"role": r, "content": c})
+                expected_role = "assistant" if expected_role == "user" else "user"
+        # Must end cleanly on an assistant turn before the final user message
+        if len(history) % 2 == 1:
+            history.pop()
+        return history
+    except Exception:
+        return []
+
+
 def generate_from_system_prompts_batch(
-    system_entries: list[dict[str, str]],
+    system_entries: list[dict[str, Any]],
     teacher_fn: Callable[[list[dict[str, str]]], str],
     count: int = 10,
     reference_chunks: list[dict[str, str]] | None = None,
     reference_note: str = "",
     workers: int = 1,
-) -> list[dict[str, str]]:
-    """Two-step synthesis: invent role-aligned user prompts, then answer each with its real system prompt."""
+    seen_prompts_by_cat: dict[str, list[str]] | None = None,
+    reference_categories: list[str] | None = None,
+    use_idf: bool = True,
+    multiturn_ratio: float = 0.0,
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """Two-step synthesis: invent diverse role-aligned user prompts, then answer each with its real system prompt."""
     if not system_entries or count <= 0:
         return []
 
+    eff_rng = rng or random.Random(42)
     ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
-    pending: list[tuple[dict[str, str], str, str]] = []
+    pending: list[tuple[dict[str, Any], str, str]] = []
     per_entry = max(1, (count + len(system_entries) - 1) // len(system_entries))
 
     for entry in system_entries:
@@ -524,9 +624,32 @@ def generate_from_system_prompts_batch(
         need = min(per_entry, 8, count - len(pending))
         teacher_sys = entry["system_prompt"]
         cat = entry.get("category") or "general"
+        allow_ref = _category_allows_ref(entry, cat, reference_categories)
 
-        role_ref = retrieve_reference_context(f"{cat} {teacher_sys}", reference_chunks or [], top_k=2, max_chars=1200, min_hits=2)
+        role_ref = (
+            retrieve_reference_context(
+                f"{cat} {teacher_sys}",
+                reference_chunks or [],
+                top_k=2,
+                max_chars=1200,
+                min_hits=2,
+                use_idf=use_idf,
+            )
+            if allow_ref
+            else ""
+        )
         ref_block = f"\n{ref_hdr}\n{role_ref}\n" if role_ref else ""
+
+        prior_list = (seen_prompts_by_cat or {}).get(cat) or []
+        avoid_block = ""
+        if prior_list:
+            recent = prior_list[-12:]
+            avoid_lines = "\n".join(f"- {p[:120]}" for p in recent)
+            avoid_block = (
+                "\nAVOID REPEATING THESE ALREADY-USED TOPICS/PROMPTS "
+                "(invent fresh scenarios, entities, phrasing, and edge cases):\n"
+                f"{avoid_lines}\n"
+            )
 
         sys_step_a = (
             "You are an expert dataset designer. Given an assistant's SYSTEM PROMPT below, invent "
@@ -537,7 +660,8 @@ def generate_from_system_prompts_batch(
         usr_step_a = (
             f"CATEGORY: {cat}\n"
             f"SYSTEM PROMPT:\n{teacher_sys}\n"
-            f"{ref_block}\n"
+            f"{ref_block}"
+            f"{avoid_block}\n"
             f"Invent {need} distinct, realistic user prompts only (do NOT include assistant replies)."
         )
         raw_a = teacher_fn([{"role": "system", "content": sys_step_a}, {"role": "user", "content": usr_step_a}])
@@ -558,30 +682,49 @@ def generate_from_system_prompts_batch(
                 if len(pending) >= count:
                     break
 
-    def _answer_one(task_item: tuple[dict[str, str], str, str]) -> dict[str, str] | None:
+    use_mt_flags = [bool(multiturn_ratio > 0.0 and eff_rng.random() < multiturn_ratio) for _ in pending]
+
+    def _answer_one(task_item: tuple[dict[str, Any], str, str], add_mt: bool) -> dict[str, Any] | None:
         entry, u_prompt, role_ref = task_item
         teacher_sys = entry["system_prompt"]
         student_sys = entry.get("student_system_prompt") or teacher_sys
         cat = entry.get("category") or "general"
-        prompt_ref = retrieve_reference_context(u_prompt, reference_chunks or [], top_k=3, max_chars=2400, min_hits=1)
-        eff_ref = prompt_ref or role_ref
+        allow_ref = _category_allows_ref(entry, cat, reference_categories)
+        prompt_ref = (
+            retrieve_reference_context(
+                u_prompt,
+                reference_chunks or [],
+                top_k=3,
+                max_chars=2400,
+                min_hits=1,
+                use_idf=use_idf,
+            )
+            if allow_ref
+            else ""
+        )
+        eff_ref = (prompt_ref or role_ref) if allow_ref else ""
         sys_content = f"{teacher_sys}\n\n{ref_hdr}\n{eff_ref}" if eff_ref else teacher_sys
-        reply = teacher_fn([{"role": "system", "content": sys_content}, {"role": "user", "content": u_prompt}]).strip()
+        history = _synthesize_prior_history(teacher_sys, cat, u_prompt, teacher_fn) if add_mt else []
+        msgs = [{"role": "system", "content": sys_content}, *history, {"role": "user", "content": u_prompt}]
+        reply = teacher_fn(msgs).strip()
         if not reply:
             return None
-        return {
+        out: dict[str, Any] = {
             "system": student_sys,
             "teacher_system": teacher_sys,
             "prompt": u_prompt,
             "response": reply,
             "category": cat,
         }
+        if history:
+            out["history"] = history
+        return out
 
-    results: list[dict[str, str]] = []
+    results: list[dict[str, Any]] = []
     if workers > 1 and len(pending) > 1:
-        ordered: dict[int, dict[str, str]] = {}
+        ordered: dict[int, dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-            futs = {pool.submit(_answer_one, item): idx for idx, item in enumerate(pending)}
+            futs = {pool.submit(_answer_one, item, mt): idx for idx, (item, mt) in enumerate(zip(pending, use_mt_flags))}
             for fut in as_completed(futs):
                 idx = futs[fut]
                 res = fut.result()
@@ -590,8 +733,8 @@ def generate_from_system_prompts_batch(
         for idx in sorted(ordered):
             results.append(ordered[idx])
     else:
-        for item in pending:
-            res = _answer_one(item)
+        for item, mt in zip(pending, use_mt_flags):
+            res = _answer_one(item, mt)
             if res is not None:
                 results.append(res)
     return results[:count]
@@ -812,6 +955,9 @@ def run_dataset_preview(
             count=count,
             reference_chunks=ref_chunks,
             reference_note=str(spec.get("reference_knowledge_note") or ""),
+            reference_categories=list(spec.get("reference_categories") or []),
+            use_idf=bool(spec.get("idf_reference_retrieval", True)),
+            multiturn_ratio=float(spec.get("multiturn_ratio") or 0.0),
         )
         notes.append(f"Teacher generated {len(samples)} preview pair(s) across {len(entries)} system prompt(s).")
 

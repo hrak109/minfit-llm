@@ -388,3 +388,127 @@ def test_merge_shards_composite_dedup_and_domain_knowledge_shard_looping(tmp_pat
     dk_lines = [ln for ln in shard_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(dk_lines) >= 10
     assert dk_call >= 3
+
+
+def test_generic_autogen_upgrades_idf_diversity_quotas_repair_minify_and_multiturn(tmp_path: Path):
+    import random
+    from rightsize_llm.config import ValidationConfig
+    from rightsize_llm.data.dataset_builder import (
+        _intra_train_fuzzy_dedup,
+        _stratified_train_eval_split,
+        minify_json_blocks_in_text,
+    )
+    from rightsize_llm.data.dataset_validator import (
+        generate_from_system_prompts_batch,
+        load_system_prompts_file,
+        retrieve_reference_context,
+    )
+    from rightsize_llm.task import TaskSample
+
+    # 1. BM25-lite IDF scores rare specific terms above common boilerplate across multiple chunks
+    chunks = [
+        {"source": "r.json#0", "text": "format standard billing account details summary alpha"},
+        {"source": "r.json#1", "text": "format standard billing account details cinnamon_latte 210"},
+        {"source": "r.json#2", "text": "format standard billing account details beta"},
+    ]
+    hit_txt = retrieve_reference_context("format standard cinnamon_latte", chunks, top_k=1, min_hits=1, use_idf=True)
+    assert "cinnamon_latte" in hit_txt
+
+    # 2. Diversity memory + reference_categories / use_reference scoping + multi-turn history synthesis
+    sp_p = tmp_path / "sp_opts.jsonl"
+    sp_p.write_text(
+        "\n".join(
+            [
+                json.dumps({"system_prompt": "Nutrition role", "category": "cal_tracker", "weight": 2.0, "use_reference": True}),
+                json.dumps({"system_prompt": "Notes role", "category": "notes", "weight": 1.0, "use_reference": False}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    entries, errs = load_system_prompts_file(sp_p)
+    assert not errs and entries[0]["weight"] == 2.0 and entries[1]["use_reference"] is False
+
+    seen_step_a: list[str] = []
+    seen_step_b_sys: list[tuple[str, str]] = []
+
+    def fake_mt_teacher(msgs: list[dict[str, str]]) -> str:
+        sys_txt = msgs[0]["content"]
+        usr_txt = msgs[-1]["content"]
+        if "Return ONLY a JSON array of user prompt strings" in sys_txt:
+            seen_step_a.append(usr_txt)
+            return json.dumps(["Log a cinnamon_latte please" if "cal_tracker" in usr_txt else "Note my meeting at 3pm"])
+        if "prior conversation context" in sys_txt:
+            return json.dumps([{"role": "user", "content": "Hi there!"}, {"role": "assistant", "content": "Hey, how can I help?"}])
+        seen_step_b_sys.append((usr_txt, sys_txt))
+        return "Done!\n```json\n{\n  \"ok\": true\n}\n```"
+
+    batch = generate_from_system_prompts_batch(
+        entries,
+        fake_mt_teacher,
+        count=2,
+        reference_chunks=chunks,
+        seen_prompts_by_cat={"cal_tracker": ["Already asked about oatmeal"]},
+        reference_categories=["cal_tracker"],
+        multiturn_ratio=1.0,
+        rng=random.Random(42),
+    )
+    assert any("Already asked about oatmeal" in u for u in seen_step_a)
+    assert all("history" in item and len(item["history"]) == 2 for item in batch)
+    assert any("cinnamon_latte" in s for u, s in seen_step_b_sys if "cinnamon_latte" in u)
+    assert all("cinnamon_latte" not in s for u, s in seen_step_b_sys if "meeting" in u)
+
+    # 3. Intra-train fuzzy dedup removes near-duplicate prompts in same category
+    deduped = _intra_train_fuzzy_dedup(
+        [
+            TaskSample(prompt="What is the return policy for damaged electronics?", answer="ok", category="faq"),
+            TaskSample(prompt="What is the return policy for damaged electronics today?", answer="ok", category="faq"),
+            TaskSample(prompt="How do I cancel my monthly gym subscription?", answer="ok", category="faq"),
+        ],
+        threshold=0.75,
+    )
+    assert len(deduped) == 2
+
+    # 4. Stratified split preserves every category across eval and train
+    pool = [TaskSample(prompt=f"catA #{i}", answer="ok", category="catA") for i in range(6)] + [
+        TaskSample(prompt=f"catB #{i}", answer="ok", category="catB") for i in range(6)
+    ]
+    ev, tr = _stratified_train_eval_split(pool, n_eval=4, rng=random.Random(7))
+    assert {s.category for s in ev} == {"catA", "catB"}
+    assert {s.category for s in tr} == {"catA", "catB"}
+    assert len(ev) == 4 and len(tr) == 8
+
+    # 5. JSON minification + Gate-1 self-repair retry recovers malformed teacher output
+    minified = minify_json_blocks_in_text('Sure!\n```json\n{\n  "a": 1,\n  "b": "x"\n}\n```')
+    assert '{"a":1,"b":"x"}' in minified
+
+    cfg_rep = ExperimentConfig(
+        name="repair-test",
+        output_dir=str(tmp_path / "run_rep"),
+        data=DataConfig(
+            mode="system_prompts",
+            train_path=str(sp_p),
+            has_per_sample_system=True,
+            self_repair_retries=1,
+            minify_json_blocks=True,
+            num_synthetic_train=3,
+            num_synthetic_eval=1,
+        ),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+    )
+    rep_turn = 0
+
+    def fake_repair_teacher(msgs: list[dict[str, str]]) -> str:
+        nonlocal rep_turn
+        rep_turn += 1
+        sys_txt = msgs[0]["content"]
+        if "Return ONLY a JSON array of user prompt strings" in sys_txt:
+            return json.dumps([f"Unique repair prompt #{rep_turn}_{i}" for i in range(3)])
+        if len(msgs) >= 3 and "failed validation" in msgs[-1]["content"]:
+            return 'Fixed!\n```json\n{\n  "ok": true\n}\n```'
+        return "Not valid JSON on first attempt"
+
+    bundle_rep = build_or_load_dataset(cfg_rep, TaskSpec(cfg_rep), teacher_fn=fake_repair_teacher)
+    assert bundle_rep.train_count + bundle_rep.eval_count >= 3
+    first_train = json.loads(bundle_rep.train_path.read_text(encoding="utf-8").splitlines()[0])
+    assert '{"ok":true}' in first_train["messages"][-1]["content"]

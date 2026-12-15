@@ -244,8 +244,8 @@ def test_e2e_tui_step4_domain_knowledge_preview_and_review(tmp_path: Path, monke
     state: dict[str, str] = {"teacher": "gemma4:31b"}
     console = Console(record=True, width=160)
 
-    # First pass: configure domain knowledge + choose option 2 (show preview command, no sbatch)
-    prompts_1 = iter(["2", str(doc), "Generate policy Q&A", "2"])
+    # First pass: configure domain knowledge + select auto-gen options ("1-4") + option 2 (preview command, no sbatch)
+    prompts_1 = iter(["2", str(doc), "Generate policy Q&A", "1-4", "2"])
     confirms_1 = iter([False, False])  # no ref addon, no sbatch template
     ints_1 = iter([400])
     with (
@@ -257,6 +257,12 @@ def test_e2e_tui_step4_domain_knowledge_preview_and_review(tmp_path: Path, monke
 
     assert state.get("dataset_preview_pending") == "yes"
     assert not state.get("dataset_confirmed")
+    spec = json.loads((tmp_path / "dataset_spec.json").read_text(encoding="utf-8"))
+    assert spec["diversity_memory"] is True
+    assert spec["balanced_quotas"] is True
+    assert spec["idf_reference_retrieval"] is True
+    assert spec["self_repair_retries"] == 1
+    assert spec["minify_json_blocks"] is False
 
     # Simulate dataset-preview finishing on GPU node
     (tmp_path / "dataset_preview.json").write_text(

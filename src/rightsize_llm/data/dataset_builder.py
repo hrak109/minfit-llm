@@ -6,9 +6,11 @@ import csv
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
-from typing import Callable
+import re
+from typing import Any, Callable
 
 from rightsize_llm.config import ExperimentConfig, expand_path
 from rightsize_llm.data.dataset_validator import (
@@ -21,8 +23,154 @@ from rightsize_llm.data.dataset_validator import (
     load_system_prompts_file,
     parse_messy_file_with_teacher,
 )
-from rightsize_llm.eval.leakage import LeakageGuard, LeakageReport
+from rightsize_llm.eval.leakage import LeakageGuard, LeakageReport, _token_set, normalize_text
 from rightsize_llm.task import TaskSample, TaskSpec, extract_json_payload
+
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n?([\s\S]*?)```", re.IGNORECASE)
+
+
+def minify_json_blocks_in_text(text: str) -> str:
+    """Normalize fenced ```json ... ``` blocks into compact single-line JSON while preserving prose."""
+    if not text or "```" not in text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        try:
+            parsed = json.loads(inner)
+        except Exception:
+            return match.group(0)
+        compact = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        return f"```json\n{compact}\n```"
+
+    return _FENCED_JSON_RE.sub(_repl, text)
+
+
+def _repair_teacher_answer(
+    sample: TaskSample,
+    bad_reply: str,
+    errors: list[str],
+    task: TaskSpec,
+    teacher_fn: Callable[[list[dict[str, str]]], str],
+) -> str:
+    """Run one targeted repair turn with exact Gate-1 validation errors before discarding a row."""
+    msgs = task.build_teacher_messages(sample)
+    msgs.append({"role": "assistant", "content": bad_reply})
+    msgs.append(
+        {
+            "role": "user",
+            "content": (
+                f"Your response failed validation ({'; '.join(errors)}). "
+                "Fix these issues strictly and output ONLY the corrected response."
+            ),
+        }
+    )
+    try:
+        return (teacher_fn(msgs) or "").strip()
+    except Exception:
+        return ""
+
+
+def _intra_train_fuzzy_dedup(samples: list[TaskSample], threshold: float = 0.85) -> list[TaskSample]:
+    """Remove near-duplicate prompts within each (system_prompt, category) bucket."""
+    kept: list[TaskSample] = []
+    seen_norms: dict[tuple[str, str], set[str]] = {}
+    seen_toks: dict[tuple[str, str], list[set[str]]] = {}
+    for s in samples:
+        bucket = ((s.system_prompt or "")[:120], s.category)
+        norm = normalize_text(s.prompt)
+        b_norms = seen_norms.setdefault(bucket, set())
+        b_toks = seen_toks.setdefault(bucket, [])
+        if norm and norm in b_norms:
+            continue
+        toks = _token_set(s.prompt)
+        is_dup = False
+        if len(toks) >= 6:
+            for prev in b_toks:
+                inter = len(toks & prev)
+                union = len(toks | prev)
+                if union > 0 and (inter / union) >= threshold:
+                    is_dup = True
+                    break
+        if is_dup:
+            continue
+        if norm:
+            b_norms.add(norm)
+        if len(toks) >= 6:
+            b_toks.append(toks)
+        kept.append(s)
+    return kept
+
+
+def _stratified_train_eval_split(
+    samples: list[TaskSample],
+    n_eval: int,
+    rng: random.Random,
+) -> tuple[list[TaskSample], list[TaskSample]]:
+    """Split into (eval_samples, train_samples) preserving proportional category coverage."""
+    if len(samples) < 2:
+        return list(samples), list(samples)
+    target_eval = min(max(1, n_eval), len(samples) - 1)
+    by_cat: dict[str, list[TaskSample]] = {}
+    for s in samples:
+        by_cat.setdefault(s.category or "general", []).append(s)
+
+    cats = list(by_cat.keys())
+    rng.shuffle(cats)
+    for c in cats:
+        rng.shuffle(by_cat[c])
+
+    eval_counts: dict[str, int] = {c: 0 for c in cats}
+    # First ensure every category with >=2 rows gets at least 1 eval item if budget allows
+    for c in cats:
+        if sum(eval_counts.values()) >= target_eval:
+            break
+        if len(by_cat[c]) >= 2:
+            eval_counts[c] = 1
+
+    # Allocate remaining budget proportionally across categories while keeping >=1 train item
+    remaining_budget = target_eval - sum(eval_counts.values())
+    if remaining_budget > 0:
+        remainders: list[tuple[float, str]] = []
+        for c in cats:
+            cap = max(0, len(by_cat[c]) - 1 - eval_counts[c])
+            if cap <= 0:
+                continue
+            ideal_extra = (target_eval * len(by_cat[c]) / len(samples)) - eval_counts[c]
+            whole = min(cap, max(0, int(ideal_extra)))
+            eval_counts[c] += whole
+            remainders.append((ideal_extra - whole, c))
+        rem_left = target_eval - sum(eval_counts.values())
+        remainders.sort(key=lambda x: x[0], reverse=True)
+        for _, c in remainders:
+            if rem_left <= 0:
+                break
+            cap = max(0, len(by_cat[c]) - 1 - eval_counts[c])
+            if cap > 0:
+                eval_counts[c] += 1
+                rem_left -= 1
+        # Final sweep if rounding left eval slots open
+        while rem_left > 0:
+            progressed = False
+            for c in cats:
+                if rem_left <= 0:
+                    break
+                if len(by_cat[c]) - 1 - eval_counts[c] > 0:
+                    eval_counts[c] += 1
+                    rem_left -= 1
+                    progressed = True
+            if not progressed:
+                break
+
+    eval_out: list[TaskSample] = []
+    train_out: list[TaskSample] = []
+    for c in cats:
+        k = eval_counts[c]
+        eval_out.extend(by_cat[c][:k])
+        train_out.extend(by_cat[c][k:])
+    rng.shuffle(eval_out)
+    rng.shuffle(train_out)
+    return eval_out, train_out
 
 
 @dataclass
@@ -174,11 +322,15 @@ def _distill_answers(
     teacher_fn: Callable[[list[dict[str, str]]], str],
     workers: int = 4,
     max_attempts: int = 3,
+    self_repair_retries: int = 1,
+    minify_json: bool = False,
 ) -> list[TaskSample]:
     def _one(s: TaskSample) -> TaskSample | None:
         if s.answer:
-            ver = task.validate_deterministic(s.answer, s)
+            ans0 = minify_json_blocks_in_text(s.answer) if minify_json else s.answer
+            ver = task.validate_deterministic(ans0, s)
             if ver.ok:
+                s.answer = ans0
                 return s
         msgs = task.build_teacher_messages(s)
         for _ in range(max_attempts):
@@ -186,13 +338,25 @@ def _distill_answers(
                 ans = teacher_fn(msgs).strip()
             except Exception:
                 continue
-            if task.validate_deterministic(ans, s).ok:
+            if minify_json and ans:
+                ans = minify_json_blocks_in_text(ans)
+            v = task.validate_deterministic(ans, s)
+            if not v.ok and ans and self_repair_retries > 0:
+                for _rep in range(self_repair_retries):
+                    ans = _repair_teacher_answer(s, ans, v.errors, task, teacher_fn)
+                    if minify_json and ans:
+                        ans = minify_json_blocks_in_text(ans)
+                    v = task.validate_deterministic(ans, s)
+                    if v.ok:
+                        break
+            if v.ok:
                 return TaskSample(
                     prompt=s.prompt,
                     answer=ans,
                     category=s.category,
                     history=s.history,
                     metadata=s.metadata,
+                    system_prompt=s.system_prompt,
                 )
         return None
 
@@ -207,7 +371,7 @@ def _distill_answers(
 
 
 def _generate_system_prompts_samples(
-    entries: list[dict[str, str]],
+    entries: list[dict[str, Any]],
     config: ExperimentConfig,
     task: TaskSpec,
     teacher_fn: Callable[[list[dict[str, str]]], str],
@@ -215,17 +379,35 @@ def _generate_system_prompts_samples(
     rng: random.Random,
     ref_chunks: list[dict[str, str]],
 ) -> list[TaskSample]:
-    """Generate unique, deterministically valid TaskSamples up to `target_count` across multiple rounds."""
+    """Generate diverse, balanced, deterministically valid TaskSamples up to `target_count`."""
+    dcfg = config.data
     generated: list[TaskSample] = []
     seen_keys: set[tuple[str, str]] = set()
-    pool = list(entries)
-    round_cap = max(16, min(len(pool) * 2, 64))
+    seen_prompts_by_cat: dict[str, list[str]] = {}
+
+    def _entry_key(e: dict[str, Any]) -> tuple[str, str]:
+        return (str(e.get("category") or "general"), str(e.get("student_system_prompt") or e.get("system_prompt") or "")[:120])
+
+    total_weight = sum(max(0.1, float(e.get("weight", 1.0) or 1.0)) for e in entries) or 1.0
+    quotas: dict[tuple[str, str], int] = {
+        _entry_key(e): max(1, math.ceil(target_count * max(0.1, float(e.get("weight", 1.0) or 1.0)) / total_weight))
+        for e in entries
+    }
+    counts: dict[tuple[str, str], int] = {_entry_key(e): 0 for e in entries}
+
+    round_cap = max(16, min(len(entries) * 2, 64))
     max_rounds = max(6, (target_count // max(1, min(len(entries) * 3, 64)) + 1) * 4)
     zero_streak = 0
 
     for _ in range(max_rounds):
         if len(generated) >= target_count:
             break
+        if dcfg.balanced_quotas:
+            pool = [e for e in entries if counts.get(_entry_key(e), 0) < quotas.get(_entry_key(e), 1)]
+            if not pool:
+                pool = list(entries)
+        else:
+            pool = list(entries)
         rng.shuffle(pool)
         n_req = min(round_cap, target_count - len(generated))
         raw_pairs = generate_from_system_prompts_batch(
@@ -233,8 +415,13 @@ def _generate_system_prompts_samples(
             teacher_fn=teacher_fn,
             count=n_req,
             reference_chunks=ref_chunks,
-            reference_note=config.data.reference_knowledge_note,
+            reference_note=dcfg.reference_knowledge_note,
             workers=max(1, config.workers),
+            seen_prompts_by_cat=seen_prompts_by_cat if dcfg.diversity_memory else None,
+            reference_categories=dcfg.reference_categories,
+            use_idf=dcfg.idf_reference_retrieval,
+            multiturn_ratio=dcfg.multiturn_ratio,
+            rng=rng,
         )
         added = 0
         for item in raw_pairs:
@@ -244,15 +431,36 @@ def _generate_system_prompts_samples(
                 continue
             teacher_sys = str(item.get("teacher_system") or "").strip()
             meta = {"teacher_system_prompt": teacher_sys} if (teacher_sys and teacher_sys != sp_eff) else {}
+            cat = str(item.get("category") or "general")
+            ans = str(item.get("response") or "").strip()
+            if dcfg.minify_json_blocks and ans:
+                ans = minify_json_blocks_in_text(ans)
             sample = TaskSample(
                 prompt=item["prompt"],
-                answer=item["response"],
-                category=item.get("category", "general"),
+                answer=ans,
+                category=cat,
+                history=list(item.get("history") or []),
                 metadata=meta,
                 system_prompt=sp_eff,
             )
-            if sample.answer and task.validate_deterministic(sample.answer, sample).ok:
+            if not sample.answer:
+                continue
+            v = task.validate_deterministic(sample.answer, sample)
+            if not v.ok and dcfg.self_repair_retries > 0:
+                for _rep in range(dcfg.self_repair_retries):
+                    repaired = _repair_teacher_answer(sample, sample.answer, v.errors, task, teacher_fn)
+                    if dcfg.minify_json_blocks and repaired:
+                        repaired = minify_json_blocks_in_text(repaired)
+                    if repaired:
+                        sample.answer = repaired
+                        v = task.validate_deterministic(sample.answer, sample)
+                        if v.ok:
+                            break
+            if v.ok:
                 seen_keys.add(key)
+                seen_prompts_by_cat.setdefault(cat, []).append(sample.prompt)
+                ek = (cat, sp_eff[:120])
+                counts[ek] = counts.get(ek, 0) + 1
                 generated.append(sample)
                 added += 1
         if added == 0:
@@ -261,6 +469,8 @@ def _generate_system_prompts_samples(
                 break
         else:
             zero_streak = 0
+    if dcfg.diversity_memory:
+        generated = _intra_train_fuzzy_dedup(generated)
     return generated
 
 
@@ -274,6 +484,7 @@ def _generate_domain_knowledge_samples(
     ref_chunks: list[dict[str, str]],
 ) -> list[TaskSample]:
     """Generate unique, deterministically valid TaskSamples from domain chunks across multiple rounds."""
+    dcfg = config.data
     generated: list[TaskSample] = []
     seen_prompts: set[str] = set()
     pool = list(chunks)
@@ -287,18 +498,36 @@ def _generate_domain_knowledge_samples(
         n_req = min(batch_sz, target_count - len(generated))
         raw_pairs = generate_domain_knowledge_batch(
             pool[: max(3, n_req)],
-            instructions=config.data.goal_description,
+            instructions=dcfg.goal_description,
             system_prompt=config.system_prompt,
             teacher_fn=teacher_fn,
             count=n_req,
             reference_chunks=ref_chunks,
-            reference_note=config.data.reference_knowledge_note,
+            reference_note=dcfg.reference_knowledge_note,
         )
         added = 0
         for item in raw_pairs:
             p_key = item["prompt"].strip().lower()
-            ex = TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "general"))
-            if p_key not in seen_prompts and ex.answer and task.validate_deterministic(ex.answer, ex).ok:
+            if p_key in seen_prompts:
+                continue
+            ans = str(item.get("response") or "").strip()
+            if dcfg.minify_json_blocks and ans:
+                ans = minify_json_blocks_in_text(ans)
+            ex = TaskSample(prompt=item["prompt"], answer=ans, category=item.get("category", "general"))
+            if not ex.answer:
+                continue
+            v = task.validate_deterministic(ex.answer, ex)
+            if not v.ok and dcfg.self_repair_retries > 0:
+                for _rep in range(dcfg.self_repair_retries):
+                    repaired = _repair_teacher_answer(ex, ex.answer, v.errors, task, teacher_fn)
+                    if dcfg.minify_json_blocks and repaired:
+                        repaired = minify_json_blocks_in_text(repaired)
+                    if repaired:
+                        ex.answer = repaired
+                        v = task.validate_deterministic(ex.answer, ex)
+                        if v.ok:
+                            break
+            if v.ok:
                 seen_prompts.add(p_key)
                 generated.append(ex)
                 added += 1
@@ -308,7 +537,62 @@ def _generate_domain_knowledge_samples(
                 break
         else:
             zero_streak = 0
+    if dcfg.diversity_memory:
+        generated = _intra_train_fuzzy_dedup(generated)
     return generated
+
+
+def _split_eval_train(
+    samples: list[TaskSample],
+    n_eval: int,
+    stratified: bool,
+    rng: random.Random,
+) -> tuple[list[TaskSample], list[TaskSample]]:
+    if stratified:
+        return _stratified_train_eval_split(samples, n_eval, rng)
+    shuffled = list(samples)
+    rng.shuffle(shuffled)
+    if len(shuffled) < 2:
+        return list(shuffled), list(shuffled)
+    k = min(max(1, n_eval), len(shuffled) - 1)
+    return shuffled[:k], shuffled[k:]
+
+
+def _verify_eval_split_with_teacher(
+    eval_samples: list[TaskSample],
+    task: TaskSpec,
+    teacher_fn: Callable[[list[dict[str, str]]], str],
+) -> list[TaskSample]:
+    """Optional teacher verification of the frozen eval split to remove noisy synthetic labels."""
+    if len(eval_samples) <= 1:
+        return eval_samples
+    verified: list[TaskSample] = []
+    for s in eval_samples:
+        sys_txt = str(s.metadata.get("teacher_system_prompt") or s.system_prompt or task.config.system_prompt).strip()
+        try:
+            raw = teacher_fn(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Check whether this evaluation (prompt, gold_answer) pair is factually accurate, "
+                            "complete, and strictly obeys the System Instructions.\n"
+                            'Return ONLY JSON: {"ok": true/false}.'
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"SYSTEM INSTRUCTIONS:\n{sys_txt}\n\nPROMPT:\n{s.prompt}\n\nGOLD ANSWER:\n{s.answer}",
+                    },
+                ]
+            )
+            parsed, err = extract_json_payload(raw)
+            if not err and isinstance(parsed, dict) and parsed.get("ok") is False:
+                continue
+        except Exception:
+            pass
+        verified.append(s)
+    return verified or eval_samples[:1]
 
 
 def build_or_load_dataset(
@@ -370,9 +654,8 @@ def build_or_load_dataset(
                     added += 1
             if added == 0:
                 break
-        rng.shuffle(generated)
-        raw_eval = generated[: dcfg.num_synthetic_eval]
-        raw_train = generated[dcfg.num_synthetic_eval :]
+        n_ev_target = min(dcfg.num_synthetic_eval, max(1, len(generated) - 1)) if generated else 1
+        raw_eval, raw_train = _split_eval_train(generated, n_ev_target, dcfg.balanced_quotas, rng)
 
     elif dcfg.mode == "system_prompts":
         if not dcfg.train_path:
@@ -392,10 +675,8 @@ def build_or_load_dataset(
             rng=rng,
             ref_chunks=ref_chunks,
         )
-        rng.shuffle(generated)
         n_eval = max(1, min(dcfg.num_synthetic_eval, int(len(generated) * dcfg.eval_split_ratio))) if generated else 0
-        raw_eval = generated[:n_eval]
-        raw_train = generated[n_eval:]
+        raw_eval, raw_train = _split_eval_train(generated, n_eval, dcfg.balanced_quotas, rng)
 
     elif dcfg.mode == "prompts_only":
         if not dcfg.train_path:
@@ -403,16 +684,28 @@ def build_or_load_dataset(
         if teacher_fn is None:
             raise ValueError("Mode 'prompts_only' requires an active teacher endpoint.")
         all_samples = [_record_to_sample(r, config) for r in _load_records(expand_path(dcfg.train_path))]
-        distilled = _distill_answers(all_samples, task, teacher_fn, workers=config.workers)
+        distilled = _distill_answers(
+            all_samples,
+            task,
+            teacher_fn,
+            workers=config.workers,
+            self_repair_retries=dcfg.self_repair_retries,
+            minify_json=dcfg.minify_json_blocks,
+        )
         if dcfg.eval_path:
             ev_raw = [_record_to_sample(r, config) for r in _load_records(expand_path(dcfg.eval_path))]
-            raw_eval = _distill_answers(ev_raw, task, teacher_fn, workers=config.workers)
+            raw_eval = _distill_answers(
+                ev_raw,
+                task,
+                teacher_fn,
+                workers=config.workers,
+                self_repair_retries=dcfg.self_repair_retries,
+                minify_json=dcfg.minify_json_blocks,
+            )
             raw_train = distilled
         else:
-            rng.shuffle(distilled)
             n_eval = max(1, int(len(distilled) * dcfg.eval_split_ratio))
-            raw_eval = distilled[:n_eval]
-            raw_train = distilled[n_eval:]
+            raw_eval, raw_train = _split_eval_train(distilled, n_eval, dcfg.balanced_quotas, rng)
 
     elif dcfg.mode == "teacher_parsed_file":
         if not dcfg.train_path:
@@ -434,14 +727,16 @@ def build_or_load_dataset(
             reference_chunks=ref_chunks,
         )
         valid_samples = [
-            TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "parsed"))
+            TaskSample(
+                prompt=item["prompt"],
+                answer=minify_json_blocks_in_text(item["response"]) if dcfg.minify_json_blocks else item["response"],
+                category=item.get("category", "parsed"),
+            )
             for item in raw_pairs
             if item.get("prompt") and item.get("response")
         ]
-        rng.shuffle(valid_samples)
         n_eval = max(1, int(len(valid_samples) * dcfg.eval_split_ratio))
-        raw_eval = valid_samples[:n_eval]
-        raw_train = valid_samples[n_eval:]
+        raw_eval, raw_train = _split_eval_train(valid_samples, n_eval, dcfg.balanced_quotas, rng)
 
     elif dcfg.mode == "domain_knowledge":
         if not dcfg.context_path:
@@ -461,10 +756,8 @@ def build_or_load_dataset(
             rng=rng,
             ref_chunks=ref_chunks,
         )
-        rng.shuffle(generated)
         n_eval = min(dcfg.num_synthetic_eval, max(1, int(len(generated) * dcfg.eval_split_ratio)))
-        raw_eval = generated[:n_eval]
-        raw_train = generated[n_eval:]
+        raw_eval, raw_train = _split_eval_train(generated, n_eval, dcfg.balanced_quotas, rng)
 
     elif dcfg.mode == "few_shot_examples":
         if teacher_fn is None:
@@ -495,17 +788,18 @@ def build_or_load_dataset(
             )
             added = 0
             for item in raw_pairs:
-                ex = TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "general"))
+                ans_f = minify_json_blocks_in_text(item["response"]) if dcfg.minify_json_blocks else item["response"]
+                ex = TaskSample(prompt=item["prompt"], answer=ans_f, category=item.get("category", "general"))
                 if ex.prompt not in seen_prompts and ex.answer and task.validate_deterministic(ex.answer, ex).ok:
                     seen_prompts.add(ex.prompt)
                     generated.append(ex)
                     added += 1
             if added == 0 and rnd >= 2:
                 break
-        rng.shuffle(generated)
+        if dcfg.diversity_memory:
+            generated = _intra_train_fuzzy_dedup(generated)
         n_eval = min(dcfg.num_synthetic_eval, max(1, int(len(generated) * dcfg.eval_split_ratio)))
-        raw_eval = generated[:n_eval]
-        raw_train = generated[n_eval:]
+        raw_eval, raw_train = _split_eval_train(generated, n_eval, dcfg.balanced_quotas, rng)
 
     elif dcfg.mode in {"prompt_answer_pairs", "direct_dataset"}:
         if not dcfg.train_path:
@@ -535,7 +829,8 @@ def build_or_load_dataset(
                 )
                 added = 0
                 for item in raw_pairs:
-                    ex = TaskSample(prompt=item["prompt"], answer=item["response"], category=item.get("category", "augmented"))
+                    ans_a = minify_json_blocks_in_text(item["response"]) if dcfg.minify_json_blocks else item["response"]
+                    ex = TaskSample(prompt=item["prompt"], answer=ans_a, category=item.get("category", "augmented"))
                     if ex.prompt not in seen_prompts and ex.answer and task.validate_deterministic(ex.answer, ex).ok:
                         seen_prompts.add(ex.prompt)
                         valid_samples.append(ex)
@@ -547,16 +842,13 @@ def build_or_load_dataset(
             raw_eval = [s for s in ev_all if s.prompt]
             raw_train = valid_samples
         else:
-            rng.shuffle(valid_samples)
-            if len(valid_samples) >= 2:
-                n_eval = min(len(valid_samples) - 1, max(1, int(len(valid_samples) * dcfg.eval_split_ratio)))
-                raw_eval = valid_samples[:n_eval]
-                raw_train = valid_samples[n_eval:]
-            else:
-                raw_eval = list(valid_samples)
-                raw_train = list(valid_samples)
+            n_eval = max(1, int(len(valid_samples) * dcfg.eval_split_ratio))
+            raw_eval, raw_train = _split_eval_train(valid_samples, n_eval, dcfg.balanced_quotas, rng)
     else:
         raise ValueError(f"Unknown data mode: {dcfg.mode}")
+
+    if dcfg.verify_eval_with_judge and teacher_fn is not None and raw_eval:
+        raw_eval = _verify_eval_split_with_teacher(raw_eval, task, teacher_fn)
 
     # Enforce strict zero-leakage between train and frozen eval
     guard = LeakageGuard([s.prompt for s in raw_eval])
@@ -609,7 +901,14 @@ def generate_dataset_shard(
             raise ValueError("Mode 'prompts_only' requires data.train_path.")
         all_samples = [_record_to_sample(r, config) for r in _load_records(expand_path(dcfg.train_path))]
         slice_samples = [s for idx, s in enumerate(all_samples) if idx % num_shards == shard_id]
-        samples = _distill_answers(slice_samples, task, teacher_fn, workers=config.workers)
+        samples = _distill_answers(
+            slice_samples,
+            task,
+            teacher_fn,
+            workers=config.workers,
+            self_repair_retries=dcfg.self_repair_retries,
+            minify_json=dcfg.minify_json_blocks,
+        )
     elif dcfg.mode == "system_prompts":
         if not dcfg.train_path:
             raise ValueError("Mode 'system_prompts' requires data.train_path.")
@@ -736,15 +1035,16 @@ def merge_dataset_shards(
                 )
             )
 
+    if config.data.diversity_memory:
+        all_samples = _intra_train_fuzzy_dedup(all_samples)
+
     rng = random.Random(config.data.seed)
-    rng.shuffle(all_samples)
     if config.data.mode == "goal_description":
         n_eval = min(config.data.num_synthetic_eval, max(1, len(all_samples) // 5))
     else:
         n_eval = max(1, int(len(all_samples) * config.data.eval_split_ratio))
 
-    raw_eval = all_samples[:n_eval]
-    raw_train = all_samples[n_eval:]
+    raw_eval, raw_train = _split_eval_train(all_samples, n_eval, config.data.balanced_quotas, rng)
 
     guard = LeakageGuard([s.prompt for s in raw_eval])
     clean_train = [s for s in raw_train if not guard.is_overlap(s.prompt)[0]]

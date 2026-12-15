@@ -196,6 +196,15 @@ def init(
     num_syn_eval = 80
     prompt_field = "prompt"
     answer_field = "answer"
+    default_dcfg = prev_cfg.data if prev_cfg else DataConfig()
+    diversity_memory = default_dcfg.diversity_memory
+    balanced_quotas = default_dcfg.balanced_quotas
+    idf_reference_retrieval = default_dcfg.idf_reference_retrieval
+    reference_categories = list(default_dcfg.reference_categories)
+    self_repair_retries = default_dcfg.self_repair_retries
+    minify_json_blocks = default_dcfg.minify_json_blocks
+    multiturn_ratio = default_dcfg.multiturn_ratio
+    verify_eval_with_judge = default_dcfg.verify_eval_with_judge
 
     if spec:
         mode = spec.get("mode", "goal_description")
@@ -211,6 +220,14 @@ def init(
         num_syn_eval = int(spec.get("num_synthetic_eval", 80))
         prompt_field = str(spec.get("prompt_field", "prompt"))
         answer_field = str(spec.get("answer_field", "answer"))
+        diversity_memory = bool(spec.get("diversity_memory", diversity_memory))
+        balanced_quotas = bool(spec.get("balanced_quotas", balanced_quotas))
+        idf_reference_retrieval = bool(spec.get("idf_reference_retrieval", idf_reference_retrieval))
+        reference_categories = list(spec.get("reference_categories") or [])
+        self_repair_retries = int(spec.get("self_repair_retries", self_repair_retries))
+        minify_json_blocks = bool(spec.get("minify_json_blocks", minify_json_blocks))
+        multiturn_ratio = float(spec.get("multiturn_ratio", multiturn_ratio))
+        verify_eval_with_judge = bool(spec.get("verify_eval_with_judge", verify_eval_with_judge))
         summary_label = train_path or context_path or (goal_desc[:50] if goal_desc else mode)
         console.print(f"[green]Dataset (from Step 4):[/green] {mode} — {summary_label}")
         if reference_knowledge_path:
@@ -508,6 +525,14 @@ def init(
             num_synthetic_eval=num_syn_eval,
             prompt_field=prompt_field,
             answer_field=answer_field,
+            diversity_memory=diversity_memory,
+            balanced_quotas=balanced_quotas,
+            idf_reference_retrieval=idf_reference_retrieval,
+            reference_categories=reference_categories,
+            self_repair_retries=self_repair_retries,
+            minify_json_blocks=minify_json_blocks,
+            multiturn_ratio=multiturn_ratio,
+            verify_eval_with_judge=verify_eval_with_judge,
         ),
         validation=ValidationConfig(
             check_repetition=check_repetition,

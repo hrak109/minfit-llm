@@ -57,6 +57,14 @@ class DataConfig(BaseModel):
     category_field: str = "category"
     eval_split_ratio: float = 0.15
     seed: int = 42
+    diversity_memory: bool = True
+    balanced_quotas: bool = True
+    idf_reference_retrieval: bool = True
+    reference_categories: list[str] = Field(default_factory=list)
+    self_repair_retries: int = 1
+    minify_json_blocks: bool = False
+    multiturn_ratio: float = 0.0
+    verify_eval_with_judge: bool = False
 
 
 class ValidationConfig(BaseModel):

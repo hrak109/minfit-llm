@@ -92,6 +92,11 @@ class TaskSpec:
         ref_path = self.config.data.reference_knowledge_path
         if not ref_path:
             return ""
+        ref_cats = [c.strip().lower() for c in self.config.data.reference_categories if c.strip()]
+        if ref_cats:
+            cat_l = (sample.category or "").strip().lower()
+            if not any(cat_l == rc or cat_l.startswith(rc) for rc in ref_cats):
+                return ""
         if self._ref_chunks is None:
             from rightsize_llm.data.dataset_validator import load_domain_knowledge
 
@@ -101,7 +106,11 @@ class TaskSpec:
             return ""
         from rightsize_llm.data.dataset_validator import retrieve_reference_context
 
-        return retrieve_reference_context(sample.prompt, self._ref_chunks)
+        return retrieve_reference_context(
+            sample.prompt,
+            self._ref_chunks,
+            use_idf=self.config.data.idf_reference_retrieval,
+        )
 
     def build_teacher_messages(self, sample: TaskSample) -> list[dict[str, str]]:
         base_sys = str(sample.metadata.get("teacher_system_prompt") or sample.system_prompt or self.config.system_prompt).strip()
