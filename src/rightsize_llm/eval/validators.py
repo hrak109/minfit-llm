@@ -46,6 +46,7 @@ def build_gate2_messages(
         "Treat the teacher-verified ground-truth answer as a quality & factual benchmark, NOT a verbatim string to match word-for-word:\n"
         "- PASS if the response follows the System Instructions (role, tone, language, schema), is factually sound, and accomplishes the user's request.\n"
         "- ALLOW valid paraphrases, equivalent creative/conversational choices (e.g. different appropriate titles, phrasing, or quotes/examples), and reasonable numeric estimation tolerance (~±20%) when exact numbers are not given in the prompt.\n"
+        "- NEVER penalize the candidate for conversational transitions, verification prompts, or formatting conventions (e.g. 'Please verify the details below') that also appear in the teacher-verified ground-truth answer.\n"
         "- FAIL only for genuine factual errors, wrong/missing required schema fields, wrong language or contradictory tone, hallucinated intent/facts, or incomplete/off-topic answers.\n"
         f"RUBRIC:\n{rubric}\n"
         'Reply ONLY with JSON: {"pass": true/false, "factual_ok": true/false, "instruction_ok": true/false, "reason": "short specific reason"}.'

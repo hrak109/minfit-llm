@@ -524,3 +524,68 @@ def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: P
     assert "prune-test-qwen2.5-1.5b-l0" not in backend.cleaned_tags
     first_eval = json.loads((tmp_path / "run_prune" / "eval_outputs.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert "expected" in first_eval and "ok" in first_eval["expected"]
+
+
+def test_gate2_gt_alignment_prompt_and_stale_resume_sha256_invalidation(tmp_path: Path):
+    from rightsize_llm.eval.validators import build_gate2_messages
+    from rightsize_llm.task import TaskSample
+
+    msgs = build_gate2_messages(
+        TaskSample(prompt="Log my lunch", answer="Sure! Please verify the details below:\n[]"),
+        "Please verify the details below:\n[]",
+        "Check schema and tone.",
+    )
+    assert "NEVER penalize the candidate for conversational transitions" in msgs[0]["content"]
+
+    data_path = _make_sample_dataset(tmp_path, n=20)
+    run_dir = tmp_path / "run_sha"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # Seed a stale run_summary.json claiming qwen2.5-0.5b already completed under an OLD dataset_sha256
+    (run_dir / "run_summary.json").write_text(
+        json.dumps(
+            {
+                "dataset_sha256": "0000000000000000",
+                "history": [
+                    {
+                        "model_key": "qwen2.5-0.5b",
+                        "params_b": 0.5,
+                        "quant": "q4_k_m",
+                        "loop": 0,
+                        "pass_rate_pct": 100.0,
+                        "ci_low_pct": 90.0,
+                        "ci_high_pct": 100.0,
+                        "gate1_pct": 100.0,
+                        "gate2_pct": 100.0,
+                        "p95_latency_ms": 100.0,
+                        "avg_latency_ms": 80.0,
+                        "weights_gb": 0.4,
+                        "decision": "SLA_MET",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = ExperimentConfig(
+        name="sha-guard",
+        output_dir=str(run_dir),
+        students=["qwen2.5-0.5b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=2000.0,
+            max_params_b=2.0,
+            max_loops_per_model=1,
+            preflight_latency_check=False,
+        ),
+        workers=1,
+    )
+    backend = _MockBackend(acc_schedule={("qwen2.5-0.5b", 0): 1.0}, latency_by_model={"qwen2.5-0.5b": 150.0})
+    logs: list[str] = []
+    summary = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "", judge_fn=lambda _: "", progress_cb=logs.append).run(resume=True)
+
+    assert any("ignoring stale prior checkpoints" in ln for ln in logs)
+    assert backend.eval_call_counts.get("sha-guard-qwen2.5-0.5b-l0", 0) > 0
+    assert summary["winner_model"] == "qwen2.5-0.5b"

@@ -875,13 +875,22 @@ class AdaptiveSizingEngine:
         summary_path = self.run_dir / "run_summary.json"
         if resume and summary_path.exists():
             prev = json.loads(summary_path.read_text(encoding="utf-8"))
-            valid_fields = set(LoopRecord.__dataclass_fields__.keys())
-            for item in prev.get("history", []):
-                rec = LoopRecord(**{k: v for k, v in item.items() if k in valid_fields})
-                history.append(rec)
-                completed_map[(rec.model_key, rec.loop)] = rec
-            self._overall_best_pass_rate = max((h.pass_rate_pct for h in history), default=-1.0)
-            self.progress(f"[RESUME] Loaded {len(history)} prior loop record(s) from {summary_path}")
+            prev_sha = prev.get("dataset_sha256")
+            if prev_sha and prev_sha != bundle.dataset_sha256:
+                self.progress(
+                    f"[RESUME] Dataset changed (prior sha256={prev_sha}, current={bundle.dataset_sha256}) — "
+                    "ignoring stale prior checkpoints and training fresh."
+                )
+                resume = False
+                self._overall_best_pass_rate = -1.0
+            else:
+                valid_fields = set(LoopRecord.__dataclass_fields__.keys())
+                for item in prev.get("history", []):
+                    rec = LoopRecord(**{k: v for k, v in item.items() if k in valid_fields})
+                    history.append(rec)
+                    completed_map[(rec.model_key, rec.loop)] = rec
+                self._overall_best_pass_rate = max((h.pass_rate_pct for h in history), default=-1.0)
+                self.progress(f"[RESUME] Loaded {len(history)} prior loop record(s) from {summary_path}")
         else:
             self._overall_best_pass_rate = -1.0
 

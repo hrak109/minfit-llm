@@ -294,7 +294,7 @@ def test_retrieve_reference_context_ignores_stopwords_and_unrelated_roles(tmp_pa
         json.dumps(
             {
                 "foods": [
-                    {"name_en": "Steak", "name_ko": "스테이크", "calories": 480, "protein": 52},
+                    {"name_en": "Steak", "name_ko": "스테이크", "calories": 480, "protein": 52, "portions": ["Small", "Regular", "Large"]},
                     {"name_en": "Korean Ramen", "name_ko": "라면", "calories": 500, "protein": 10},
                 ]
             },
@@ -305,8 +305,9 @@ def test_retrieve_reference_context_ignores_stopwords_and_unrelated_roles(tmp_pa
     chunks = load_domain_knowledge(ref, chunk_chars=800).chunks
     assert chunks
 
-    # Unrelated role prompts must NOT match generic stopwords like "Role", "Tone", "Lang", "Korean", "casual"
+    # Unrelated role prompts must NOT match generic stopwords or portion labels ("Small", "Regular", "Large", "options")
     assert retrieve_reference_context("Role: notes | Tone: casual | Lang: Korean\nSchema: notes_event", chunks, min_hits=2) == ""
+    assert retrieve_reference_context("Role: notes | details below | regular small large options verify", chunks, min_hits=2) == ""
     assert retrieve_reference_context("Role: christian | Tone: formal | Lang: Korean\nNo JSON.", chunks, min_hits=2) == ""
     # Nutrition role prompt & Korean particle user query must match accurately
     assert retrieve_reference_context("Role: cal_tracker | calorie_event food calories protein", chunks, min_hits=2) != ""

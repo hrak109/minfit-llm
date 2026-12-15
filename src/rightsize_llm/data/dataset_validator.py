@@ -364,7 +364,11 @@ _RETRIEVER_STOPWORDS: frozenset[str] = frozenset(
         "message", "messages", "assistant", "reply", "answer", "context", "session", "block",
         "line", "compact", "single", "active", "character", "strictly", "mention", "call",
         "exact", "english", "korean", "casual", "formal", "loving", "roast", "hype", "concise",
-        "supportive",
+        "supportive", "small", "medium", "large", "regular", "details", "below", "verify",
+        "check", "confirm", "item", "items", "option", "options", "label", "value", "values",
+        "number", "count", "total", "unit", "piece", "pieces", "half", "full", "size", "type",
+        "action", "create", "title", "content", "body", "topic", "memory", "location",
+        "service", "username", "secret", "event",
     }
 )
 
