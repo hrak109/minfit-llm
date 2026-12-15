@@ -6,9 +6,11 @@ local+cloud routing can offload easy prompts locally and escalate hard prompts a
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import json
 from pathlib import Path
 import time
+from typing import Any
 
 import numpy as np
 
@@ -185,14 +187,19 @@ def train_and_export_router(
 
     model.to("cpu").eval()
     dummy = tokenizer(["sample prompt"], padding="max_length", truncation=True, max_length=max_length, return_tensors="pt")
+    export_kwargs: dict[str, Any] = {
+        "input_names": ["input_ids", "attention_mask"],
+        "output_names": ["logits"],
+        "dynamic_axes": {"input_ids": {0: "batch", 1: "seq"}, "attention_mask": {0: "batch", 1: "seq"}, "logits": {0: "batch"}},
+        "opset_version": 14,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
     torch.onnx.export(
         model,
         (dummy["input_ids"], dummy["attention_mask"]),
         str(fp32_path),
-        input_names=["input_ids", "attention_mask"],
-        output_names=["logits"],
-        dynamic_axes={"input_ids": {0: "batch", 1: "seq"}, "attention_mask": {0: "batch", 1: "seq"}, "logits": {0: "batch"}},
-        opset_version=14,
+        **export_kwargs,
     )
     quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QInt8)
     try:

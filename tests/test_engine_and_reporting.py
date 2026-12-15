@@ -589,3 +589,129 @@ def test_gate2_gt_alignment_prompt_and_stale_resume_sha256_invalidation(tmp_path
     assert any("ignoring stale prior checkpoints" in ln for ln in logs)
     assert backend.eval_call_counts.get("sha-guard-qwen2.5-0.5b-l0", 0) > 0
     assert summary["winner_model"] == "qwen2.5-0.5b"
+
+
+def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+    from rightsize_llm.router.onnx_router import train_and_export_router
+
+    labels_path = tmp_path / "router_labels.jsonl"
+    labels_path.write_text(
+        "\n".join(json.dumps({"category": "general", "prompt": f"prompt {i}", "label": i % 2}) for i in range(10)) + "\n",
+        encoding="utf-8",
+    )
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr, dtype=np.float32)
+
+        def to(self, _dev):
+            return self
+
+        def reshape(self, *shape):
+            return _FakeTensor(self.arr.reshape(*shape))
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.arr
+
+    class _FakeModel:
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def train(self):
+            return self
+
+        def parameters(self):
+            return []
+
+        def __call__(self, **enc):
+            n = len(enc["input_ids"].arr)
+            return types.SimpleNamespace(logits=_FakeTensor(np.linspace(-1.0, 1.0, n)))
+
+    class _FakeTokenizer:
+        def save_pretrained(self, out_dir: str):
+            (Path(out_dir) / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+        def __call__(self, texts, **_kwargs):
+            arr = np.ones((len(texts), 4), dtype=np.int64)
+            return {"input_ids": _FakeTensor(arr), "attention_mask": _FakeTensor(arr)}
+
+    export_calls: list[dict] = []
+
+    def _fake_export(model, args, f, dynamo=True, **kwargs):
+        export_calls.append({"dynamo": dynamo, **kwargs})
+        Path(f).write_bytes(b"fp32")
+
+    class _NoGrad:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.tensor = lambda x, dtype=None: _FakeTensor(x)
+    fake_torch.no_grad = _NoGrad
+    fake_torch.optim = types.SimpleNamespace(
+        AdamW=lambda *_a, **_kw: types.SimpleNamespace(zero_grad=lambda: None, step=lambda: None)
+    )
+    fake_torch.nn = types.SimpleNamespace(
+        BCEWithLogitsLoss=lambda: (lambda _logits, _y: types.SimpleNamespace(backward=lambda: None))
+    )
+    fake_torch.onnx = types.SimpleNamespace(export=_fake_export)
+
+    class _FakeDataset:
+        pass
+
+    class _FakeLoader:
+        def __init__(self, ds, batch_size=32, shuffle=False, collate_fn=None):
+            items = [ds[i] for i in range(len(ds))]
+            self._batch = collate_fn(items) if collate_fn else items
+
+        def __iter__(self):
+            yield self._batch
+
+    fake_torch_utils = types.ModuleType("torch.utils")
+    fake_torch_data = types.ModuleType("torch.utils.data")
+    fake_torch_data.Dataset = _FakeDataset
+    fake_torch_data.DataLoader = _FakeLoader
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda *_a, **_kw: _FakeTokenizer())
+    fake_transformers.AutoModelForSequenceClassification = types.SimpleNamespace(
+        from_pretrained=lambda *_a, **_kw: _FakeModel()
+    )
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = lambda *_a, **_kw: types.SimpleNamespace(run=lambda *_ra, **_rkw: [np.array([[0.1]])])
+    fake_ort_quant = types.ModuleType("onnxruntime.quantization")
+    fake_ort_quant.QuantType = types.SimpleNamespace(QInt8="QInt8")
+    fake_ort_quant.quantize_dynamic = lambda _src, dst, weight_type=None: Path(dst).write_bytes(b"int8")
+
+    for mod_name, mod_obj in [
+        ("torch", fake_torch),
+        ("torch.utils", fake_torch_utils),
+        ("torch.utils.data", fake_torch_data),
+        ("transformers", fake_transformers),
+        ("onnxruntime", fake_ort),
+        ("onnxruntime.quantization", fake_ort_quant),
+    ]:
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    out_dir = tmp_path / "router_onnx"
+    metrics = train_and_export_router(labels_jsonl=labels_path, out_dir=out_dir, epochs=1)
+    assert len(export_calls) == 1
+    assert export_calls[0]["dynamo"] is False
+    assert (out_dir / "router_int8.onnx").exists()
+    assert not (out_dir / "router_fp32.onnx").exists()
+    assert (out_dir / "calibration.json").exists()
+    assert metrics.onnx_path.endswith("router_int8.onnx")
