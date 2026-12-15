@@ -1079,6 +1079,7 @@ class AdaptiveSizingEngine:
                 encoder_name=self.config.router.encoder,
                 max_length=self.config.router.max_length,
                 target_e2e_quality_pct=self.config.router.target_e2e_quality_pct,
+                epochs=self.config.router.epochs,
                 seed=self.config.training.seed,
             )
             router_metrics_dict = asdict(rm)

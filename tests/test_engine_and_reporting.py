@@ -629,16 +629,29 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
         def parameters(self):
             return []
 
+        def state_dict(self):
+            return {}
+
+        def load_state_dict(self, _state):
+            return None
+
         def __call__(self, **enc):
             n = len(enc["input_ids"].arr)
-            return types.SimpleNamespace(logits=_FakeTensor(np.linspace(-1.0, 1.0, n)))
+            # Deliberately return flat logits in FP32 so the test proves INT8 ONNX logits drive calibration
+            return types.SimpleNamespace(logits=_FakeTensor(np.zeros(n, dtype=np.float32)))
 
     class _FakeTokenizer:
         def save_pretrained(self, out_dir: str):
             (Path(out_dir) / "tokenizer.json").write_text("{}", encoding="utf-8")
 
-        def __call__(self, texts, **_kwargs):
+        def __call__(self, texts, return_tensors="pt", **_kwargs):
+            # Mark odd/even prompts in first token so fake INT8 ORT can separate them cleanly
             arr = np.ones((len(texts), 4), dtype=np.int64)
+            for idx, txt in enumerate(texts):
+                if any(ch in txt for ch in ("1", "3", "5", "7", "9")):
+                    arr[idx, 0] = 2
+            if return_tensors == "np":
+                return {"input_ids": arr, "attention_mask": np.ones((len(texts), 4), dtype=np.int64)}
             return {"input_ids": _FakeTensor(arr), "attention_mask": _FakeTensor(arr)}
 
     export_calls: list[dict] = []
@@ -656,6 +669,7 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
 
     fake_torch = types.ModuleType("torch")
     fake_torch.float32 = "float32"
+    fake_torch.manual_seed = lambda *_a, **_kw: None
     fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
     fake_torch.tensor = lambda x, dtype=None: _FakeTensor(x)
     fake_torch.no_grad = _NoGrad
@@ -689,8 +703,14 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
         from_pretrained=lambda *_a, **_kw: _FakeModel()
     )
 
+    def _fake_ort_run(_output_names, feed):
+        ids = feed["input_ids"]
+        # Return strongly separated INT8 logits: token 2 -> +3.0 (pass), token 1 -> -3.0 (fail)
+        out = np.where(ids[:, 0] == 2, 3.0, -3.0).astype(np.float32).reshape(-1, 1)
+        return [out]
+
     fake_ort = types.ModuleType("onnxruntime")
-    fake_ort.InferenceSession = lambda *_a, **_kw: types.SimpleNamespace(run=lambda *_ra, **_rkw: [np.array([[0.1]])])
+    fake_ort.InferenceSession = lambda *_a, **_kw: types.SimpleNamespace(run=_fake_ort_run)
     fake_ort_quant = types.ModuleType("onnxruntime.quantization")
     fake_ort_quant.QuantType = types.SimpleNamespace(QInt8="QInt8")
     fake_ort_quant.quantize_dynamic = lambda _src, dst, weight_type=None: Path(dst).write_bytes(b"int8")
@@ -706,13 +726,16 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
         monkeypatch.setitem(sys.modules, mod_name, mod_obj)
 
     out_dir = tmp_path / "router_onnx"
-    metrics = train_and_export_router(labels_jsonl=labels_path, out_dir=out_dir, epochs=1)
+    metrics = train_and_export_router(labels_jsonl=labels_path, out_dir=out_dir, epochs=2)
     assert len(export_calls) == 1
     assert export_calls[0]["dynamo"] is False
     assert (out_dir / "router_int8.onnx").exists()
     assert not (out_dir / "router_fp32.onnx").exists()
     assert (out_dir / "calibration.json").exists()
     assert metrics.onnx_path.endswith("router_int8.onnx")
+    # Separated INT8 logits (vs flat FP32) should allow >=50% offload while hitting 100% E2E on val
+    assert metrics.estimated_local_offload_pct >= 50.0
+    assert metrics.estimated_e2e_quality_pct == 100.0
 
 
 def test_dpo_regression_rolls_back_to_best_adapter(tmp_path: Path):

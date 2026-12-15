@@ -129,6 +129,7 @@ class RouterConfig(BaseModel):
     encoder: str = "distilbert-base-multilingual-cased"
     max_length: int = 64
     max_probes: int = 600
+    epochs: int = 6
     target_e2e_quality_pct: float = 98.0
     max_router_p95_ms: float = 15.0
 

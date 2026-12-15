@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import inspect
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -107,10 +108,10 @@ def train_and_export_router(
     encoder_name: str = "distilbert-base-multilingual-cased",
     max_length: int = 64,
     target_e2e_quality_pct: float = 98.0,
-    epochs: int = 3,
+    epochs: int = 6,
     seed: int = 42,
 ) -> RouterMetrics:
-    """Train a binary encoder router, calibrate temperature, and export INT8 ONNX weights."""
+    """Train a binary encoder router, export INT8 ONNX, and calibrate on quantized logits."""
     import onnxruntime as ort
     from onnxruntime.quantization import QuantType, quantize_dynamic
     import torch
@@ -122,10 +123,20 @@ def train_and_export_router(
     ys = np.array([int(r["label"]) for r in rows], dtype=np.int64)
 
     rng = np.random.default_rng(seed)
-    idx = rng.permutation(len(texts))
-    split = max(1, int(0.8 * len(texts)))
-    tr_idx, va_idx = idx[:split], idx[split:] if split < len(idx) else idx[:split]
+    pos_idx = rng.permutation(np.flatnonzero(ys == 1))
+    neg_idx = rng.permutation(np.flatnonzero(ys == 0))
+    if len(pos_idx) >= 5 and len(neg_idx) >= 5:
+        p_split = max(1, min(len(pos_idx) - 1, int(0.8 * len(pos_idx))))
+        n_split = max(1, min(len(neg_idx) - 1, int(0.8 * len(neg_idx))))
+        tr_idx = rng.permutation(np.concatenate([pos_idx[:p_split], neg_idx[:n_split]]))
+        va_idx = rng.permutation(np.concatenate([pos_idx[p_split:], neg_idx[n_split:]]))
+    else:
+        idx = rng.permutation(len(texts))
+        split = max(1, int(0.8 * len(texts)))
+        tr_idx, va_idx = idx[:split], idx[split:] if split < len(idx) else idx[:split]
 
+    if hasattr(torch, "manual_seed"):
+        torch.manual_seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(encoder_name)
     model = AutoModelForSequenceClassification.from_pretrained(encoder_name, num_labels=1)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -148,14 +159,17 @@ def train_and_export_router(
         enc = tokenizer(b_texts, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
         return enc, b_y
 
-    tr_loader = DataLoader(_DS(tr_idx), batch_size=32, shuffle=True, collate_fn=_collate)
+    batch_size = 16 if len(tr_idx) <= 2000 else 32
+    tr_loader = DataLoader(_DS(tr_idx), batch_size=batch_size, shuffle=True, collate_fn=_collate)
     va_loader = DataLoader(_DS(va_idx), batch_size=64, shuffle=False, collate_fn=_collate)
 
     optim = torch.optim.AdamW(model.parameters(), lr=3e-5, weight_decay=0.01)
     loss_fn = torch.nn.BCEWithLogitsLoss()
 
-    model.train()
-    for _ in range(epochs):
+    best_val_loss = float("inf")
+    best_state: dict[str, Any] | None = None
+    for _ in range(max(1, epochs)):
+        model.train()
         for enc, b_y in tr_loader:
             enc = {k: v.to(device) for k, v in enc.items()}
             b_y = b_y.to(device)
@@ -165,20 +179,24 @@ def train_and_export_router(
             loss.backward()
             optim.step()
 
-    model.eval()
-    va_logits_list, va_labels_list = [], []
-    with torch.no_grad():
-        for enc, b_y in va_loader:
-            enc = {k: v.to(device) for k, v in enc.items()}
-            logits = model(**enc).logits.reshape(-1).cpu().numpy()
-            va_logits_list.append(logits)
-            va_labels_list.append(b_y.numpy())
+        model.eval()
+        va_logits_ep, va_labels_ep = [], []
+        with torch.no_grad():
+            for enc, b_y in va_loader:
+                enc = {k: v.to(device) for k, v in enc.items()}
+                logits = model(**enc).logits.reshape(-1).cpu().numpy()
+                va_logits_ep.append(logits)
+                va_labels_ep.append(b_y.numpy())
+        ep_logits = np.concatenate(va_logits_ep)
+        ep_labels = np.concatenate(va_labels_ep)
+        ep_probs = np.clip(_sigmoid(ep_logits), 1e-7, 1.0 - 1e-7)
+        val_bce = -float(np.mean(ep_labels * np.log(ep_probs) + (1.0 - ep_labels) * np.log(1.0 - ep_probs)))
+        if val_bce < best_val_loss and hasattr(model, "state_dict"):
+            best_val_loss = val_bce
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-    va_logits = np.concatenate(va_logits_list)
-    va_labels = np.concatenate(va_labels_list)
-    temp, ece_before, ece_after, brier_after = calibrate_temperature(va_logits, va_labels)
-    cal_probs = _sigmoid(va_logits / temp)
-    tau, offload_pct, e2e_pct = sweep_routing_threshold(cal_probs, va_labels, target_e2e_quality_pct)
+    if best_state is not None and hasattr(model, "load_state_dict"):
+        model.load_state_dict(best_state)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tokenizer.save_pretrained(str(out_dir))
@@ -207,8 +225,33 @@ def train_and_export_router(
     except OSError:
         pass
 
+    # Calibrate temperature & threshold on the quantized INT8 ONNX model directly (zero FP32->INT8 drift)
+    sess_kwargs: dict[str, Any] = {"providers": ["CPUExecutionProvider"]}
+    if hasattr(ort, "SessionOptions"):
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+        sess_kwargs["sess_options"] = opts
+    sess = ort.InferenceSession(str(int8_path), **sess_kwargs)
+
+    va_texts = [texts[int(i)] for i in va_idx]
+    va_labels = np.array([float(ys[int(i)]) for i in va_idx], dtype=np.float64)
+    va_logits_list: list[np.ndarray] = []
+    for start in range(0, len(va_texts), 64):
+        chunk = va_texts[start : start + 64]
+        enc_np = tokenizer(chunk, padding=True, truncation=True, max_length=max_length, return_tensors="np")
+        feed_va = {
+            "input_ids": np.asarray(enc_np["input_ids"], dtype=np.int64),
+            "attention_mask": np.asarray(enc_np["attention_mask"], dtype=np.int64),
+        }
+        out_logits = sess.run(None, feed_va)[0]
+        va_logits_list.append(np.asarray(out_logits, dtype=np.float64).reshape(-1))
+
+    va_logits = np.concatenate(va_logits_list)
+    temp, ece_before, ece_after, brier_after = calibrate_temperature(va_logits, va_labels)
+    cal_probs = _sigmoid(va_logits / temp)
+    tau, offload_pct, e2e_pct = sweep_routing_threshold(cal_probs, va_labels, target_e2e_quality_pct)
+
     # Benchmark CPU P95 latency
-    sess = ort.InferenceSession(str(int8_path), providers=["CPUExecutionProvider"])
     lat_ms = []
     feed = {"input_ids": dummy["input_ids"].numpy(), "attention_mask": dummy["attention_mask"].numpy()}
     for _ in range(30):
