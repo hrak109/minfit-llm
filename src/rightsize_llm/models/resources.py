@@ -6,19 +6,11 @@ import math
 import re
 
 from rightsize_llm.config import ExperimentConfig, expand_path
+from rightsize_llm.data.dataset_validator import resolve_dataset_input
 from rightsize_llm.models.registry import MODEL_REGISTRY, order_students_by_size
 
 _PARAMS_B_RE = re.compile(r"(?:^|[:\-_/.])e?(\d+(?:\.\d+)?)b(?:\b|[:\-_])", re.IGNORECASE)
 _MEM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([KMGTP])?B?$", re.IGNORECASE)
-
-GEN_MODES = {
-    "goal_description",
-    "system_prompts",
-    "prompts_only",
-    "domain_knowledge",
-    "few_shot_examples",
-    "teacher_parsed_file",
-}
 
 
 @dataclass
@@ -33,28 +25,13 @@ class ResourceEstimate:
     est_minutes: int
     min_time_min: int
     rec_time_str: str
-    data_gen_min: int
     train_eval_min: int
     total_rows: int
-    gen_rows: int
     n_students: int
     max_student_b: float
     teacher_b: float
     judge_b: float
     summary_lines: list[str]
-    rec_shards: int = 1
-    shard_ram_gb: int = 24
-
-
-def recommend_shards(data_gen_min_single: int, gen_rows: int) -> int:
-    """Recommend Slurm array shard count balancing speedup vs queue/cold-start overhead."""
-    if gen_rows <= 0 or data_gen_min_single < 20:
-        return 1
-    if data_gen_min_single < 60:
-        return 2
-    if data_gen_min_single < 150:
-        return 4
-    return min(8, max(4, math.ceil(data_gen_min_single / 45)))
 
 
 def parse_params_b(model_name: str) -> float:
@@ -136,9 +113,11 @@ def _count_nonempty_lines(path_str: str | None) -> int | None:
     if not path_str:
         return None
     try:
-        p = expand_path(path_str)
-        if p.exists() and p.is_file():
-            return sum(1 for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
+        resolved, manifest = resolve_dataset_input(expand_path(path_str))
+        if manifest and isinstance(manifest.get("row_count"), int) and manifest["row_count"] > 0:
+            return int(manifest["row_count"])
+        if resolved.exists() and resolved.is_file():
+            return sum(1 for ln in resolved.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
     except Exception:
         pass
     return None
@@ -156,11 +135,9 @@ def _gpu_vram_hint(min_vram_gb: int) -> str:
 
 def estimate_slurm_resources(
     cfg: ExperimentConfig,
-    shards: int = 1,
     num_gpus: int = 1,
 ) -> ResourceEstimate:
     """Estimate RAM, GPU VRAM, CPUs, and walltime from experiment workload & cluster settings."""
-    shards = max(1, int(shards))
     num_gpus = max(1, int(num_gpus))
 
     teacher_b = parse_params_b(cfg.teacher.model) if cfg.teacher.provider == "ollama" else 0.0
@@ -174,27 +151,9 @@ def estimate_slurm_resources(
     n_students = max(1, len(ordered))
     max_student_b = max((m.params_b for m in ordered), default=4.5)
 
-    synth_total = cfg.data.num_synthetic_train + cfg.data.num_synthetic_eval
-    mode = cfg.data.mode
-    if mode in {"direct_dataset", "prompt_answer_pairs"}:
-        existing = _count_nonempty_lines(cfg.data.train_path)
-        existing_n = existing if existing is not None else 500
-        if cfg.data.augment_with_teacher:
-            gen_rows = max(0, synth_total - existing_n)
-            total_rows = max(existing_n, synth_total)
-        else:
-            gen_rows = 0
-            total_rows = existing_n
-        eval_rows_est = max(20, int(total_rows * cfg.data.eval_split_ratio))
-    elif mode == "prompts_only":
-        existing = _count_nonempty_lines(cfg.data.train_path)
-        total_rows = existing if existing is not None else synth_total
-        gen_rows = total_rows
-        eval_rows_est = max(20, int(total_rows * cfg.data.eval_split_ratio))
-    else:
-        total_rows = synth_total
-        gen_rows = synth_total
-        eval_rows_est = max(20, cfg.data.num_synthetic_eval)
+    existing = _count_nonempty_lines(cfg.data.train_path)
+    total_rows = existing if existing is not None else 500
+    eval_rows_est = max(20, int(total_rows * cfg.data.eval_split_ratio))
 
     # Host system RAM — Ollama models are evicted (keep_alive=0, OLLAMA_MAX_LOADED_MODELS=1) before
     # isolated SFT/DPO/GGUF subprocesses, so Ollama and GGUF merge peaks do NOT stack simultaneously.
@@ -207,7 +166,6 @@ def estimate_slurm_resources(
     headroom_gb = 10 if max_local_llm_b > 0 else 8
     raw_ram = max(ollama_peak_gb, merge_gguf_gb) + headroom_gb
     min_ram_gb = rec_ram_gb = max(24, int(math.ceil(raw_ram / 8.0) * 8))
-    shard_ram_gb = max(16, int(math.ceil((ollama_peak_gb + 5) / 8.0) * 8)) if ollama_peak_gb > 0 else 16
 
     # CPU cores
     if max_student_b >= 12.0 or max_local_llm_b >= 60.0:
@@ -222,12 +180,6 @@ def estimate_slurm_resources(
     student_vram = max((m.est_train_vram_gb for m in ordered), default=8.0) * (1.8 if not cfg.training.load_in_4bit else 1.0)
     min_vram_gb = math.ceil(max(teacher_vram, student_vram) / num_gpus)
     gpu_hint = _gpu_vram_hint(min_vram_gb)
-
-    # Walltime estimation
-    sec_per_gen_row = 3.5 if teacher_b >= 60 else (1.8 if teacher_b >= 24 else (1.1 if teacher_b >= 11 else 0.7))
-    data_gen_min_single = math.ceil(gen_rows * sec_per_gen_row / 60.0) if gen_rows > 0 else 0
-    rec_shards = recommend_shards(data_gen_min_single, gen_rows)
-    data_gen_min = math.ceil(data_gen_min_single / shards) if gen_rows > 0 else 0
 
     train_eval_float = 0.0
     row_scale = max(0.5, total_rows / 1000.0)
@@ -261,7 +213,7 @@ def estimate_slurm_resources(
         train_eval_float += 15.0
 
     train_eval_min = math.ceil(train_eval_float)
-    est_minutes = math.ceil(max(data_gen_min, train_eval_min) if shards > 1 else (data_gen_min + train_eval_min))
+    est_minutes = train_eval_min
     min_time_min = max(60, est_minutes)
     rec_time_str = format_slurm_time(math.ceil(est_minutes * 1.35))
 
@@ -270,9 +222,8 @@ def estimate_slurm_resources(
         if cfg.validation.semantic_judge
         else " (Gate-1 deterministic only)"
     )
-    gen_note = f", teacher gen ~{gen_rows} rows" + (f"/{shards} shards" if shards > 1 else "") if gen_rows > 0 else ""
     summary_lines = [
-        f"Workload: {n_students} student(s) (max {max_student_b}B), ~{total_rows} rows{gen_note}, "
+        f"Workload: {n_students} student(s) (max {max_student_b}B), ~{total_rows} rows, "
         f"max {cfg.targets.max_loops_per_model} loops{judge_note}.",
         f"Suggested minimum: GPU VRAM >= {gpu_hint} | RAM >= {rec_ram_gb}G | CPUs = {cpus_rec} | "
         f"Time >= {rec_time_str} (--resume auto-saves after every loop).",
@@ -287,17 +238,13 @@ def estimate_slurm_resources(
         est_minutes=est_minutes,
         min_time_min=min_time_min,
         rec_time_str=rec_time_str,
-        data_gen_min=data_gen_min,
         train_eval_min=train_eval_min,
         total_rows=total_rows,
-        gen_rows=gen_rows,
         n_students=n_students,
         max_student_b=max_student_b,
         teacher_b=teacher_b,
         judge_b=judge_b,
         summary_lines=summary_lines,
-        rec_shards=rec_shards,
-        shard_ram_gb=shard_ram_gb,
     )
 
 

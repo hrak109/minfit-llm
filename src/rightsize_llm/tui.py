@@ -223,529 +223,138 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
     from rightsize_llm.data.dataset_validator import (
         SMALL_DATASET_THRESHOLD,
         load_domain_knowledge,
+        resolve_dataset_input,
         validate_dataset_file,
     )
 
     spec_path = Path(state.get("dataset_spec", "dataset_spec.json"))
-    preview_path = Path(state.get("dataset_preview", "dataset_preview.json"))
-
-    # If a Slurm/prior preview result is waiting for review, offer to review & confirm it first
-    if preview_path.exists() and spec_path.exists():
-        console.print(f"[cyan]Found existing dataset preview:[/cyan] {preview_path}")
-        act = Prompt.ask("Review & confirm this preview, or configure a new dataset?", choices=["review", "new"], default="review")
-        if act == "review":
-            prev_data = json.loads(preview_path.read_text(encoding="utf-8"))
-            for note in prev_data.get("notes") or []:
-                console.print(f"[dim]{note}[/dim]")
-            if prev_data.get("ok") and prev_data.get("samples"):
-                _render_preview_samples(console, prev_data["samples"], title="Teacher Batch Preview")
-                if Confirm.ask("Does this dataset format & quality look good to proceed to Step 5 (Experiment Setup)?", default=True):
-                    state["dataset_confirmed"] = "yes"
-                    state["dataset_spec"] = str(spec_path)
-                    state["dataset_preview"] = str(preview_path)
-                    if not state.get("dataset_summary"):
-                        try:
-                            sp = json.loads(spec_path.read_text(encoding="utf-8"))
-                            lbl = sp.get("train_path") or sp.get("context_path") or sp.get("mode", "confirmed")
-                            state["dataset_summary"] = Path(str(lbl)).name if ("/" in str(lbl) or "\\" in str(lbl)) else str(lbl)
-                        except Exception:
-                            state["dataset_summary"] = "confirmed"
-                    state.pop("dataset_preview_pending", None)
-                    console.print("[bold green]Dataset confirmed! Proceed to Step 5 (Configure experiment).[/bold green]")
-                    return
-                console.print("[yellow]Okay — let's reconfigure your dataset settings.[/yellow]\n")
-            else:
-                console.print(f"[red]Preview had errors:[/red] {'; '.join(prev_data.get('errors') or ['unknown'])}")
-                console.print("[yellow]Let's reconfigure your dataset settings.[/yellow]\n")
-
-    console.print("[bold cyan]Step 4 — Dataset Setup & Validation[/bold cyan]")
-
-    spec: dict[str, object] = {
-        "teacher_provider": "ollama",
-        "teacher_url": "http://127.0.0.1:11434/v1",
-        "teacher_model": state.get("teacher", "gemma4:31b"),
-        "system_prompt": "You are a helpful, accurate assistant.",
-        "goal_description": "",
-        "has_per_sample_system": False,
-        "augment_with_teacher": False,
-        "num_synthetic_train": 425,
-        "num_synthetic_eval": 75,
-        "prompt_field": "prompt",
-        "answer_field": "answer",
-    }
-
-    console.print(
-        "\n[dim]Choose your dataset type:\n"
-        "  1. Prompt : Response dataset  (upload existing file OR generate new with teacher)\n"
-        "  2. Domain knowledge / context (upload reference docs; teacher generates pairs)\n"
-        "Supported files:\n"
-        "  • Option 1: .jsonl, .json, .csv (plus flexible teacher parsing for other/messy text files)\n"
-        "  • Option 2: .txt, .md, .pdf, .docx, .json, .csv, .yaml, .tsv[/dim]"
-    )
-    dtype = Prompt.ask("Dataset type (1 or 2)", choices=["1", "2"], default=state.get("dataset_type", "1"))
-    state["dataset_type"] = dtype
-    needs_teacher_preview = False
-    summary_label = ""
-
-    if dtype == "1":
-        console.print(
-            "\n[dim]  1. Provide an existing dataset file (auto-detects JSONL/JSON/CSV & OpenAI chat; other/messy files parsed by teacher)\n"
-            "  2. Don't have a dataset yet — generate a new one using the teacher model[/dim]"
-        )
-        src = Prompt.ask("Choose source (1 or 2)", choices=["1", "2"], default=state.get("dataset_source", "1"))
-        state["dataset_source"] = src
-
-        if src == "1":
-            while True:
-                raw_p, ds_path = _prompt_path(
-                    console,
-                    "Path to your dataset file (e.g. ./data/train.jsonl or ~/datasets/train.jsonl)",
-                    default=state.get("dataset_file_path", ""),
-                )
-                assert ds_path is not None
-                state["dataset_file_path"] = raw_p
-                rep = validate_dataset_file(ds_path, require_answers=True, small_threshold=SMALL_DATASET_THRESHOLD)
-                if not rep.ok:
-                    console.print(f"[bold red]Strict format check found issues in {ds_path.name}:[/bold red]")
-                    for err in rep.errors[:8]:
-                        console.print(f"  [red]• {err}[/red]")
-                    if len(rep.errors) > 8:
-                        console.print(f"  [dim]...and {len(rep.errors) - 8} more issue(s).[/dim]")
-                    if ds_path.exists():
-                        console.print(
-                            "\n[dim]  1. Let the teacher model flexibly parse & repair this file (you'll review 10 sample parsed blocks before continuing)\n"
-                            "  2. Fix or choose a different file path[/dim]"
-                        )
-                        fix_act = Prompt.ask("How would you like to proceed?", choices=["1", "2"], default="1")
-                        if fix_act == "1":
-                            spec["mode"] = "teacher_parsed_file"
-                            spec["train_path"] = str(ds_path)
-                            if not str(spec.get("goal_description") or "").strip():
-                                spec["goal_description"] = Prompt.ask(
-                                    "Instructions for how the teacher should parse/clean this file",
-                                    default="Extract and normalize all valid (prompt, response) pairs cleanly.",
-                                )
-                            target_n = IntPrompt.ask("Target total parsed dataset size (for full training run)", default=500)
-                            spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
-                            spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
-                            summary_label = f"teacher-parsed: {ds_path.name}"
-                            needs_teacher_preview = True
-                            break
-                        continue
-                    if not Confirm.ask("Try another file path?", default=True):
-                        raise _CancelToMenu()
-                    continue
-
-                fmt_label = "OpenAI multi-turn chat JSONL" if rep.detected_format == "openai_chat" else "Prompt : Response"
-                console.print(
-                    f"[bold green]✓ Format valid:[/bold green] {fmt_label} | "
-                    f"[cyan]{rep.valid_rows}[/cyan] valid rows"
-                    + (f" | {rep.duplicate_prompts} duplicates" if rep.duplicate_prompts else "")
-                    + (" | multi-turn detected" if rep.has_multiturn else "")
-                    + (" | per-sample system prompts detected" if rep.has_per_sample_system else "")
-                )
-                if rep.sample_previews:
-                    _render_preview_samples(console, rep.sample_previews, title=f"Sample Rows from {ds_path.name}")
-
-                if rep.is_small:
-                    console.print(
-                        f"\n[bold yellow]Warning:[/bold yellow] Your dataset has only [bold]{rep.valid_rows}[/bold] rows "
-                        f"(recommended: >= {rep.small_threshold} rows for reliable fine-tuning + held-out eval)."
-                    )
-                    console.print(
-                        "[dim]  1. Upload / point to a larger dataset file\n"
-                        "  2. Keep these rows & let the teacher model generate additional examples\n"
-                        "  3. Continue as-is with this dataset[/dim]"
-                    )
-                    small_act = Prompt.ask("How would you like to proceed?", choices=["1", "2", "3"], default="2")
-                    if small_act == "1":
-                        continue
-                    if small_act == "2":
-                        target_n = IntPrompt.ask(
-                            "Target total dataset size (existing + teacher-generated)",
-                            default=int(state.get("dataset_target_size", "500")),
-                        )
-                        state["dataset_target_size"] = str(target_n)
-                        spec["augment_with_teacher"] = True
-                        spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
-                        spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
-                        needs_teacher_preview = True
-
-                spec["mode"] = "direct_dataset" if rep.detected_format == "openai_chat" else "prompt_answer_pairs"
-                spec["train_path"] = str(ds_path)
-                spec["has_per_sample_system"] = rep.has_per_sample_system
-                spec["prompt_field"] = rep.prompt_field
-                spec["answer_field"] = rep.answer_field
-                summary_label = f"{ds_path.name} ({rep.valid_rows} rows" + (" + teacher augment)" if spec["augment_with_teacher"] else ")")
-
-                if not needs_teacher_preview:
-                    needs_teacher_preview = Confirm.ask(
-                        "Run optional teacher quality spot-check on 10 sample rows (to verify format & accuracy)?",
-                        default=False,
-                    )
-                break
-        else:
-            console.print(
-                "\n[dim]How should the teacher model create your new dataset?\n"
-                "  1. Plain-English goal description   (describe what you want; teacher invents prompts & responses)\n"
-                "  2. System prompt / instruction list (upload system prompts/personas; teacher invents realistic user prompts & responses)\n"
-                "  3. User prompt list                 (upload real user inputs; teacher generates the gold responses)\n"
-                "  4. Few-shot examples                (provide 1-3 ideal prompt:response pairs; teacher generates more in the same style)[/dim]"
-            )
-            gen_src = Prompt.ask("Choose generation method (1-4)", choices=["1", "2", "3", "4"], default=state.get("dataset_gen_src", "1"))
-            state["dataset_gen_src"] = gen_src
-            if gen_src == "1":
-                spec["mode"] = "goal_description"
-                while not str(spec.get("goal_description") or "").strip():
-                    spec["goal_description"] = Prompt.ask("Describe what you want your model to do").strip()
-                summary_label = "generated from description"
-                target_n = IntPrompt.ask(
-                    "Target total synthetic dataset size (for full training run)",
-                    default=int(state.get("dataset_target_size", "500")),
-                )
-                state["dataset_target_size"] = str(target_n)
-                spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
-                spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
-            elif gen_src == "2":
-                from rightsize_llm.data.dataset_validator import load_system_prompts_file
-
-                while True:
-                    raw_sp, sp_path = _prompt_path(
-                        console,
-                        "Path to system prompt / instruction list (.jsonl / .json / .csv / .md / .txt)",
-                        default=state.get("dataset_system_prompts_path", ""),
-                    )
-                    assert sp_path is not None
-                    entries, sp_errs = load_system_prompts_file(sp_path)
-                    if not entries:
-                        console.print(f"[bold red]Invalid system prompts file:[/bold red] {'; '.join(sp_errs[:5])}")
-                        if not Confirm.ask("Try another file path?", default=True):
-                            raise _CancelToMenu()
-                        continue
-                    state["dataset_system_prompts_path"] = raw_sp
-                    has_compact = sum(1 for e in entries if e.get("student_system_prompt"))
-                    console.print(
-                        f"[green]✓ Loaded {len(entries)} system prompt(s) from {sp_path.name}[/green]"
-                        + (f" [dim]({has_compact} with compact student_system_prompt for context distillation)[/dim]" if has_compact else "")
-                    )
-                    spec["mode"] = "system_prompts"
-                    spec["train_path"] = str(sp_path)
-                    spec["has_per_sample_system"] = True
-                    summary_label = f"system prompts: {sp_path.name} ({len(entries)})"
-                    target_n = IntPrompt.ask(
-                        "Target total synthetic dataset size (for full training run)",
-                        default=int(state.get("dataset_target_size", "500")),
-                    )
-                    state["dataset_target_size"] = str(target_n)
-                    spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
-                    spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
-                    break
-            elif gen_src == "3":
-                while True:
-                    raw_pr, p_path = _prompt_path(
-                        console,
-                        "Path to user prompt list (.txt / .jsonl / .json / .csv)",
-                        default=state.get("dataset_prompts_path", ""),
-                    )
-                    assert p_path is not None
-                    rep = validate_dataset_file(p_path, require_answers=False, small_threshold=SMALL_DATASET_THRESHOLD)
-                    if not rep.ok:
-                        console.print(f"[bold red]Invalid prompts file:[/bold red] {'; '.join(rep.errors[:5])}")
-                        if not Confirm.ask("Try another file path?", default=True):
-                            raise _CancelToMenu()
-                        continue
-                    state["dataset_prompts_path"] = raw_pr
-                    console.print(f"[green]✓ Loaded {rep.valid_rows} prompt(s) from {p_path.name}[/green]")
-                    spec["mode"] = "prompts_only"
-                    spec["train_path"] = str(p_path)
-                    spec["prompt_field"] = rep.prompt_field
-                    summary_label = f"prompts: {p_path.name} ({rep.valid_rows})"
-                    break
-            else:
-                spec["mode"] = "few_shot_examples"
-                use_file_def = state.get("dataset_fewshot_use_file", "no") == "yes"
-                use_file = Confirm.ask("Load example pairs from a file? (No = type 1-3 examples here)", default=use_file_def)
-                state["dataset_fewshot_use_file"] = "yes" if use_file else "no"
-                if use_file:
-                    while True:
-                        raw_fs, f_path = _prompt_path(
-                            console,
-                            "Path to example pairs file (.jsonl / .json / .csv)",
-                            default=state.get("dataset_fewshot_path", ""),
-                        )
-                        assert f_path is not None
-                        rep = validate_dataset_file(f_path, require_answers=True, small_threshold=1)
-                        if not rep.ok:
-                            console.print(f"[bold red]Invalid example file:[/bold red] {'; '.join(rep.errors[:5])}")
-                            if not Confirm.ask("Try another file path?", default=True):
-                                raise _CancelToMenu()
-                            continue
-                        state["dataset_fewshot_path"] = raw_fs
-                        spec["train_path"] = str(f_path)
-                        spec["few_shot_pairs"] = [{"prompt": s["prompt"], "response": s["response"]} for s in rep.sample_previews]
-                        console.print(f"[green]✓ Loaded {rep.valid_rows} seed example(s) from {f_path.name}[/green]")
-                        break
-                else:
-                    pairs: list[dict[str, str]] = []
-                    while len(pairs) < 3:
-                        idx = len(pairs) + 1
-                        p_txt = Prompt.ask(
-                            f"Example #{idx} prompt" + (" (Enter to finish)" if pairs else ""),
-                            default="",
-                        ).strip()
-                        if not p_txt:
-                            if pairs:
-                                break
-                            console.print("[yellow]Please enter at least 1 example prompt (or 'q' to cancel).[/yellow]")
-                            continue
-                        r_txt = Prompt.ask(f"Example #{idx} ideal response").strip()
-                        if r_txt:
-                            pairs.append({"prompt": p_txt, "response": r_txt})
-                    spec["few_shot_pairs"] = pairs
-                summary_label = f"few-shot ({len(spec.get('few_shot_pairs') or [])} seeds)"
-                target_n = IntPrompt.ask(
-                    "Target total synthetic dataset size (for full training run)",
-                    default=int(state.get("dataset_target_size", "500")),
-                )
-                state["dataset_target_size"] = str(target_n)
-                spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
-                spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
-
-            needs_teacher_preview = True
-
-    else:
-        console.print(
-            "[cyan]Info:[/cyan] Your teacher model ([bold]"
-            + str(spec["teacher_model"])
-            + "[/bold]) will read these documents and generate grounded Prompt:Response pairs. "
-            "You'll review a 10-example preview batch first to confirm the format."
-        )
-        while True:
-            raw_p, ctx_path = _prompt_path(
-                console,
-                "Path to domain knowledge file (e.g. ./docs/guide.pdf or ~/docs/manual.md)",
-                default=state.get("dataset_context_path", ""),
-            )
-            assert ctx_path is not None
-            state["dataset_context_path"] = raw_p
-            doc_rep = load_domain_knowledge(ctx_path)
-            if not doc_rep.ok:
-                console.print("[bold red]Could not load domain knowledge:[/bold red]")
-                for err in doc_rep.errors[:8]:
-                    console.print(f"  [red]• {err}[/red]")
-                if not Confirm.ask("Try another path?", default=True):
-                    raise _CancelToMenu()
-                continue
-            console.print(
-                f"[bold green]✓ Loaded {len(doc_rep.files_loaded)} file(s)[/bold green] | "
-                f"[cyan]{len(doc_rep.chunks)}[/cyan] text chunk(s) | {doc_rep.total_chars:,} chars"
-            )
-            for w in doc_rep.warnings:
-                console.print(f"  [yellow]Note: {w}[/yellow]")
-            spec["mode"] = "domain_knowledge"
-            spec["context_path"] = str(ctx_path)
-            if not str(spec.get("goal_description") or "").strip():
-                spec["goal_description"] = Prompt.ask(
-                    "Instructions for generating Prompt:Response pairs from this knowledge",
-                    default="Generate accurate, practical Q&A and task pairs grounded strictly in these documents.",
-                )
-            target_n = IntPrompt.ask(
-                "Target total dataset size (for full training run)",
-                default=int(state.get("dataset_target_size", "500")),
-            )
-            state["dataset_target_size"] = str(target_n)
-            spec["num_synthetic_eval"] = max(20, int(target_n * 0.15))
-            spec["num_synthetic_train"] = max(50, target_n - int(spec["num_synthetic_eval"]))
-            summary_label = f"knowledge: {ctx_path.name} ({len(doc_rep.chunks)} chunks)"
-            needs_teacher_preview = True
-            break
-
-    # Optional teacher-only verified reference knowledge addon (asked right after main dataset upload/setup)
-    if Confirm.ask(
-        "\nOptional: Attach a verified reference knowledge addon for the teacher model? "
-        "(e.g. USDA calorie chart, lookup CSV/JSON/YAML/MD/PDF — used ONLY by the teacher, never injected into student or judge)",
-        default=bool(state.get("dataset_ref_path")),
-    ):
-        while True:
-            raw_ref, ref_p = _prompt_path(
-                console,
-                "Path to reference knowledge file (e.g. ./data/calories.csv or ~/refs/policy.md; Enter to skip)",
-                default=state.get("dataset_ref_path", ""),
-                allow_blank=True,
-            )
-            if not raw_ref or ref_p is None:
-                state.pop("dataset_ref_path", None)
-                state.pop("dataset_ref_note", None)
-                console.print("[dim]Skipped reference knowledge addon.[/dim]")
-                break
-            ref_rep = load_domain_knowledge(ref_p)
-            if not ref_rep.ok:
-                console.print(f"[red]Could not load reference addon:[/red] {'; '.join(ref_rep.errors[:5])}")
-                if not Confirm.ask("Try another path?", default=True):
-                    break
-                continue
-            state["dataset_ref_path"] = raw_ref
-            spec["reference_knowledge_path"] = str(ref_p)
-            ref_note = Prompt.ask(
-                "Briefly describe how the teacher should use this reference (e.g. 'exact calorie lookup table', or Enter to skip)",
-                default=state.get("dataset_ref_note", ""),
-            ).strip()
-            spec["reference_knowledge_note"] = ref_note
-            if ref_note:
-                state["dataset_ref_note"] = ref_note
-            console.print(
-                f"[green]✓ Attached teacher-only reference knowledge:[/green] {ref_p.name} "
-                f"({len(ref_rep.chunks)} searchable chunks)"
-            )
-            break
-    else:
-        state.pop("dataset_ref_path", None)
-        state.pop("dataset_ref_note", None)
-
-    if needs_teacher_preview:
-        console.print(
-            "\n[bold cyan]Auto-Gen Dataset Quality & Diversity Options[/bold cyan] [dim](runs during teacher synthesis)[/dim]\n"
-            "[dim]  1. Diversity memory & intra-train dedup — feed prior prompts into synthesis & drop near-duplicates (Jaccard >= 0.85)\n"
-            "  2. Balanced quotas & stratified split   — even coverage per category/persona + stratified train/eval split\n"
-            "  3. IDF smart reference retrieval        — BM25-lite weighting so reference docs only ground matching topics\n"
-            "  4. Gate-1 self-repair retry             — auto-retry malformed teacher outputs once with the exact error\n"
-            "  5. Compact single-line JSON blocks      — deterministically minify ```json ... ``` blocks in generated answers\n"
-            "  6. Multi-turn & format-drift synthesis  — synthesize ~20% multi-turn chats (robustness for chat/agent apps)\n"
-            "  7. Teacher-verified frozen eval split   — double-check generated eval rows to remove noisy teacher labels\n"
-            "  8. Scope reference addon by category    — restrict attached reference file to specific categories (optional)[/dim]"
-        )
-        raw_opts = Prompt.ask(
-            "Select auto-gen options (comma-separated # or ranges, e.g. '1-4', '1-6', 'all', or 'none')",
-            default=state.get("dataset_gen_opts", "1-4"),
-        )
-        sel_opts = cli._parse_gate1_selection(raw_opts, max_idx=8)
-        state["dataset_gen_opts"] = cli._format_index_selection(sorted(sel_opts))
-        spec["diversity_memory"] = 1 in sel_opts
-        spec["balanced_quotas"] = 2 in sel_opts
-        spec["idf_reference_retrieval"] = 3 in sel_opts
-        spec["self_repair_retries"] = 1 if 4 in sel_opts else 0
-        spec["minify_json_blocks"] = 5 in sel_opts
-        spec["verify_eval_with_judge"] = 7 in sel_opts
-        if 6 in sel_opts:
-            while True:
-                raw_mt = Prompt.ask(
-                    "Multi-turn synthesis ratio (0.05 to 0.50, e.g. 0.20)",
-                    default=state.get("dataset_multiturn_ratio", "0.2"),
-                ).strip()
-                try:
-                    mt_val = max(0.0, min(0.5, float(raw_mt)))
-                    spec["multiturn_ratio"] = mt_val
-                    state["dataset_multiturn_ratio"] = str(mt_val)
-                    break
-                except ValueError:
-                    console.print("[yellow]Please enter a decimal ratio (e.g. 0.20).[/yellow]")
-        else:
-            spec["multiturn_ratio"] = 0.0
-
-        if 8 in sel_opts and spec.get("reference_knowledge_path"):
-            raw_cats = Prompt.ask(
-                "Reference-enabled categories (comma-separated, e.g. cal_tracker,workout, or Enter for all)",
-                default=state.get("dataset_ref_cats", ""),
-            ).strip()
-            spec["reference_categories"] = [c.strip() for c in raw_cats.split(",") if c.strip()]
-            state["dataset_ref_cats"] = raw_cats
-        else:
-            spec["reference_categories"] = []
-
-    # Remove any stale preview file from an older dataset config
-    if preview_path.exists():
-        preview_path.unlink()
-
-    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
-    state["dataset_spec"] = str(spec_path)
-    state["dataset_preview"] = str(preview_path)
-    state["dataset_summary"] = summary_label
-
-    if not needs_teacher_preview:
-        if Confirm.ask("Confirm this validated dataset and continue to Step 5 (Experiment Setup)?", default=True):
-            state["dataset_confirmed"] = "yes"
-            state.pop("dataset_preview_pending", None)
-            console.print(f"[bold green]Dataset confirmed -> {spec_path}[/bold green]")
-        else:
-            state["dataset_confirmed"] = ""
-        return
-
-    # Teacher batch preview gate (optional but recommended: 10 examples to verify format before full training)
-    console.print(
-        f"\n[bold cyan]Teacher Batch Preview (Optional, Recommended — 10 examples via {spec['teacher_model']})[/bold cyan]\n"
-        "[dim]Verify the teacher's output format before committing full GPU time:\n"
-        "  1. Run 10-example preview now (requires local GPU / running Ollama)\n"
-        "  2. Show the command to run on your GPU node / HPC (with optional editable Slurm template — nothing auto-submitted)\n"
-        "  3. Skip preview & confirm dataset now (generate full dataset directly during Step 7)[/dim]"
-    )
-    default_preview_exec = state.get("dataset_preview_exec", "1" if _detect_local_gpu_vram() else "2")
-    exec_mode = Prompt.ask("How would you like to proceed? (1-3)", choices=["1", "2", "3"], default=default_preview_exec)
-    state["dataset_preview_exec"] = exec_mode
-    if exec_mode == "3":
-        state["dataset_confirmed"] = "yes"
-        state.pop("dataset_preview_pending", None)
-        console.print(f"[bold green]Dataset confirmed (preview skipped) -> {spec_path}[/bold green]")
-        console.print("[dim]Proceed to Step 5 (Configure experiment).[/dim]")
-        return
-    if exec_mode == "1":
+    prev_spec: dict[str, object] = {}
+    if spec_path.exists():
         try:
-            cli.dataset_preview(spec_path=spec_path, out=preview_path, count=10)
-        except Exception as exc:
+            prev_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_spec = {}
+        if prev_spec.get("train_path"):
             console.print(
-                f"[yellow]Could not reach local Ollama ({exc}). "
-                "If you are on an HPC login node, use option 2 to get the command to run on a GPU node.[/yellow]"
+                f"[cyan]Found saved dataset configuration ({spec_path}):[/cyan] "
+                f"{prev_spec.get('mode', 'direct_dataset')} — {prev_spec.get('train_path')}"
             )
-            if Confirm.ask("Show GPU/HPC preview command instead?", default=True):
-                exec_mode = "2"
-            else:
-                state["dataset_confirmed"] = ""
-                state["dataset_preview_pending"] = "yes"
-                return
-        else:
-            if Confirm.ask("Do these 10 sample blocks look good to proceed to Step 5 (Experiment Setup)?", default=True):
+            act = Prompt.ask("Keep existing dataset configuration or load a new dataset?", choices=["keep", "new"], default="keep")
+            if act == "keep":
                 state["dataset_confirmed"] = "yes"
-                state.pop("dataset_preview_pending", None)
-                console.print("[bold green]Dataset confirmed! Proceed to Step 5 (Configure experiment).[/bold green]")
-            else:
-                state["dataset_confirmed"] = ""
-                console.print("[yellow]Not confirmed — re-run Step 4 to adjust your prompt/instructions or dataset.[/yellow]")
+                state["dataset_spec"] = str(spec_path)
+                lbl = str(prev_spec.get("train_path") or "confirmed")
+                state["dataset_summary"] = Path(lbl).name or "confirmed"
+                console.print("[bold green]Dataset configuration kept! Proceed to Step 5 (Configure experiment).[/bold green]")
+                return
+
+    console.print("[bold cyan]Step 4 — Load & Validate Dataset[/bold cyan]")
+    console.print(
+        "[dim]Provide a pre-existing dataset file (.jsonl, .json, .csv) OR an `autogen-datasets` output folder.\n"
+        "Don't have a dataset yet? Generate or augment one first with `autogen-datasets ui`.[/dim]\n"
+    )
+
+    while True:
+        raw_ds, ds_path = _prompt_path(
+            console,
+            "Path to dataset file or autogen-datasets folder",
+            default=state.get("dataset_path", ""),
+        )
+        assert ds_path is not None
+        resolved_p, manifest = resolve_dataset_input(ds_path)
+        rep = validate_dataset_file(resolved_p, require_answers=True, max_preview=5)
+        if rep.ok:
+            break
+        console.print(f"[red]Validation errors:[/red] {'; '.join(rep.errors[:6])}")
+        if not Confirm.ask("Try a different dataset path?", default=True):
             return
 
-    if exec_mode == "2":
-        state["dataset_confirmed"] = ""
-        state["dataset_preview_pending"] = "yes"
-        console.print("\n[bold green]Run this command on a GPU node (with Ollama running):[/bold green]")
+    mode = "direct_dataset" if rep.detected_format == "openai_chat" else "prompt_answer_pairs"
+    console.print(
+        f"[bold green]✓ Valid {rep.detected_format}:[/bold green] {rep.valid_rows} row(s) | "
+        f"duplicates={rep.duplicate_prompts} | multi_turn={rep.has_multiturn} | per_sample_system={rep.has_per_sample_system}"
+    )
+    if manifest:
+        cats = ", ".join((manifest.get("categories") or [])[:8]) or "general"
         console.print(
-            f"  [bold cyan]rightsize dataset-preview \"{spec_path}\" --out \"{preview_path}\" --count 10[/bold cyan]"
+            f"[cyan]Manifest detected:[/cyan] rows={manifest.get('row_count', rep.valid_rows)} | "
+            f"teacher={manifest.get('teacher_model', 'unknown')} | categories={cats}"
         )
-        if Confirm.ask("\nAlso write an editable Slurm template script (preview_dataset.sbatch)? (not auto-submitted)", default=False):
-            time_lim = Prompt.ask(
-                "Time limit (HH:MM:SS — 00:30:00 recommended if teacher isn't pulled yet)",
-                default=state.get("dataset_preview_time", "00:30:00"),
-            )
-            state["dataset_preview_time"] = time_lim
-            om_dir = os.environ.get("OLLAMA_MODELS", "")
-            sb_path = cli.slurm_gen_preview(
-                spec_path=spec_path,
-                preview_out=preview_path,
-                out=Path("preview_dataset.sbatch"),
-                gpu="<YOUR_GPU>:1",
-                time_limit=time_lim,
-                count=10,
-                ollama_models_dir=Path(os.path.expandvars(om_dir)).expanduser() if om_dir.strip() else None,
-            )
-            console.print(f"[green]Saved editable Slurm template -> {sb_path}[/green]")
-            console.print(
-                "[dim]Before submitting, edit the GPU line in preview_dataset.sbatch:\n"
-                "  • Single GPU type:   #SBATCH --gres=gpu:l40s:1  (or a100:1, h100:1)\n"
-                "  • First from a list: #SBATCH --gres=gpu:1  +  #SBATCH --constraint=\"l40s|a100|h100\"\n"
-                "  • Check cluster GPU names with: sinfo -o \"%P %G %f\" | sort -u[/dim]"
-            )
-        console.print("\n[bold]After it finishes:[/bold]")
+
+    if rep.sample_previews:
+        _render_preview_samples(console, rep.sample_previews, title=f"Dataset Preview ({len(rep.sample_previews)} sample row(s))")
+
+    if rep.is_small:
         console.print(
-            f"  Re-open [bold]rightsize ui[/bold] and pick [bold]Step 4[/bold] — it will automatically detect "
-            f"[cyan]{preview_path}[/cyan], display all 10 sample blocks, and ask you to confirm before Step 5."
+            f"[yellow]Warning: Dataset has {rep.valid_rows} row(s) (< {SMALL_DATASET_THRESHOLD} recommended).\n"
+            "Fine-tuning on small datasets can overfit; consider expanding it first with `autogen-datasets ui` "
+            "(Mode 5: Augment existing dataset).[/yellow]"
         )
+        if not Confirm.ask("Proceed with this dataset anyway?", default=True):
+            return
+
+    m_goal = str((manifest or {}).get("goal_description") or prev_spec.get("goal_description") or "")
+    goal_desc = Prompt.ask(
+        "Optional short task description (guides Inquisitor probes & Gate-2 judge; Enter to skip)",
+        default=m_goal,
+    ).strip()
+
+    has_per_sample_sys = bool(
+        rep.has_per_sample_system or (manifest or {}).get("has_per_sample_system", False)
+    )
+    sys_prompt = str(
+        (manifest or {}).get("system_prompt")
+        or prev_spec.get("system_prompt")
+        or "You are a helpful, accurate assistant."
+    )
+
+    rk_default = str((manifest or {}).get("reference_knowledge_path") or prev_spec.get("reference_knowledge_path") or "")
+    rk_note_default = str((manifest or {}).get("reference_knowledge_note") or prev_spec.get("reference_knowledge_note") or "")
+    rk_path: str | None = None
+    rk_note = ""
+    if Confirm.ask(
+        "Attach optional teacher-only Reference Knowledge Addon? (ground-truth facts for Inquisitor & Gate-2 judge only)",
+        default=bool(rk_default),
+    ):
+        while True:
+            raw_rk, rk_p = _prompt_path(
+                console,
+                "Path to Reference Knowledge file or folder (.json/.csv/.md/.txt/.pdf/.docx)",
+                default=rk_default,
+            )
+            assert rk_p is not None
+            dk_rep = load_domain_knowledge(rk_p)
+            if dk_rep.ok:
+                rk_path = raw_rk
+                console.print(f"[green]Loaded {len(dk_rep.chunks)} reference chunk(s) from {len(dk_rep.files_loaded)} file(s).[/green]")
+                rk_note = Prompt.ask(
+                    "Short note explaining what this reference knowledge contains",
+                    default=rk_note_default,
+                ).strip()
+                break
+            console.print(f"[red]Failed to load reference knowledge:[/red] {'; '.join(dk_rep.errors[:4])}")
+            if not Confirm.ask("Try a different reference knowledge path?", default=True):
+                break
+
+    spec: dict[str, object] = {
+        "mode": mode,
+        "train_path": raw_ds,
+        "resolved_dataset_path": str(resolved_p),
+        "has_per_sample_system": has_per_sample_sys,
+        "system_prompt": sys_prompt,
+        "goal_description": goal_desc,
+        "reference_knowledge_path": rk_path,
+        "reference_knowledge_note": rk_note,
+        "prompt_field": rep.prompt_field,
+        "answer_field": rep.answer_field,
+    }
+    spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    state["dataset_spec"] = str(spec_path)
+    state["dataset_path"] = raw_ds
+    state["dataset_confirmed"] = "yes"
+    state["dataset_summary"] = f"{Path(raw_ds).name} ({rep.valid_rows} rows)"
+    console.print(f"[bold green]Dataset validated & saved -> {spec_path}[/bold green]")
+    console.print("[dim]Proceed to Step 5 (Configure experiment).[/dim]")
 
 
 def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) -> None:
@@ -1021,7 +630,6 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             state["run_dir"] = cfg.output_dir
         else:
             from rightsize_llm.models.resources import (
-                GEN_MODES,
                 estimate_slurm_resources,
                 pick_safe_default_mem,
                 pick_safe_default_time,
@@ -1037,10 +645,9 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             state["slurm_setup_mode"] = sb_mode
             gpu_spec = "<YOUR_GPU>:1"
             gpu_constraint: str | None = None
-            shards = 1
             num_gpus = 1
 
-            est = estimate_slurm_resources(cfg, shards=1, num_gpus=1)
+            est = estimate_slurm_resources(cfg, num_gpus=1)
             time_lim, time_bump_note = pick_safe_default_time(state.get("slurm_time"), est)
             mem, mem_bump_note = pick_safe_default_mem(state.get("slurm_mem"), est)
             cpus = est.cpus_rec
@@ -1081,22 +688,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                     gpu_constraint = "|".join(p.strip() for p in raw_constraint.replace(",", "|").split("|") if p.strip())
                     state["slurm_constraint"] = gpu_constraint
 
-                if (cfg.data.mode in GEN_MODES or cfg.data.augment_with_teacher) and est.gen_rows > 0:
-                    console.print(
-                        f"\n[dim]Dataset generation: ~{est.gen_rows} rows (~{est.data_gen_min} min on 1 GPU job).\n"
-                        f"Splitting across N parallel Slurm array jobs speeds up generation, but too many jobs add Slurm queue/straggler waits & cold-start overhead "
-                        f"(recommended: {est.rec_shards}; keep 1 for simplest single-job submission).[/dim]"
-                    )
-                    shards = max(
-                        1,
-                        IntPrompt.ask(
-                            f"Parallel dataset-generation Slurm array jobs (1 = single job, recommended: {est.rec_shards})",
-                            default=int(state.get("slurm_shards", str(est.rec_shards))),
-                        ),
-                    )
-                    state["slurm_shards"] = str(shards)
-
-                est = estimate_slurm_resources(cfg, shards=shards, num_gpus=num_gpus)
+                est = estimate_slurm_resources(cfg, num_gpus=num_gpus)
                 cpus = est.cpus_rec
                 for line in est.summary_lines:
                     console.print(f"[dim]{line}[/dim]")
@@ -1132,7 +724,6 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                 time_limit=time_lim,
                 mem=mem,
                 cpus=cpus,
-                shards=shards,
                 start_ollama=start_ollama,
                 ollama_models_dir=Path(os.path.expandvars(om_dir)).expanduser() if om_dir.strip() else None,
                 hf_home_dir=Path(os.path.expandvars(hf_dir)).expanduser() if hf_dir.strip() else None,
@@ -1259,12 +850,7 @@ def launch_tui() -> None:
         )
         s2 = "[green]✓ HF_TOKEN set[/green]" if os.environ.get("HF_TOKEN") else "[dim]optional[/dim]"
         s3 = f"[green]✓ {state['students']}[/green]" if state.get("students") else ""
-        if state.get("dataset_confirmed"):
-            s4 = f"[green]✓ {state.get('dataset_summary', 'confirmed')}[/green]"
-        elif state.get("dataset_preview_pending"):
-            s4 = "[yellow]⏳ preview pending confirmation[/yellow]"
-        else:
-            s4 = ""
+        s4 = f"[green]✓ {state.get('dataset_summary', 'confirmed')}[/green]" if state.get("dataset_confirmed") else ""
         s5 = f"[green]✓ {state['config']}[/green]" if state.get("config") else ""
         s6 = "[green]✓ checked[/green]" if state.get("doctor") else ""
         s7 = (
@@ -1279,7 +865,7 @@ def launch_tui() -> None:
         menu.add_row("3", "Browse & select candidate student models (for fine-tuning)", s3)
         menu.add_row("", "", "")
         menu.add_row("", "[bold yellow]DATASET & EXPERIMENT[/bold yellow]", "")
-        menu.add_row("4", "Configure, validate & preview dataset", s4)
+        menu.add_row("4", "Load & validate dataset (file or autogen-datasets folder)", s4)
         menu.add_row("5", "Configure experiment (name, gates, targets)", s5)
         menu.add_row("6", "Check config, GPU & endpoint health (preflight test)", s6)
         menu.add_row("7", "Run fine-tuning & sizing (local GPU or HPC Slurm)", s7)

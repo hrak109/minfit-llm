@@ -23,19 +23,19 @@ Give **`rightsize-llm`** a teacher model, an optional verified reference knowled
 | **Automated Model Right-Sizing** | Searches your candidate student ladder (`ascending` or `binary`) with pre-flight latency/VRAM pruning, early escalation, and marginal-gain stopping to find the smallest passing model. |
 | **Two-Gate Verification & DPO Loop** | Combines toggleable deterministic Gate-1 checks (JSON schema, repetition, garbled text, echo, length bounds) with an optional Gate-2 semantic judge, mining real student failures into on-policy DPO rounds. |
 | **Zero-Leakage Statistical Reports** | Freezes a held-out eval split audited for `0.0%` exact & fuzzy Jaccard overlap, reporting **Bootstrap 95% CIs**, **McNemar's paired `p`-values**, category breakdowns, and qualitative failure logs. |
-| **Local GPU & Slurm HPC Ready** | Includes a 9-step SSH-friendly Terminal Console (`rightsize ui`), rootless Linux Ollama setup (`setup-ollama`), and single-GPU or multi-shard **Slurm** job generation (`slurm-gen`). |
+| **Local GPU & Slurm HPC Ready** | Includes a 9-step SSH-friendly Terminal Console (`rightsize ui`), rootless Linux Ollama setup (`setup-ollama`), and workload-aware **Slurm** job generation (`slurm-gen`). |
 
 ---
 
 ## Table of Contents
 
 1. [Architecture & Pipeline Flow](#architecture--pipeline-flow)
-2. [Grounded Distillation (Beat the Base Teacher)](#grounded-distillation-beat-the-base-teacher)
+2. [Grounded Inquisitor & DPO Alignment](#grounded-inquisitor--dpo-alignment)
 3. [Installation & Hardware Support](#installation--hardware-support)
 4. [Quickstart: Interactive TUI or CLI](#quickstart-interactive-tui-or-cli)
-5. [Dataset Input Modes & Validation](#dataset-input-modes--validation)
+5. [Dataset Input Formats & Validation](#dataset-input-formats--validation)
 6. [Two-Gate Verification & Custom `TaskSpec`](#two-gate-verification--custom-taskspec)
-7. [Single-GPU & Multi-Shard Slurm HPC](#single-gpu--multi-shard-slurm-hpc)
+7. [Slurm HPC & Multi-GPU Setup](#slurm-hpc--multi-gpu-setup)
 8. [Optional ONNX INT8 Complexity Router](#optional-onnx-int8-complexity-router)
 9. [Reports & Statistical Rigor](#reports--statistical-rigor)
 10. [Warnings, Limitations & Best Practices](#warnings-limitations--best-practices)
@@ -48,31 +48,32 @@ Give **`rightsize-llm`** a teacher model, an optional verified reference knowled
 
 ```mermaid
 flowchart LR
-    REF["Verified Reference DB<br/>(CSV / JSON / MD / PDF)<br/>Teacher-Only Grounding"] -.->|"RAG at data-gen time"| D
-    D["Dataset Setup<br/>(7 Modes + Format Check<br/>+ Optional Preview)"] --> L["Leakage Guard<br/>(Frozen Eval Split<br/>0% Exact & Fuzzy Overlap)"]
+    AG["autogen-datasets (Optional)<br/>Generate / Augment Dataset"] -.->|"dataset.jsonl + manifest"| D
+    REF["Verified Reference DB<br/>(CSV / JSON / MD / PDF)<br/>Teacher-Only Grounding"] -.->|"RAG for Inquisitor & Judge"| V
+    D["Dataset Load & Validation<br/>(JSONL / JSON / CSV / Manifest)"] --> L["Leakage Guard<br/>(Frozen Eval Split<br/>0% Exact & Fuzzy Overlap)"]
     L --> S["Student Ladder<br/>(0.5B -> 72B<br/>Ascending or Binary)"]
     S --> P["Pre-Flight Pruning<br/>(Weight Size & Latency)"]
-    P -->|"Pass"| T["Loop 0: 4-bit QLoRA SFT<br/>Loop 1..N: On-Policy DPO"]
+    P -->|"Pass"| T["Loop 0: 4-bit QLoRA SFT<br/>Loop 1..N: Inquisitor + DPO<br/>(best_adapter rollback)"]
     T --> G["GGUF Export<br/>(Q4_K_M / Q8_0 / F16<br/>+ Ollama Modelfile)"]
     G --> V["Two-Gate Eval<br/>(Gate 1 Deterministic<br/>+ Opt. Gate 2 Judge)"]
     V -->|"SLA Met"| R["LEADERBOARD.md + REPORT.md<br/>+ Optional ONNX INT8 Router"]
     V -->|"Early Escalate / Plateau"| S
 ```
 
-1. **Dataset Setup & Leakage Audit (Run Once):** Validates uploaded datasets or synthesizes training + frozen eval splits from prompts, few-shot examples, plain-English goals, or domain documents. Audits for `0` exact and `0` fuzzy Jaccard (`>= 0.80`) train/eval overlaps.
+1. **Dataset Load & Leakage Audit (Run Once):** Validates a pre-existing dataset (`.jsonl`, `.json`, `.csv`) or an [`autogen-datasets`](https://github.com/hrak109/autogen-datasets) output folder (`dataset_manifest.json` + `dataset.jsonl`), splitting and auditing for `0` exact and `0` fuzzy Jaccard (`>= 0.80`) train/eval overlaps.
 2. **Pre-Flight Pruning:** Checks estimated weight size and optional base inference latency before spending GPU hours on a candidate that cannot satisfy your SLA.
 3. **Adaptive Sizing Loop (`ascending` or `binary`):**
-   - **Loop 0 (Response-Only QLoRA SFT):** Trains a 4-bit QLoRA adapter (`train_final_turn_only: true` by default so multi-turn or poisoned prior assistant turns never leak into loss), exports quantized GGUF (`Q4_K_M`, etc.), and evaluates on the frozen eval set.
+   - **Loop 0 (Response-Only QLoRA SFT):** Trains a 4-bit QLoRA adapter (`train_final_turn_only: true` by default so prior assistant turns never leak into loss), exports quantized GGUF (`Q4_K_M`, etc.), and evaluates on the frozen eval set.
    - **Early Escalation:** If Loop 0 lands catastrophically below target (`< min_accuracy_pct - early_escalate_gap_pct`), skips DPO rounds and immediately promotes to the next larger student.
-   - **Loops 1..N (On-Policy DPO Refinement):** Runs the student on training prompts, collects real Gate-1/Gate-2 failures (plus optional `extra_dpo_path` hard cases), aligns with DPO, re-exports, and re-evaluates.
-   - **Stopping Criteria:** Stops immediately once accuracy, latency, and size targets are met, or advances to the next candidate when `max_loops_per_model` is reached or marginal gain stays below `min_marginal_gain_pct` for `patience` loops.
+   - **Loops 1..N (Inquisitor + On-Policy DPO Refinement):** Uses the Inquisitor teacher probe synthesizer (optionally grounded in `reference_knowledge_path`) plus real Gate-1/Gate-2 student failures to mine on-policy DPO preference pairs, aligns from `best_adapter` (automatically rolling back if a prior DPO loop regressed), re-exports, and re-evaluates.
+   - **Configurable Stopping Criteria:** Stops immediately once accuracy, speed (`min_tokens_per_sec`), and size targets are met, or advances to the next candidate when `max_loops_per_model` (default `5`) is reached or marginal gain stays below `min_marginal_gain_pct` (default `1.0%`) for `patience` (default `2`) consecutive loops.
 4. **Optional ONNX INT8 Router:** When `router.enabled: true`, probes the winning student, trains a calibrated `<10ms` CPU classifier predicting `P(local_pass | prompt)`, and exports `router_int8.onnx` + `calibration.json`.
 
 ---
 
-## Grounded Distillation (Beat the Base Teacher)
+## Grounded Inquisitor & DPO Alignment
 
-A common misconception is that a distilled student can only ever match its teacher. By attaching a **verified reference knowledge file** (`data.reference_knowledge_path`) — such as a nutrition lookup table, pricing catalog, API specification, or policy handbook — `rightsize-llm` retrieves relevant facts **exclusively during teacher generation and DPO mining**:
+A common misconception is that a distilled student can only ever match its raw training set. By attaching a **verified reference knowledge file** (`data.reference_knowledge_path`) — such as a nutrition lookup table, pricing catalog, API specification, or policy handbook — `rightsize-llm` retrieves relevant facts **exclusively during Inquisitor hard-probe synthesis, DPO mining, and optional Gate-2 judging**:
 
 ```mermaid
 flowchart LR
@@ -164,7 +165,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | :--- | :--- | :--- |
 | **Consumer Single GPU (8–16 GB)** | RTX 3060 / 4060 Ti / 4070 | Cloud API teacher or local 7B–14B teacher; right-size students **0.5B–4B** (`rightsize run`). |
 | **Workstation / Cloud GPU (24–48 GB)** | RTX 3090 / 4090 / L40S / A100 | Local 27B–32B Ollama/vLLM teacher; right-size students **0.5B–14B** (`rightsize run`). |
-| **Multi-GPU / Slurm HPC Cluster** | 2–8× L40S / A100 / H100 | Parallel teacher synthesis (`rightsize slurm-gen --shards 4`) → auto-merge → sizing loop. |
+| **Multi-GPU / Slurm HPC Cluster** | L40S / A100 / H100 (single or multi-GPU) | Generate dataset first with `autogen-datasets`, then run sizing (`rightsize slurm-gen`). |
 
 > [!NOTE]
 > **Ollama vs. HuggingFace:** Teacher inference supports **Ollama, vLLM, or any OpenAI-compatible API**. Student **fine-tuning** requires HuggingFace base weights (LoRA backprop cannot run on quantized GGUF blobs). `rightsize-llm` automatically maps Ollama tags (e.g. `gemma4:e2b`, `llama3.2:3b`) to their trainable HuggingFace repos via `models/registry.py`, fine-tunes them, and exports quantized GGUF + Ollama `Modelfile`s.
@@ -187,8 +188,8 @@ rightsize ui
 │   3   Browse & select candidate student models                ✓ 3 models  │
 │                                                                           │
 │   DATASET & EXPERIMENT                                                    │
-│   4   Configure, validate & preview dataset                   ✓ validated │
-│   5   Configure experiment (name, gates, targets)             ✓ ready     │
+│   4   Load & validate dataset (file or autogen-datasets folder)   ✓ loaded    │
+│   5   Configure experiment (name, gates, targets, loops/patience) ✓ ready     │
 │   6   Check config, GPU & endpoint health (preflight test)    ✓ checked   │
 │   7   Run fine-tuning & sizing (local GPU or HPC Slurm)                   │
 │                                                                           │
@@ -219,44 +220,36 @@ rightsize models --role student --max-params 8
 rightsize init --out experiment.yaml
 rightsize doctor experiment.yaml
 
-# 4. (Optional) Preview teacher-generated examples from Step 4's dataset_spec.json
-rightsize dataset-preview dataset_spec.json --count 10
-
-# 5. Run (or resume) the adaptive sizing pipeline
+# 4. Run (or resume) the adaptive sizing pipeline
 rightsize run experiment.yaml
 rightsize run experiment.yaml --resume
 
-# 6. Inspect qualitative pass/fail outputs & re-render reports
+# 5. Inspect qualitative pass/fail outputs & re-render reports
 rightsize inspect runs/<name> --status fail --limit 20
 rightsize report runs/<name>/run_summary.json
 ```
 
 > [!TIP]
-> You can also pass any unlisted HuggingFace repo (`hf/org/model-name`) or Ollama tag (`ollama/model:tag`) directly in your config.
+> Need to create a synthetic dataset from a description, documents, or prompts — or augment a small existing file? Use companion repo [**`autogen-datasets`**](https://github.com/hrak109/autogen-datasets) first, then point Step 4 / `train_path` to its output folder (`dataset_manifest.json` + `dataset.jsonl` are auto-detected).
 
 ---
 
-## Dataset Input Modes & Validation
+## Dataset Input Formats & Validation
 
-Step 4 (`rightsize ui`) and `data.mode` in `experiment.yaml` support **7 workflows**, all with upfront deterministic format validation, small-dataset warnings (with optional `augment_with_teacher: true`), and optional teacher preview:
+Step 4 (`rightsize ui`) and `data.mode` in `experiment.yaml` focus on loading and validating pre-existing datasets with upfront leakage auditing:
 
 | Mode | Best For | Input Format |
 | :--- | :--- | :--- |
-| **`prompt_answer_pairs`** | Existing single-turn QA / extraction pairs | `.jsonl`, `.json`, or `.csv` (`prompt`, `answer`, optional `category`) |
-| **`direct_dataset`** | Multi-turn conversations or per-sample system prompts | OpenAI chat `.jsonl` (`{"messages": [...]}`) — auto-detected |
-| **`prompts_only`** | You have real user prompts; let the teacher write gold answers | `.jsonl`, `.json`, or `.csv` (`prompt`, optional `category`) |
-| **`goal_description`** | Zero data yet — describe your task in plain English | Plain-English `goal_description` string |
-| **`few_shot_examples`** | Zero dataset, but you have 2–5 ideal example pairs | Inline `few_shot_pairs` list expanded by teacher |
-| **`domain_knowledge`** | Turn docs, manuals, or tables into fine-tuning QA pairs | `.txt`, `.md`, `.json`, `.csv`, `.pdf`, `.docx`, or a folder (`context_path`) |
-| **`teacher_parsed_file`** | Messy/unstructured text file parsed into training pairs | Raw file parsed & structured by the teacher (`train_path`) |
+| **`direct_dataset`** | Multi-turn conversations, per-sample system prompts, or `autogen-datasets` folders | OpenAI chat `.jsonl` (`{"messages": [...]}`) or `autogen-datasets` output folder (`dataset_manifest.json`) — auto-detected |
+| **`prompt_answer_pairs`** | Single-turn prompt/answer datasets | `.jsonl`, `.json`, or `.csv` (`prompt`, `answer`, optional `category`) |
 
-#### Example: Grounded Distillation with Reference Knowledge Addon
+#### Example: Grounded Inquisitor & Judge with Reference Knowledge Addon
 
 ```yaml
 data:
-  mode: prompts_only
-  train_path: data/user_prompts.jsonl
-  reference_knowledge_path: data/verified_lookup.json   # Injected ONLY into teacher
+  mode: direct_dataset
+  train_path: outputs/my-dataset       # File or autogen-datasets output folder
+  reference_knowledge_path: data/verified_lookup.json   # Injected ONLY into teacher & judge
   reference_knowledge_note: "Anchor numeric estimates to the verified lookup table."
   eval_split_ratio: 0.15
 ```
@@ -306,9 +299,9 @@ task_plugin: path/to/my_task.py:MyTask
 
 ---
 
-## Single-GPU & Multi-Shard Slurm HPC
+## Slurm HPC & Multi-GPU Setup
 
-On HPC clusters where login nodes have no GPU, `rightsize-llm` generates ready-to-submit `sbatch` scripts with isolated per-job `OLLAMA_PORT`, automatic `.venv` activation, and `OLLAMA_MODELS` / `HF_HOME` exports:
+On HPC clusters where login nodes have no GPU, `rightsize-llm` generates ready-to-submit `sbatch` scripts with isolated per-job `OLLAMA_PORT`, automatic `.venv` activation, workload-aware RAM/time recommendations, and `OLLAMA_MODELS` / `HF_HOME` exports:
 
 ```bash
 # (Recommended on HPC clusters with small $HOME quotas) Point caches to scratch storage:
@@ -316,32 +309,14 @@ export OLLAMA_MODELS="/path/to/scratch/ollama_models"
 export HF_HOME="/path/to/scratch/hf_cache"
 
 # Single-GPU Slurm job (with optional GPU type constraint):
-rightsize slurm-gen experiment.yaml --gpu l40s:1 --time-limit 02:00:00
+rightsize slurm-gen experiment.yaml --gpu l40s:1 --time-limit 04:00:00
 
 # Flexible GPU allocation using Slurm --gpu-constraint:
-rightsize slurm-gen experiment.yaml --gpu 1 --gpu-constraint "l40s|a100|h100" --time-limit 04:00:00
+rightsize slurm-gen experiment.yaml --gpu 1 --gpu-constraint "l40s|a100|h100" --time-limit 06:00:00
 
-# 4-GPU parallel teacher shard array + automatic merge & sizing job:
-rightsize slurm-gen experiment.yaml --shards 4 --gpu l40s:1 --time-limit 01:00:00
-
-# Submit and monitor your generated job:
+# Submit and monitor your generated job (auto-resumes safely across preemptions):
 sbatch run_slurm.sbatch
 squeue -u "$USER"
-```
-
-#### Manual Multi-Machine Sharding
-```bash
-# Run on GPUs 0..3 in parallel:
-rightsize gen-shard experiment.yaml --shard-id 0 --num-shards 4
-rightsize gen-shard experiment.yaml --shard-id 1 --num-shards 4
-rightsize gen-shard experiment.yaml --shard-id 2 --num-shards 4
-rightsize gen-shard experiment.yaml --shard-id 3 --num-shards 4
-
-# Merge, deduplicate, freeze eval split, and verify 0% leakage:
-rightsize merge-shards experiment.yaml
-
-# Run sizing loop (automatically reuses merged dataset):
-rightsize run experiment.yaml
 ```
 
 ---

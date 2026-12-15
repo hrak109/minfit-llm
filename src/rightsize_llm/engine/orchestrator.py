@@ -211,6 +211,32 @@ class LocalQLoRABackend:
         self.client.unload_model(tag)
         self.client.delete_model(tag)
 
+    def ensure_tag(self, tag: str, gguf_dir: Path) -> None:
+        """Re-register a saved Ollama Modelfile tag if missing after a Slurm restart."""
+        if not tag or self.config.student_inference.provider != "ollama":
+            return
+        try:
+            resp = self.client._client.get(f"{self.client._ollama_root()}/api/tags", timeout=5.0)
+            if resp.status_code == 200:
+                names = {m.get("name", "") for m in (resp.json().get("models") or [])}
+                if tag in names or f"{tag}:latest" in names:
+                    return
+        except Exception:
+            pass
+        modelfile = Path(gguf_dir) / "Modelfile"
+        if not modelfile.exists():
+            return
+        scratch_bin = Path(os.environ.get("SCRATCH", str(Path.home() / "scratch"))) / "ollama" / "bin" / "ollama"
+        local_bin = Path.home() / ".local" / "ollama" / "bin" / "ollama"
+        ollama_bin = (
+            os.environ.get("OLLAMA_BIN")
+            or shutil.which("ollama")
+            or (str(scratch_bin) if scratch_bin.exists() else None)
+            or (str(local_bin) if local_bin.exists() else None)
+            or "ollama"
+        )
+        subprocess.run([ollama_bin, "create", tag, "-f", "Modelfile"], cwd=str(gguf_dir), capture_output=True, text=True)
+
 
 class AdaptiveSizingEngine:
     """Orchestrates dataset prep, iterative SFT/DPO sizing, verification, reporting, and optional routing."""
@@ -396,9 +422,14 @@ class AdaptiveSizingEngine:
         out_path: Path,
         max_prompts: int | None = None,
         inquisitor_probes: list[InquisitorProbe] | None = None,
+        loop_idx: int = 1,
     ) -> DpoMiningStats:
         limit = self.config.training.dpo_mine_max_prompts if max_prompts is None else max_prompts
-        subset = train_rows[:limit]
+        if limit > 0 and len(train_rows) > limit:
+            offset = ((max(1, loop_idx) - 1) * limit) % len(train_rows)
+            subset = (train_rows[offset:] + train_rows[:offset])[:limit]
+        else:
+            subset = train_rows[:limit]
         combined: list[tuple[dict, str]] = [(r, "train_mine") for r in subset]
         probe_list = list(inquisitor_probes or [])
         for probe in probe_list:
@@ -580,6 +611,7 @@ class AdaptiveSizingEngine:
         best_rec: LoopRecord | None = None
         best_tag = ""
         best_outcomes: list[bool] | None = None
+        best_adapter: Path | None = None
         current_adapter: Path | None = None
         no_improve_streak = 0
         start_loop = 0
@@ -588,11 +620,20 @@ class AdaptiveSizingEngine:
             last_prev = prior_for_model[-1]
             best_prev = max(prior_for_model, key=lambda r: r.pass_rate_pct)
             cand_adapter = model_root / f"loop_{last_prev.loop}" / ("sft" if last_prev.loop == 0 else "dpo") / "final"
-            if cand_adapter.exists():
+            best_cand_adapter = model_root / f"loop_{best_prev.loop}" / ("sft" if best_prev.loop == 0 else "dpo") / "final"
+            if best_cand_adapter.exists() or cand_adapter.exists():
                 start_loop = last_prev.loop + 1
-                current_adapter = cand_adapter
+                current_adapter = cand_adapter if cand_adapter.exists() else best_cand_adapter
+                best_adapter = best_cand_adapter if best_cand_adapter.exists() else current_adapter
                 best_rec = best_prev
                 best_tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
+                for prev_r in reversed(prior_for_model):
+                    if prev_r.decision == "marginal_continue":
+                        no_improve_streak += 1
+                    else:
+                        break
+                if best_tag and hasattr(self.backend, "ensure_tag"):
+                    self.backend.ensure_tag(best_tag, model_root / f"loop_{best_prev.loop}" / "gguf")
                 self.progress(f"[RESUME] Continuing {spec.key} from loop {start_loop} (prior best={best_prev.pass_rate_pct}%).")
 
         for loop_idx in range(start_loop, targets.max_loops_per_model):
@@ -610,7 +651,8 @@ class AdaptiveSizingEngine:
                     self.progress(f"[{spec.key} | Loop 0] Running QLoRA SFT...")
                     current_adapter = self.backend.train_sft(spec, bundle.train_path, loop_dir / "sft")
             else:
-                assert current_adapter is not None
+                base_adapter = best_adapter or current_adapter
+                assert base_adapter is not None
                 saved_dpo = loop_dir / "dpo" / "final"
                 dpo_path = loop_dir / "dpo_pairs.jsonl"
                 inq_path = loop_dir / "inquisitor_probes.jsonl"
@@ -662,7 +704,13 @@ class AdaptiveSizingEngine:
                             self._teacher_client.unload_model(self.config.teacher.model)
                             time.sleep(0.5)
 
-                    dpo_stats = self._mine_dpo_pairs(best_tag, train_rows, dpo_path, inquisitor_probes=inq_probes)
+                    dpo_stats = self._mine_dpo_pairs(
+                        best_tag,
+                        train_rows,
+                        dpo_path,
+                        inquisitor_probes=inq_probes,
+                        loop_idx=loop_idx,
+                    )
                     loop_type = "dpo+inquisitor" if dpo_stats.inquisitor_probes > 0 else "dpo"
                     if dpo_stats.total_pairs == 0:
                         self.progress(f"[{spec.key} | Loop {loop_idx}] No DPO failure pairs mined; stopping loops.")
@@ -672,8 +720,9 @@ class AdaptiveSizingEngine:
                         f"[{spec.key} | Loop {loop_idx}] Running DPO ({loop_type}) on {dpo_stats.total_pairs} pairs "
                         f"(mined={dpo_stats.mined_pairs}, inquisitor={dpo_stats.inquisitor_pairs}/{dpo_stats.inquisitor_probes} probes)..."
                     )
-                    current_adapter = self.backend.train_dpo(spec, dpo_path, current_adapter, loop_dir / "dpo")
+                    current_adapter = self.backend.train_dpo(spec, dpo_path, base_adapter, loop_dir / "dpo")
 
+            self._free_ollama_vram(extra_tag=best_tag or None)
             served_tag, weights_gb = self.backend.export_student(spec, current_adapter, loop_dir / "gguf", tag)
             ev = self._evaluate_served_model(served_tag, eval_rows)
 
@@ -709,7 +758,12 @@ class AdaptiveSizingEngine:
                 decision = "early_escalate_too_far"
             elif best_rec and delta_pct < targets.min_marginal_gain_pct:
                 no_improve_streak += 1
-                decision = "marginal_stop" if no_improve_streak >= targets.patience else "marginal_continue"
+                if no_improve_streak >= targets.patience:
+                    decision = "marginal_stop"
+                elif loop_idx + 1 >= targets.max_loops_per_model:
+                    decision = "max_loops_reached"
+                else:
+                    decision = "marginal_continue"
             else:
                 no_improve_streak = 0
                 decision = "continue" if loop_idx + 1 < targets.max_loops_per_model else "max_loops_reached"
@@ -753,6 +807,7 @@ class AdaptiveSizingEngine:
                 best_rec = rec
                 best_tag = served_tag
                 best_outcomes = ev.outcomes
+                best_adapter = current_adapter
                 if prev_best_tag and prev_best_tag != served_tag and hasattr(self.backend, "cleanup_tag"):
                     self.backend.cleanup_tag(prev_best_tag)
             elif served_tag != best_tag and hasattr(self.backend, "cleanup_tag"):

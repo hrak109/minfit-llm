@@ -28,42 +28,24 @@ class EndpointConfig(BaseModel):
 
 
 class DataConfig(BaseModel):
-    """Dataset source and split settings."""
+    """Dataset source and split settings (expects a pre-existing or autogen-datasets dataset)."""
 
-    mode: Literal[
-        "goal_description",
-        "system_prompts",
-        "prompts_only",
-        "prompt_answer_pairs",
-        "direct_dataset",
-        "domain_knowledge",
-        "few_shot_examples",
-        "teacher_parsed_file",
-    ] = "goal_description"
+    mode: Literal["direct_dataset", "prompt_answer_pairs"] = "direct_dataset"
     train_path: str | None = None
     eval_path: str | None = None
-    context_path: str | None = None
     reference_knowledge_path: str | None = None
     reference_knowledge_note: str = ""
     goal_description: str = ""
-    few_shot_pairs: list[dict[str, str]] = Field(default_factory=list)
-    augment_with_teacher: bool = False
     has_per_sample_system: bool = False
-    num_synthetic_train: int = 300
-    num_synthetic_eval: int = 80
-    num_preview_examples: int = 10
     prompt_field: str = "prompt"
     answer_field: str = "answer"
     category_field: str = "category"
     eval_split_ratio: float = 0.15
     seed: int = 42
-    diversity_memory: bool = True
     balanced_quotas: bool = True
     idf_reference_retrieval: bool = True
     reference_categories: list[str] = Field(default_factory=list)
-    self_repair_retries: int = 1
     minify_json_blocks: bool = False
-    multiturn_ratio: float = 0.0
     verify_eval_with_judge: bool = False
 
 
@@ -116,7 +98,7 @@ class TrainingConfig(BaseModel):
     train_final_turn_only: bool = True
     inquisitor_enabled: bool = True
     inquisitor_probes_per_loop: int = 30
-    dpo_mine_max_prompts: int = 200
+    dpo_mine_max_prompts: int = 400
     extra_dpo_path: str | None = None
     extra_dpo_repeat: int = 3
     hf_token_env: str = "HF_TOKEN"
@@ -132,7 +114,7 @@ class SizingTargets(BaseModel):
     max_params_b: float = 14.0
     max_weights_gb: float | None = None
     search_strategy: Literal["ascending", "binary"] = "ascending"
-    max_loops_per_model: int = 3
+    max_loops_per_model: int = 5
     min_marginal_gain_pct: float = 1.0
     patience: int = 2
     # Skip DPO refinement loops if Loop-0 SFT is below (min_accuracy_pct - early_escalate_gap_pct)

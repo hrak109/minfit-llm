@@ -78,26 +78,22 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     console = Console(record=True, width=160)
 
     # Sequence of prompts for Step 4:
-    # 1. Dataset type = "1" (Prompt:Response)
-    # 2. Source = "1" (existing file)
-    # 3. Path to dataset file
-    # 4. Small dataset (<300) action = "3" (continue as-is)
-    # 5. Confirm: optional teacher spot-check = False
-    # 6. Confirm: attach reference knowledge addon = True
-    # 7. Path to reference file
-    # 8. Reference usage note
-    # 9. Confirm validated dataset = True
+    # 1. Path to dataset file
+    # 2. Optional short task description
+    # 3. Path to reference knowledge file
+    # 4. Reference usage note
     prompt_answers = iter(
         [
-            "1",
-            "1",
             str(ds),
-            "3",
+            "Calorie and structured assistant",
             str(ref),
             "exact calorie table",
         ]
     )
-    confirm_answers = iter([False, True, True])
+    # Confirms for Step 4:
+    # 1. Proceed with small dataset (<300 rows)? -> True
+    # 2. Attach optional teacher-only Reference Knowledge Addon? -> True
+    confirm_answers = iter([True, True])
 
     with (
         patch.object(tui.Prompt, "ask", side_effect=lambda *a, **kw: next(prompt_answers)),
@@ -106,10 +102,11 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
         tui._configure_dataset_step(console, cli, state)
 
     assert state["dataset_confirmed"] == "yes"
-    assert state["dataset_file_path"] == str(ds)
+    assert state["dataset_path"] == str(ds)
     spec = json.loads((tmp_path / "dataset_spec.json").read_text(encoding="utf-8"))
     assert spec["mode"] == "direct_dataset"
     assert spec["has_per_sample_system"] is True
+    assert spec["goal_description"] == "Calorie and structured assistant"
     assert spec["reference_knowledge_path"] == str(ref)
     assert spec["reference_knowledge_note"] == "exact calorie table"
 
@@ -123,6 +120,9 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
             "llama3.3:70b",  # Dedicated Gate-2 judge model
             "90.0",  # Min accuracy
             "30",  # Min tokens/sec
+            "5",  # Max loops per model
+            "1.0",  # Min accuracy gain (%)
+            "2",  # Patience
         ]
     )
     init_confirms = iter(
@@ -139,7 +139,6 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     ):
         cli.init(
             out=out_cfg,
-            preview=False,
             default_teacher=state["teacher"],
             default_students=state["students"],
             default_max_params=4.5,
@@ -152,6 +151,9 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     assert cfg.data.has_per_sample_system is True
     assert cfg.data.reference_knowledge_path == str(ref)
     assert cfg.judge is not None and cfg.judge.model == "llama3.3:70b"
+    assert cfg.targets.max_loops_per_model == 5
+    assert cfg.targets.min_marginal_gain_pct == 1.0
+    assert cfg.targets.patience == 2
 
     # Step 6: doctor CLI check
     doc_res = runner.invoke(cli.app, ["doctor", str(out_cfg)])
@@ -216,9 +218,9 @@ def test_e2e_pipeline_run_resume_slurm_report_and_inspect(tmp_path: Path, monkey
     assert summary2["winner_model"] == "llama3.2-1b"
     assert backend2.sft_calls == 0
 
-    # Step 8: slurm-gen (single GPU + multi-shard)
+    # Step 8: slurm-gen
     sb_out = tmp_path / "run_slurm.sbatch"
-    r_sb = runner.invoke(cli.app, ["slurm-gen", str(cfg_path), "--out", str(sb_out), "--shards", "1"])
+    r_sb = runner.invoke(cli.app, ["slurm-gen", str(cfg_path), "--out", str(sb_out)])
     assert r_sb.exit_code == 0
     sb_txt = sb_out.read_text(encoding="utf-8")
     assert "OLLAMA_CONTEXT_LENGTH=8192" in sb_txt
@@ -235,60 +237,49 @@ def test_e2e_pipeline_run_resume_slurm_report_and_inspect(tmp_path: Path, monkey
     assert r_ins.exit_code == 0
 
 
-def test_e2e_tui_step4_domain_knowledge_preview_and_review(tmp_path: Path, monkeypatch):
-    """Test Step 4 domain_knowledge -> Slurm preview command -> re-enter Step 4 to review & confirm."""
+def test_e2e_tui_step4_autogen_manifest_folder(tmp_path: Path, monkeypatch):
+    """Test Step 4 auto-resolving an autogen-datasets folder + dataset_manifest.json and keep/new flow."""
     monkeypatch.chdir(tmp_path)
-    doc = tmp_path / "handbook.md"
-    doc.write_text("# Policy\nAll returns are accepted within 30 days with a receipt.\n", encoding="utf-8")
-
-    state: dict[str, str] = {"teacher": "gemma4:31b"}
-    console = Console(record=True, width=160)
-
-    # First pass: configure domain knowledge + select auto-gen options ("1-4") + option 2 (preview command, no sbatch)
-    prompts_1 = iter(["2", str(doc), "Generate policy Q&A", "1-4", "2"])
-    confirms_1 = iter([False, False])  # no ref addon, no sbatch template
-    ints_1 = iter([400])
-    with (
-        patch.object(tui.Prompt, "ask", side_effect=lambda *a, **kw: next(prompts_1)),
-        patch.object(tui.Confirm, "ask", side_effect=lambda *a, **kw: next(confirms_1)),
-        patch.object(tui.IntPrompt, "ask", side_effect=lambda *a, **kw: next(ints_1)),
-    ):
-        tui._configure_dataset_step(console, cli, state)
-
-    assert state.get("dataset_preview_pending") == "yes"
-    assert not state.get("dataset_confirmed")
-    spec = json.loads((tmp_path / "dataset_spec.json").read_text(encoding="utf-8"))
-    assert spec["diversity_memory"] is True
-    assert spec["balanced_quotas"] is True
-    assert spec["idf_reference_retrieval"] is True
-    assert spec["self_repair_retries"] == 1
-    assert spec["minify_json_blocks"] is False
-
-    # Simulate dataset-preview finishing on GPU node
-    (tmp_path / "dataset_preview.json").write_text(
+    ag_dir = tmp_path / "ag_output"
+    ag_dir.mkdir()
+    _make_tiny_chat_dataset(ag_dir / "dataset.jsonl", n=10)
+    (ag_dir / "dataset_manifest.json").write_text(
         json.dumps(
             {
-                "ok": True,
-                "mode": "domain_knowledge",
-                "notes": ["Generated 10 preview pairs."],
-                "samples": [
-                    {"prompt": f"What is return rule #{i}?", "response": "30 days with receipt.", "category": "policy"}
-                    for i in range(10)
-                ],
+                "format_version": 1,
+                "name": "policy-ds",
+                "dataset_file": "dataset.jsonl",
+                "row_count": 10,
+                "teacher_model": "gemma4:31b",
+                "goal_description": "Policy QA",
+                "categories": ["policy"],
+                "has_per_sample_system": True,
             }
         ),
         encoding="utf-8",
     )
 
-    # Second pass: re-enter Step 4 -> auto-detects dataset_preview.json -> review -> confirm!
+    state: dict[str, str] = {"teacher": "gemma4:31b"}
+    console = Console(record=True, width=160)
+
+    prompts_1 = iter([str(ag_dir), "Policy QA"])
+    confirms_1 = iter([True, False])  # proceed (<300 rows), no reference addon
     with (
-        patch.object(tui.Prompt, "ask", return_value="review"),
-        patch.object(tui.Confirm, "ask", return_value=True),
+        patch.object(tui.Prompt, "ask", side_effect=lambda *a, **kw: next(prompts_1)),
+        patch.object(tui.Confirm, "ask", side_effect=lambda *a, **kw: next(confirms_1)),
     ):
         tui._configure_dataset_step(console, cli, state)
 
     assert state.get("dataset_confirmed") == "yes"
-    assert "dataset_preview_pending" not in state
+    spec = json.loads((tmp_path / "dataset_spec.json").read_text(encoding="utf-8"))
+    assert spec["mode"] == "direct_dataset"
+    assert spec["goal_description"] == "Policy QA"
+    assert "Manifest detected:" in console.export_text()
+
+    # Second pass: re-enter Step 4 -> offers keep/new -> keep!
+    with patch.object(tui.Prompt, "ask", return_value="keep"):
+        tui._configure_dataset_step(console, cli, state)
+    assert state.get("dataset_confirmed") == "yes"
 
 
 def test_prompt_path_rejects_unset_env_var(tmp_path: Path, monkeypatch):
@@ -421,13 +412,15 @@ def test_cli_init_remembers_previous_experiment_config(tmp_path: Path, monkeypat
             "llama3.3:70b",  # Separate Gate-2 judge
             "92.5",  # Min accuracy
             "45",  # Min tok/s
+            "4",  # Max loops per model
+            "0.5",  # Min accuracy gain (%)
+            "3",  # Patience
             "ollama",  # Teacher provider
             "gemma4:31b",  # Teacher model
             "llama3.2-1b,gemma4-e2b,gemma4-e4b",  # Students
             "",  # Plugin
             "binary",  # Search strategy (>2 students)
             "q4_k_m,q8_0",  # Quants
-            "4",  # Max loops
         ]
     )
     confirms_1 = iter(
@@ -447,7 +440,6 @@ def test_cli_init_remembers_previous_experiment_config(tmp_path: Path, monkeypat
     ):
         cli.init(
             out=out_cfg,
-            preview=False,
             default_teacher="gemma4:31b",
             default_students="llama3.2-1b,gemma4-e2b,gemma4-e4b",
             default_max_params=8.0,
@@ -461,7 +453,6 @@ def test_cli_init_remembers_previous_experiment_config(tmp_path: Path, monkeypat
     ):
         cli.init(
             out=out_cfg,
-            preview=False,
             default_teacher="gemma4:31b",
             default_students="llama3.2-1b,gemma4-e2b,gemma4-e4b",
             default_max_params=8.0,
@@ -480,6 +471,8 @@ def test_cli_init_remembers_previous_experiment_config(tmp_path: Path, monkeypat
     assert loaded.targets.min_tokens_per_sec == 45.0
     assert loaded.targets.search_strategy == "binary"
     assert loaded.targets.max_loops_per_model == 4
+    assert loaded.targets.min_marginal_gain_pct == 0.5
+    assert loaded.targets.patience == 3
     assert loaded.training.load_in_4bit is False
     assert loaded.training.quants == ["q4_k_m", "q8_0"]
     assert loaded.training.inquisitor_enabled is False
@@ -495,7 +488,7 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
         output_dir=str(tmp_path / "runs" / "slurm-persist"),
         teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
         students=["llama3.2-1b", "gemma4-e2b", "gemma4-e4b"],
-        data=DataConfig(mode="goal_description", train_path=str(ds), num_synthetic_train=400, num_synthetic_eval=80),
+        data=DataConfig(mode="direct_dataset", train_path=str(ds)),
         validation=ValidationConfig(semantic_judge=True),
         targets=SizingTargets(max_params_b=8.0, max_loops_per_model=3),
     )
@@ -521,12 +514,10 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
             return kwargs["default"]
         return next(prompt_seq)
 
-    int_seq = iter([1, 2])  # 1 GPU per job, 2 shards
-
     with (
         patch.object(tui, "_detect_local_gpu_vram", return_value=None),
         patch.object(tui.Prompt, "ask", side_effect=fake_prompt),
-        patch.object(tui.IntPrompt, "ask", side_effect=lambda *a, **kw: next(int_seq)),
+        patch.object(tui.IntPrompt, "ask", return_value=1),
     ):
         tui._dispatch_choice("7", console, cli, state)
 
@@ -537,7 +528,6 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
     assert state["slurm_gpu_mode"] == "2"
     assert state["slurm_num_gpus"] == "1"
     assert state["slurm_constraint"] == "l40s|a100"
-    assert state["slurm_shards"] == "2"
     assert state["slurm_mem"] == captured_defaults["mem"]
     assert state["slurm_time"] == captured_defaults["time"]
 
@@ -545,8 +535,6 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
     assert f"#SBATCH --mem={captured_defaults['mem']}" in sb_txt
     assert f"#SBATCH --time={captured_defaults['time']}" in sb_txt
     assert "#SBATCH --cpus-per-task=8" in sb_txt
-    shard_sb_txt = (tmp_path / "run_slurm_shards.sbatch").read_text(encoding="utf-8")
-    assert "#SBATCH --mem=32G" in shard_sb_txt
 
 
 def test_inspect_displays_expected_on_failures(tmp_path: Path):

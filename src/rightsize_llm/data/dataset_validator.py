@@ -1,17 +1,13 @@
-"""Deterministic dataset validation, domain-knowledge document loading, and teacher batch previews."""
+"""Deterministic dataset validation, manifest resolution, and reference-knowledge retrieval."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
-import random
 import re
-from typing import Any, Callable
-
-from rightsize_llm.task import extract_json_payload
+from typing import Any
 
 SMALL_DATASET_THRESHOLD = 300
 
@@ -53,6 +49,53 @@ class DomainKnowledgeReport:
     warnings: list[str] = field(default_factory=list)
 
 
+def load_dataset_manifest(path: Path) -> dict[str, Any] | None:
+    """Resolve an `autogen-datasets` output directory or `dataset_manifest.json` file."""
+    p = Path(path).expanduser()
+    manifest_path: Path | None = None
+    if p.is_dir():
+        cand = p / "dataset_manifest.json"
+        if cand.exists():
+            manifest_path = cand
+    elif p.name == "dataset_manifest.json" and p.exists():
+        manifest_path = p
+    elif p.exists() and (p.parent / "dataset_manifest.json").exists():
+        manifest_path = p.parent / "dataset_manifest.json"
+
+    if manifest_path is None:
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+    except Exception:
+        return None
+
+    rel_ds = str(data.get("dataset_file") or "dataset.jsonl")
+    ds_path = Path(rel_ds)
+    if not ds_path.is_absolute():
+        ds_path = (manifest_path.parent / ds_path).resolve()
+    data["manifest_path"] = str(manifest_path.resolve())
+    data["resolved_dataset_path"] = str(ds_path)
+    return data
+
+
+def resolve_dataset_input(path: Path) -> tuple[Path, dict[str, Any] | None]:
+    """Return `(dataset_file_path, manifest_or_none)` from a file, directory, or manifest."""
+    p = Path(path).expanduser()
+    manifest = load_dataset_manifest(p)
+    if manifest and manifest.get("resolved_dataset_path"):
+        resolved = Path(manifest["resolved_dataset_path"])
+        if resolved.exists():
+            return resolved, manifest
+    if p.is_dir():
+        for name in ("dataset.jsonl", "sft_train.jsonl", "train.jsonl", "data.jsonl"):
+            cand = p / name
+            if cand.exists():
+                return cand, manifest
+    return p, manifest
+
+
 def _detect_field(row: dict[str, Any], aliases: tuple[str, ...]) -> str | None:
     lower_map = {str(k).lower(): str(k) for k in row.keys()}
     for alias in aliases:
@@ -67,8 +110,11 @@ def validate_dataset_file(
     small_threshold: int = SMALL_DATASET_THRESHOLD,
     max_preview: int = 3,
 ) -> DatasetValidationReport:
-    """Deterministically validate an uploaded JSONL, JSON, CSV, or TXT dataset file."""
+    """Deterministically validate an uploaded file, dataset_manifest.json, or autogen-datasets folder."""
     p = Path(path).expanduser()
+    if p.exists() and (p.is_dir() or p.name == "dataset_manifest.json"):
+        resolved, _ = resolve_dataset_input(p)
+        p = resolved
     if not p.exists():
         return DatasetValidationReport(
             path=str(p),
@@ -453,609 +499,3 @@ def retrieve_reference_context(
         used += len(block)
     return "\n\n---\n\n".join(out_parts)
 
-
-def load_system_prompts_file(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
-    """Load a list of system prompts / persona instructions (.jsonl, .json, .csv, .txt, .md)."""
-    p = Path(path).expanduser()
-    if not p.exists():
-        return [], [f"File not found: {p}"]
-    if p.is_dir():
-        return [], [f"Expected a file, got a directory: {p}"]
-
-    ext = p.suffix.lower()
-    raw_items: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    def _normalize(rec: Any, idx: int) -> dict[str, Any] | None:
-        if isinstance(rec, str) and rec.strip():
-            return {"system_prompt": rec.strip(), "student_system_prompt": "", "category": f"persona_{idx}", "weight": 1.0}
-        if isinstance(rec, dict):
-            sp = (
-                rec.get("system_prompt")
-                or rec.get("system")
-                or rec.get("instruction")
-                or rec.get("instructions")
-                or ""
-            )
-            sp_s = str(sp).strip()
-            if not sp_s:
-                return None
-            stu = str(rec.get("student_system_prompt") or rec.get("compact_system_prompt") or "").strip()
-            cat = str(rec.get("category") or rec.get("role") or rec.get("name") or f"persona_{idx}").strip()
-            try:
-                weight = max(0.1, float(rec.get("weight", 1.0) or 1.0))
-            except (TypeError, ValueError):
-                weight = 1.0
-            out: dict[str, Any] = {
-                "system_prompt": sp_s,
-                "student_system_prompt": stu,
-                "category": cat,
-                "weight": weight,
-            }
-            if "use_reference" in rec and rec["use_reference"] is not None and str(rec["use_reference"]).strip() != "":
-                raw_ur = rec["use_reference"]
-                if isinstance(raw_ur, bool):
-                    out["use_reference"] = raw_ur
-                else:
-                    out["use_reference"] = str(raw_ur).strip().lower() in {"true", "1", "yes", "y"}
-            return out
-        return None
-
-    try:
-        if ext == ".jsonl":
-            for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
-                if not line.strip():
-                    continue
-                obj = json.loads(line)
-                norm = _normalize(obj, i)
-                if norm:
-                    raw_items.append(norm)
-                else:
-                    errors.append(f"Line {i}: missing 'system_prompt' (or 'instruction'/'system') field.")
-        elif ext == ".json":
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data = [data]
-            if not isinstance(data, list):
-                return [], ["JSON file must contain an object or array of system prompts."]
-            for i, obj in enumerate(data, 1):
-                norm = _normalize(obj, i)
-                if norm:
-                    raw_items.append(norm)
-        elif ext == ".csv":
-            with p.open("r", encoding="utf-8", newline="") as f:
-                for i, row in enumerate(csv.DictReader(f), 1):
-                    norm = _normalize(row, i)
-                    if norm:
-                        raw_items.append(norm)
-        else:
-            text = p.read_text(encoding="utf-8", errors="replace").strip()
-            blocks = [b.strip() for b in re.split(r"\n\s*---+\s*\n", text) if b.strip()]
-            if not blocks and text:
-                blocks = [text]
-            for i, blk in enumerate(blocks, 1):
-                raw_items.append({"system_prompt": blk, "student_system_prompt": "", "category": f"persona_{i}"})
-    except Exception as exc:
-        return [], [f"Failed to parse {p.name}: {exc}"]
-
-    if not raw_items:
-        errors.append(f"No valid system prompts found in {p.name}.")
-    return raw_items, errors
-
-
-def _category_allows_ref(entry: dict[str, Any], cat: str, reference_categories: list[str] | None) -> bool:
-    if entry.get("use_reference") is False:
-        return False
-    if entry.get("use_reference") is True:
-        return True
-    cats = [c.strip().lower() for c in (reference_categories or []) if c.strip()]
-    if not cats:
-        return True
-    cat_l = (cat or "").strip().lower()
-    return any(cat_l == rc or cat_l.startswith(rc) for rc in cats)
-
-
-def _synthesize_prior_history(
-    teacher_sys: str,
-    cat: str,
-    u_prompt: str,
-    teacher_fn: Callable[[list[dict[str, str]]], str],
-) -> list[dict[str, str]]:
-    """Synthesize a short 1-2 turn prior conversation (possibly conversational/off-format) before the final turn."""
-    sys_msg = (
-        "You create realistic prior conversation context leading up to a user's next message. "
-        "Generate 1 or 2 realistic (user, assistant) prior turns that could naturally precede the final prompt. "
-        "Keep prior assistant replies conversational (natural prose without structured blocks so the model must recover format on the final turn).\n"
-        'Return ONLY a JSON array: [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}, ...].'
-    )
-    usr_msg = (
-        f"CATEGORY: {cat}\nSYSTEM CONTEXT:\n{teacher_sys[:400]}\n\n"
-        f"UPCOMING FINAL USER MESSAGE:\n{u_prompt}\n\n"
-        "Generate 1-2 brief prior (user, assistant) turns."
-    )
-    try:
-        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
-        parsed, err = extract_json_payload(raw)
-        if err or not isinstance(parsed, list):
-            return []
-        history: list[dict[str, str]] = []
-        expected_role = "user"
-        for msg in parsed[:4]:
-            if not isinstance(msg, dict):
-                continue
-            r = str(msg.get("role") or "").strip().lower()
-            c = str(msg.get("content") or "").strip()
-            if r == expected_role and c:
-                history.append({"role": r, "content": c})
-                expected_role = "assistant" if expected_role == "user" else "user"
-        # Must end cleanly on an assistant turn before the final user message
-        if len(history) % 2 == 1:
-            history.pop()
-        return history
-    except Exception:
-        return []
-
-
-def generate_from_system_prompts_batch(
-    system_entries: list[dict[str, Any]],
-    teacher_fn: Callable[[list[dict[str, str]]], str],
-    count: int = 10,
-    reference_chunks: list[dict[str, str]] | None = None,
-    reference_note: str = "",
-    workers: int = 1,
-    seen_prompts_by_cat: dict[str, list[str]] | None = None,
-    reference_categories: list[str] | None = None,
-    use_idf: bool = True,
-    multiturn_ratio: float = 0.0,
-    rng: random.Random | None = None,
-) -> list[dict[str, Any]]:
-    """Two-step synthesis: invent diverse role-aligned user prompts, then answer each with its real system prompt."""
-    if not system_entries or count <= 0:
-        return []
-
-    eff_rng = rng or random.Random(42)
-    ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
-    pending: list[tuple[dict[str, Any], str, str]] = []
-    per_entry = max(1, (count + len(system_entries) - 1) // len(system_entries))
-
-    for entry in system_entries:
-        if len(pending) >= count:
-            break
-        need = min(per_entry, 8, count - len(pending))
-        teacher_sys = entry["system_prompt"]
-        cat = entry.get("category") or "general"
-        allow_ref = _category_allows_ref(entry, cat, reference_categories)
-
-        role_ref = (
-            retrieve_reference_context(
-                f"{cat} {teacher_sys}",
-                reference_chunks or [],
-                top_k=2,
-                max_chars=1200,
-                min_hits=2,
-                use_idf=use_idf,
-            )
-            if allow_ref
-            else ""
-        )
-        ref_block = f"\n{ref_hdr}\n{role_ref}\n" if role_ref else ""
-
-        prior_list = (seen_prompts_by_cat or {}).get(cat) or []
-        avoid_block = ""
-        if prior_list:
-            recent = prior_list[-12:]
-            avoid_lines = "\n".join(f"- {p[:120]}" for p in recent)
-            avoid_block = (
-                "\nAVOID REPEATING THESE ALREADY-USED TOPICS/PROMPTS "
-                "(invent fresh scenarios, entities, phrasing, and edge cases):\n"
-                f"{avoid_lines}\n"
-            )
-
-        sys_step_a = (
-            "You are an expert dataset designer. Given an assistant's SYSTEM PROMPT below, invent "
-            f"{need} diverse, realistic user messages that a real user would send to this assistant. "
-            "Strictly match the target role, domain, topic, and language implied by the SYSTEM PROMPT.\n"
-            'Return ONLY a JSON array of user prompt strings: ["user message 1", "user message 2", ...].'
-        )
-        usr_step_a = (
-            f"CATEGORY: {cat}\n"
-            f"SYSTEM PROMPT:\n{teacher_sys}\n"
-            f"{ref_block}"
-            f"{avoid_block}\n"
-            f"Invent {need} distinct, realistic user prompts only (do NOT include assistant replies)."
-        )
-        raw_a = teacher_fn([{"role": "system", "content": sys_step_a}, {"role": "user", "content": usr_step_a}])
-        parsed_a, err_a = extract_json_payload(raw_a)
-        if err_a or not isinstance(parsed_a, list):
-            continue
-        for item in parsed_a:
-            u_prompt = ""
-            if isinstance(item, str):
-                u_prompt = item.strip()
-            elif isinstance(item, dict):
-                for key in PROMPT_FIELD_ALIASES:
-                    if item.get(key):
-                        u_prompt = str(item[key]).strip()
-                        break
-            if u_prompt:
-                pending.append((entry, u_prompt, role_ref))
-                if len(pending) >= count:
-                    break
-
-    use_mt_flags = [bool(multiturn_ratio > 0.0 and eff_rng.random() < multiturn_ratio) for _ in pending]
-
-    def _answer_one(task_item: tuple[dict[str, Any], str, str], add_mt: bool) -> dict[str, Any] | None:
-        entry, u_prompt, role_ref = task_item
-        teacher_sys = entry["system_prompt"]
-        student_sys = entry.get("student_system_prompt") or teacher_sys
-        cat = entry.get("category") or "general"
-        allow_ref = _category_allows_ref(entry, cat, reference_categories)
-        prompt_ref = (
-            retrieve_reference_context(
-                u_prompt,
-                reference_chunks or [],
-                top_k=3,
-                max_chars=2400,
-                min_hits=1,
-                use_idf=use_idf,
-            )
-            if allow_ref
-            else ""
-        )
-        eff_ref = (prompt_ref or role_ref) if allow_ref else ""
-        sys_content = f"{teacher_sys}\n\n{ref_hdr}\n{eff_ref}" if eff_ref else teacher_sys
-        history = _synthesize_prior_history(teacher_sys, cat, u_prompt, teacher_fn) if add_mt else []
-        msgs = [{"role": "system", "content": sys_content}, *history, {"role": "user", "content": u_prompt}]
-        reply = teacher_fn(msgs).strip()
-        if not reply:
-            return None
-        out: dict[str, Any] = {
-            "system": student_sys,
-            "teacher_system": teacher_sys,
-            "prompt": u_prompt,
-            "response": reply,
-            "category": cat,
-        }
-        if history:
-            out["history"] = history
-        return out
-
-    results: list[dict[str, Any]] = []
-    if workers > 1 and len(pending) > 1:
-        ordered: dict[int, dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-            futs = {pool.submit(_answer_one, item, mt): idx for idx, (item, mt) in enumerate(zip(pending, use_mt_flags))}
-            for fut in as_completed(futs):
-                idx = futs[fut]
-                res = fut.result()
-                if res is not None:
-                    ordered[idx] = res
-        for idx in sorted(ordered):
-            results.append(ordered[idx])
-    else:
-        for item, mt in zip(pending, use_mt_flags):
-            res = _answer_one(item, mt)
-            if res is not None:
-                results.append(res)
-    return results[:count]
-
-
-def parse_messy_file_with_teacher(
-    path: Path,
-    instructions: str,
-    system_prompt: str,
-    teacher_fn: Callable[[list[dict[str, str]]], str],
-    count: int = 10,
-    reference_chunks: list[dict[str, str]] | None = None,
-) -> list[dict[str, str]]:
-    """Use the teacher model to flexibly parse/repair a messy or non-standard file into clean (prompt, response) pairs."""
-    doc_rep = load_domain_knowledge(path, chunk_chars=2400)
-    if not doc_rep.ok or not doc_rep.chunks:
-        raw_text = Path(path).expanduser().read_text(encoding="utf-8", errors="replace")
-        chunks = _chunk_text(raw_text, Path(path).name, chunk_chars=2400)
-    else:
-        chunks = doc_rep.chunks
-    results: list[dict[str, str]] = []
-    per_chunk = max(1, (count + len(chunks) - 1) // len(chunks))
-    for chunk in chunks:
-        if len(results) >= count:
-            break
-        need = min(per_chunk, count - len(results))
-        ref_txt = retrieve_reference_context(chunk["text"][:400], reference_chunks or [])
-        ref_block = f"\nVERIFIED REFERENCE KNOWLEDGE:\n{ref_txt}\n" if ref_txt else ""
-        sys_msg = (
-            "You are a flexible dataset parser and cleaner. Extract or repair the provided raw/malformed "
-            f"dataset excerpt into up to {need} clean, well-formed (prompt, response) training pairs.\n"
-            'Return ONLY a JSON array: [{"prompt": "...", "response": "...", "category": "..."}].'
-        )
-        usr_msg = (
-            f"INSTRUCTIONS: {instructions or 'Clean and normalize into accurate (prompt, response) pairs.'}\n"
-            f"TARGET ASSISTANT STYLE: {system_prompt}\n"
-            f"{ref_block}\n"
-            f"RAW DATA EXCERPT:\n{chunk['text']}"
-        )
-        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
-        parsed, err = extract_json_payload(raw)
-        if not err and isinstance(parsed, list):
-            for item in parsed:
-                if isinstance(item, dict) and item.get("prompt") and (item.get("response") or item.get("answer")):
-                    results.append(
-                        {
-                            "prompt": str(item["prompt"]).strip(),
-                            "response": str(item.get("response") or item.get("answer")).strip(),
-                            "category": str(item.get("category", "parsed")).strip(),
-                        }
-                    )
-                    if len(results) >= count:
-                        break
-    return results[:count]
-
-
-def generate_domain_knowledge_batch(
-    chunks: list[dict[str, str]],
-    instructions: str,
-    system_prompt: str,
-    teacher_fn: Callable[[list[dict[str, str]]], str],
-    count: int = 5,
-    reference_chunks: list[dict[str, str]] | None = None,
-    reference_note: str = "",
-) -> list[dict[str, str]]:
-    """Use the teacher model to generate grounded (prompt, response) pairs from domain chunks."""
-    if not chunks:
-        return []
-    results: list[dict[str, str]] = []
-    per_chunk = max(1, (count + len(chunks) - 1) // len(chunks))
-    for chunk in chunks:
-        if len(results) >= count:
-            break
-        need = min(per_chunk, count - len(results))
-        ref_txt = retrieve_reference_context(chunk["text"][:400], reference_chunks or [])
-        ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
-        ref_block = f"\n{ref_hdr}\n{ref_txt}\n" if ref_txt else ""
-        sys_msg = (
-            "You are an expert dataset creator. Using ONLY the provided domain knowledge excerpt, "
-            f"generate {need} realistic, high-value (prompt, response) training pairs.\n"
-            'Return ONLY a JSON array: [{"prompt": "...", "response": "...", "category": "..."}].'
-        )
-        usr_msg = (
-            f"SOURCE: {chunk['source']}\n"
-            f"INSTRUCTIONS: {instructions or 'Generate clear, accurate Q&A and practical task pairs.'}\n"
-            f"TARGET ASSISTANT STYLE: {system_prompt}\n"
-            f"{ref_block}\n"
-            f"KNOWLEDGE EXCERPT:\n{chunk['text']}"
-        )
-        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
-        parsed, err = extract_json_payload(raw)
-        if not err and isinstance(parsed, list):
-            for item in parsed:
-                if isinstance(item, dict) and item.get("prompt") and (item.get("response") or item.get("answer")):
-                    results.append(
-                        {
-                            "prompt": str(item["prompt"]).strip(),
-                            "response": str(item.get("response") or item.get("answer")).strip(),
-                            "category": str(item.get("category", chunk["source"])).strip(),
-                        }
-                    )
-                    if len(results) >= count:
-                        break
-    return results
-
-
-def generate_few_shot_batch(
-    seed_pairs: list[dict[str, str]],
-    instructions: str,
-    system_prompt: str,
-    teacher_fn: Callable[[list[dict[str, str]]], str],
-    count: int = 5,
-    reference_chunks: list[dict[str, str]] | None = None,
-    reference_note: str = "",
-) -> list[dict[str, str]]:
-    """Generate new (prompt, response) pairs matching the format and tone of user-provided few-shot examples."""
-    examples_blob = json.dumps(seed_pairs[:8], ensure_ascii=False, indent=2)
-    ref_query = instructions or " ".join(p.get("prompt", "") for p in seed_pairs[:4])
-    ref_txt = retrieve_reference_context(ref_query, reference_chunks or [])
-    ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({reference_note}):" if reference_note else "VERIFIED REFERENCE KNOWLEDGE:"
-    ref_block = f"\n{ref_hdr}\n{ref_txt}\n" if ref_txt else ""
-    sys_msg = (
-        "You are an expert synthetic dataset generator. Study the user's example (prompt, response) pairs "
-        "carefully and generate brand-new, diverse pairs in the EXACT same format, tone, and structure.\n"
-        'Return ONLY a JSON array: [{"prompt": "...", "response": "...", "category": "..."}].'
-    )
-    usr_msg = (
-        f"ADDITIONAL GUIDANCE: {instructions or 'Match the examples closely while varying topics and edge cases.'}\n"
-        f"SYSTEM PROMPT: {system_prompt}\n"
-        f"{ref_block}\n"
-        f"EXAMPLE PAIRS:\n{examples_blob}\n\n"
-        f"Generate {count} brand-new, distinct (prompt, response) pairs."
-    )
-    raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
-    parsed, err = extract_json_payload(raw)
-    results: list[dict[str, str]] = []
-    if not err and isinstance(parsed, list):
-        for item in parsed:
-            if isinstance(item, dict) and item.get("prompt") and (item.get("response") or item.get("answer")):
-                results.append(
-                    {
-                        "prompt": str(item["prompt"]).strip(),
-                        "response": str(item.get("response") or item.get("answer")).strip(),
-                        "category": str(item.get("category", "general")).strip(),
-                    }
-                )
-    return results[:count]
-
-
-def run_dataset_preview(
-    spec: dict[str, Any],
-    teacher_fn: Callable[[list[dict[str, str]]], str],
-    count: int = 10,
-) -> dict[str, Any]:
-    """Generate or spot-check a preview batch (default 10 examples) from a saved dataset spec."""
-    mode = spec.get("mode", "goal_description")
-    sys_prompt = spec.get("system_prompt", "You are a helpful, accurate assistant.")
-    instructions = spec.get("goal_description", "")
-    samples: list[dict[str, str]] = []
-    notes: list[str] = []
-
-    ref_chunks: list[dict[str, str]] = []
-    if spec.get("reference_knowledge_path"):
-        ref_rep = load_domain_knowledge(Path(spec["reference_knowledge_path"]))
-        if ref_rep.ok:
-            ref_chunks = ref_rep.chunks
-            notes.append(f"Loaded reference knowledge addon ({len(ref_chunks)} chunks from {len(ref_rep.files_loaded)} file(s)).")
-
-    if mode == "teacher_parsed_file":
-        samples = parse_messy_file_with_teacher(
-            Path(spec["train_path"]),
-            instructions=instructions,
-            system_prompt=sys_prompt,
-            teacher_fn=teacher_fn,
-            count=count,
-            reference_chunks=ref_chunks,
-        )
-        notes.append(f"Teacher flexibly parsed {len(samples)} sample pair(s) from '{Path(spec['train_path']).name}'.")
-
-    elif mode == "domain_knowledge":
-        doc_rep = load_domain_knowledge(Path(spec["context_path"]))
-        if not doc_rep.ok:
-            return {"ok": False, "mode": mode, "errors": doc_rep.errors, "samples": []}
-        samples = generate_domain_knowledge_batch(
-            doc_rep.chunks[: max(count, 5)],
-            instructions=instructions,
-            system_prompt=sys_prompt,
-            teacher_fn=teacher_fn,
-            count=count,
-            reference_chunks=ref_chunks,
-            reference_note=str(spec.get("reference_knowledge_note") or ""),
-        )
-        notes.append(f"Teacher generated {len(samples)} preview pair(s) from {len(doc_rep.files_loaded)} knowledge file(s).")
-
-    elif mode == "few_shot_examples":
-        seeds = list(spec.get("few_shot_pairs") or [])
-        if not seeds and spec.get("train_path"):
-            rep = validate_dataset_file(Path(spec["train_path"]), require_answers=True, max_preview=6)
-            seeds = [{"prompt": p["prompt"], "response": p["response"]} for p in rep.sample_previews]
-        samples = generate_few_shot_batch(
-            seeds,
-            instructions,
-            sys_prompt,
-            teacher_fn,
-            count=count,
-            reference_chunks=ref_chunks,
-            reference_note=str(spec.get("reference_knowledge_note") or ""),
-        )
-        notes.append(f"Teacher generated {len(samples)} preview pair(s) from {len(seeds)} seed example(s).")
-
-    elif mode == "system_prompts":
-        entries, sp_errs = load_system_prompts_file(Path(spec["train_path"]))
-        if sp_errs and not entries:
-            return {"ok": False, "mode": mode, "errors": sp_errs, "samples": []}
-        samples = generate_from_system_prompts_batch(
-            entries,
-            teacher_fn,
-            count=count,
-            reference_chunks=ref_chunks,
-            reference_note=str(spec.get("reference_knowledge_note") or ""),
-            reference_categories=list(spec.get("reference_categories") or []),
-            use_idf=bool(spec.get("idf_reference_retrieval", True)),
-            multiturn_ratio=float(spec.get("multiturn_ratio") or 0.0),
-        )
-        notes.append(f"Teacher generated {len(samples)} preview pair(s) across {len(entries)} system prompt(s).")
-
-    elif mode == "prompts_only":
-        rep = validate_dataset_file(Path(spec["train_path"]), require_answers=False, max_preview=count)
-        if not rep.ok:
-            return {"ok": False, "mode": mode, "errors": rep.errors, "samples": []}
-        for p in rep.sample_previews[:count]:
-            ref_txt = retrieve_reference_context(p["prompt"], ref_chunks)
-            sys_c = (p.get("system") or sys_prompt) + (f"\n\nVERIFIED REFERENCE KNOWLEDGE:\n{ref_txt}" if ref_txt else "")
-            ans = teacher_fn(
-                [
-                    {"role": "system", "content": sys_c},
-                    {"role": "user", "content": p["prompt"]},
-                ]
-            ).strip()
-            samples.append({"prompt": p["prompt"], "response": ans, "category": "general"})
-        notes.append(f"Teacher generated {len(samples)} preview response(s) from uploaded prompts.")
-
-    elif mode == "goal_description":
-        ref_txt = retrieve_reference_context(instructions, ref_chunks)
-        ref_block = f"\nVERIFIED REFERENCE KNOWLEDGE:\n{ref_txt}\n" if ref_txt else ""
-        sys_msg = (
-            "You are an expert dataset designer. Given a task description, generate diverse, "
-            "realistic (prompt, response) training pairs.\n"
-            'Return ONLY a JSON array: [{"prompt": "...", "response": "...", "category": "..."}].'
-        )
-        usr_msg = (
-            f"TASK DESCRIPTION:\n{instructions}\n\n"
-            f"TARGET ASSISTANT STYLE:\n{sys_prompt}\n"
-            f"{ref_block}\n"
-            f"Generate {count} distinct, realistic (prompt, response) pairs."
-        )
-        raw = teacher_fn([{"role": "system", "content": sys_msg}, {"role": "user", "content": usr_msg}])
-        parsed, err = extract_json_payload(raw)
-        if not err and isinstance(parsed, list):
-            for item in parsed[:count]:
-                if isinstance(item, dict) and item.get("prompt") and (item.get("response") or item.get("answer")):
-                    samples.append(
-                        {
-                            "prompt": str(item["prompt"]).strip(),
-                            "response": str(item.get("response") or item.get("answer")).strip(),
-                            "category": str(item.get("category", "general")).strip(),
-                        }
-                    )
-        notes.append(f"Teacher generated {len(samples)} preview pair(s) from task description.")
-
-    else:
-        # Uploaded prompt_answer_pairs / direct_dataset: optional teacher spot-check or augmentation preview
-        rep = validate_dataset_file(Path(spec["train_path"]), require_answers=True, max_preview=count)
-        if not rep.ok:
-            return {"ok": False, "mode": mode, "errors": rep.errors, "samples": []}
-        if spec.get("augment_with_teacher"):
-            seeds = [{"prompt": p["prompt"], "response": p["response"]} for p in rep.sample_previews]
-            samples = generate_few_shot_batch(seeds, instructions, sys_prompt, teacher_fn, count=count)
-            notes.append(
-                f"Uploaded file has {rep.valid_rows} row(s). Teacher generated {len(samples)} augmentation preview(s)."
-            )
-        else:
-            ctx_block = f"\nDATASET ROLE & CONTEXT:\n{instructions}\n" if instructions else ""
-            ref_note = str(spec.get("reference_knowledge_note") or "").strip()
-            for item in rep.sample_previews[:count]:
-                ref_txt = retrieve_reference_context(item["prompt"], ref_chunks)
-                ref_hdr = f"VERIFIED REFERENCE KNOWLEDGE ({ref_note}):" if ref_note else "VERIFIED REFERENCE KNOWLEDGE:"
-                ref_block = f"\n\n{ref_hdr}\n{ref_txt}" if ref_txt else ""
-                sys_block = f"SYSTEM PROMPT:\n{item['system']}\n\n" if item.get("system") else ""
-                judge_raw = teacher_fn(
-                    [
-                        {
-                            "role": "system",
-                            "content": (
-                                "Review this training (prompt, response) pair for format, factual accuracy, and role alignment."
-                                f"{ctx_block}"
-                                'Return JSON: {"ok": true/false, "note": "short reason"}.'
-                            ),
-                        },
-                        {
-                            "role": "user",
-                            "content": f"{sys_block}PROMPT:\n{item['prompt']}\n\nRESPONSE:\n{item['response']}{ref_block}",
-                        },
-                    ]
-                )
-                parsed, err = extract_json_payload(judge_raw)
-                verdict = parsed.get("note", "OK") if (not err and isinstance(parsed, dict)) else judge_raw[:120]
-                samples.append(
-                    {
-                        "system": item.get("system", ""),
-                        "prompt": item["prompt"],
-                        "response": item["response"],
-                        "category": f"teacher_check: {verdict}",
-                    }
-                )
-            notes.append(f"Teacher spot-checked {len(samples)} sample(s) from {rep.valid_rows} uploaded row(s).")
-
-    return {
-        "ok": len(samples) > 0,
-        "mode": mode,
-        "notes": notes,
-        "errors": [] if samples else ["Teacher returned no parseable preview examples."],
-        "samples": samples,
-    }

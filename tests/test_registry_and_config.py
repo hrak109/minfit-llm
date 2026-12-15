@@ -85,27 +85,19 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     assert est_small.min_ram_gb <= 32
     assert est_small.cpus_rec == 4
     assert est_small.est_minutes < 90
-    assert est_small.rec_shards == 1
+    assert est_small.total_rows == 1600
 
-    # Small synthetic generation (< 20 min) recommends 1 shard; larger generation scales to 2 and 4
-    cfg_syn_small = ExperimentConfig(
+    # Manifest folder row count is auto-detected
+    ag_dir = tmp_path / "ag_folder"
+    ag_dir.mkdir()
+    (ag_dir / "dataset.jsonl").write_text('{"messages":[]}\n' * 900, encoding="utf-8")
+    (ag_dir / "dataset_manifest.json").write_text('{"dataset_file":"dataset.jsonl","row_count":900}\n', encoding="utf-8")
+    cfg_ag = ExperimentConfig(
         teacher=EndpointConfig(provider="ollama", model="qwen2.5:7b"),
         students=["llama3.2-1b"],
-        data=DataConfig(mode="goal_description", num_synthetic_train=300, num_synthetic_eval=50),
+        data=DataConfig(mode="direct_dataset", train_path=str(ag_dir)),
     )
-    assert estimate_slurm_resources(cfg_syn_small).rec_shards == 1
-    cfg_syn_med = ExperimentConfig(
-        teacher=EndpointConfig(provider="ollama", model="llama3.3:70b"),
-        students=["gemma4-e4b"],
-        data=DataConfig(mode="goal_description", num_synthetic_train=800, num_synthetic_eval=200),
-    )
-    assert estimate_slurm_resources(cfg_syn_med).rec_shards == 2
-    cfg_syn_large = ExperimentConfig(
-        teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
-        students=["gemma4-e4b"],
-        data=DataConfig(mode="goal_description", num_synthetic_train=2500, num_synthetic_eval=500),
-    )
-    assert estimate_slurm_resources(cfg_syn_large).rec_shards == 4
+    assert estimate_slurm_resources(cfg_ag).total_rows == 900
 
     # 2. Medium workload (31B teacher + Gate-2 judge + 4.5B student, 1600 rows)
     cfg_med = ExperimentConfig(
@@ -118,7 +110,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     )
     est_med = estimate_slurm_resources(cfg_med)
     assert est_med.min_ram_gb == 48
-    assert est_med.shard_ram_gb == 32
     assert est_med.min_vram_gb >= 24
     assert est_med.cpus_rec == 8
     assert est_med.est_minutes > est_small.est_minutes
@@ -132,21 +123,20 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     time_bumped, time_note = pick_safe_default_time("01:00:00", est_med)
     assert time_note is not None and time_bumped == est_med.rec_time_str
 
-    # 3. 70B teacher + 16-bit LoRA + synthetic generation scales up; sharding cuts data gen time
+    # 3. 70B teacher + 16-bit LoRA scales RAM & CPUs up; multi-GPU reduces min_vram_gb per GPU
     cfg_big = ExperimentConfig(
         teacher=EndpointConfig(provider="ollama", model="llama3.3:70b"),
         students=["gemma4-e4b"],
-        data=DataConfig(mode="goal_description", num_synthetic_train=800, num_synthetic_eval=200),
+        data=DataConfig(mode="direct_dataset", train_path=str(ds)),
         validation=ValidationConfig(semantic_judge=True),
         training=TrainingConfig(load_in_4bit=False, quants=["q4_k_m", "f16"]),
     )
-    est_1sh = estimate_slurm_resources(cfg_big, shards=1)
-    est_4sh = estimate_slurm_resources(cfg_big, shards=4)
-    assert est_1sh.min_ram_gb >= 64
-    assert est_1sh.min_ram_gb > est_med.min_ram_gb
-    assert est_1sh.shard_ram_gb >= 56
-    assert est_1sh.cpus_rec == 12
-    assert est_4sh.data_gen_min < est_1sh.data_gen_min
+    est_1g = estimate_slurm_resources(cfg_big, num_gpus=1)
+    est_2g = estimate_slurm_resources(cfg_big, num_gpus=2)
+    assert est_1g.min_ram_gb >= 64
+    assert est_1g.min_ram_gb > est_med.min_ram_gb
+    assert est_1g.cpus_rec == 12
+    assert est_2g.min_vram_gb < est_1g.min_vram_gb
 
     # 4. API teacher uses zero local Ollama mmap/VRAM
     cfg_api = ExperimentConfig(
@@ -181,7 +171,7 @@ def test_ollama_unload_all_models_evicts_every_loaded_model():
     client.close()
 
 
-def test_slurm_gen_uses_lighter_shard_mem_and_single_model_eviction(tmp_path: Path):
+def test_slurm_gen_single_script_and_ollama_eviction(tmp_path: Path):
     from rightsize_llm import cli
     from rightsize_llm.config import DataConfig, EndpointConfig, ExperimentConfig
 
@@ -189,21 +179,14 @@ def test_slurm_gen_uses_lighter_shard_mem_and_single_model_eviction(tmp_path: Pa
     cfg = ExperimentConfig(
         teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
         students=["llama3.2-1b", "gemma4-e2b", "gemma4-e4b"],
-        data=DataConfig(mode="system_prompts", train_path=str(tmp_path / "sp.jsonl")),
+        data=DataConfig(mode="direct_dataset", train_path=str(tmp_path / "ds.jsonl")),
     )
     cfg.save(cfg_p)
 
     out_run = tmp_path / "run_slurm.sbatch"
-    cli.slurm_gen(config_path=cfg_p, out=out_run, gpu="l40s:1", mem="48G", shards=2)
+    cli.slurm_gen(config_path=cfg_p, out=out_run, gpu="l40s:1", mem="48G")
 
-    shard_txt = (tmp_path / "run_slurm_shards.sbatch").read_text(encoding="utf-8")
     run_txt = out_run.read_text(encoding="utf-8")
-
-    assert "#SBATCH --mem=32G" in shard_txt
-    assert "OLLAMA_MAX_LOADED_MODELS=1" in shard_txt
-    assert "OLLAMA_KEEP_ALIVE=2m" in shard_txt
-    assert "OLLAMA_FLASH_ATTENTION=1" in shard_txt
-
     assert "#SBATCH --mem=48G" in run_txt
     assert "OLLAMA_MAX_LOADED_MODELS=1" in run_txt
     assert "OLLAMA_KEEP_ALIVE=2m" in run_txt

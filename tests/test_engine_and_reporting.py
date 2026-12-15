@@ -177,10 +177,9 @@ def test_cli_doctor_inspect_and_slurm_gen(tmp_path: Path):
     assert "Config schema" in res_doc.output
 
     sbatch_out = tmp_path / "cluster.sbatch"
-    res_slurm = runner.invoke(app, ["slurm-gen", str(cfg_path), "--out", str(sbatch_out), "--shards", "2"])
+    res_slurm = runner.invoke(app, ["slurm-gen", str(cfg_path), "--out", str(sbatch_out)])
     assert res_slurm.exit_code == 0
     assert sbatch_out.exists()
-    assert (tmp_path / "cluster_shards.sbatch").exists()
     assert "OLLAMA_PORT=" in sbatch_out.read_text(encoding="utf-8")
 
     eval_out = tmp_path / "run_cli" / "eval_outputs.jsonl"
@@ -455,7 +454,6 @@ def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: P
     from unittest.mock import MagicMock
     from rightsize_llm.config import EndpointConfig, TrainingConfig
     from rightsize_llm.llm.client import LLMClient
-    from rightsize_llm.models.registry import ModelSpec
 
     # 1. Exact Ollama eval_count / eval_duration telemetry in LLMClient.chat
     client = LLMClient(EndpointConfig(provider="ollama", model="gemma4:e2b"))
@@ -715,3 +713,114 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
     assert not (out_dir / "router_fp32.onnx").exists()
     assert (out_dir / "calibration.json").exists()
     assert metrics.onnx_path.endswith("router_int8.onnx")
+
+
+def test_dpo_regression_rolls_back_to_best_adapter(tmp_path: Path):
+    """If Loop 1 DPO regresses below Loop 0 SFT, Loop 2 DPO trains from Loop 0's best_adapter."""
+    from rightsize_llm.config import TrainingConfig
+
+    class _TrackingBackend(_MockBackend):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.dpo_base_adapters: list[Path] = []
+
+        def train_dpo(self, spec: ModelSpec, dpo_jsonl: Path, base_adapter: Path, out_dir: Path) -> Path:
+            self.dpo_base_adapters.append(base_adapter)
+            return super().train_dpo(spec, dpo_jsonl, base_adapter, out_dir)
+
+    data_path = _make_sample_dataset(tmp_path, n=20)
+    cfg = ExperimentConfig(
+        name="dpo-rollback",
+        output_dir=str(tmp_path / "run_rollback"),
+        students=["qwen2.5-1.5b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+        training=TrainingConfig(inquisitor_enabled=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=1000.0,
+            max_params_b=4.0,
+            max_loops_per_model=3,
+            min_marginal_gain_pct=1.0,
+            patience=3,
+            preflight_latency_check=False,
+        ),
+        workers=1,
+    )
+    backend = _TrackingBackend(
+        acc_schedule={
+            ("qwen2.5-1.5b", 0): 0.8,  # Loop 0 = 80% (best)
+            ("qwen2.5-1.5b", 1): 0.7,  # Loop 1 = 70% (regression!)
+            ("qwen2.5-1.5b", 2): 0.9,  # Loop 2 = 90% -> SLA_MET
+        },
+        latency_by_model={"qwen2.5-1.5b": 250.0},
+    )
+    engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "", judge_fn=lambda _: "", progress_cb=lambda _: None)
+    summary = engine.run()
+
+    assert summary["winner_model"] == "qwen2.5-1.5b"
+    assert len(backend.dpo_base_adapters) == 2
+    # Both Loop 1 and Loop 2 must branch off Loop 0's SFT adapter (not Loop 1's regressed DPO adapter)
+    assert "loop_0/sft" in str(backend.dpo_base_adapters[0])
+    assert "loop_0/sft" in str(backend.dpo_base_adapters[1])
+
+
+def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
+    from rightsize_llm.config import TrainingConfig
+    from rightsize_llm.llm.client import strip_thoughts
+
+    assert strip_thoughts("<|channel>thought\nhidden reasoning\n<channel|>Visible answer") == "Visible answer"
+
+    class _RecordingBackend(_MockBackend):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.mined_prompts_by_call: list[list[str]] = []
+            self.recording_tag: str | None = None
+
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            if served_tag == "capture":
+                self.mined_prompts_by_call[-1].append(messages[-1]["content"])
+            return super().generate_reply(served_tag, messages)
+
+    # Check rotating window directly on _mine_dpo_pairs
+    data_path = _make_sample_dataset(tmp_path, n=20)
+    cfg = ExperimentConfig(
+        name="rotate-win",
+        output_dir=str(tmp_path / "run_rot"),
+        students=["qwen2.5-1.5b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
+        validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
+        training=TrainingConfig(inquisitor_enabled=False, dpo_mine_max_prompts=4),
+        targets=SizingTargets(
+            min_accuracy_pct=95.0,
+            max_p95_latency_ms=1000.0,
+            max_params_b=4.0,
+            max_loops_per_model=2,
+            min_marginal_gain_pct=5.0,
+            patience=3,  # Patience > remaining loops so final non-improving loop becomes max_loops_reached
+            preflight_latency_check=False,
+        ),
+        workers=1,
+    )
+    backend = _RecordingBackend(
+        acc_schedule={("qwen2.5-1.5b", 0): 0.7, ("qwen2.5-1.5b", 1): 0.7},
+        latency_by_model={"qwen2.5-1.5b": 200.0},
+    )
+    engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "", judge_fn=lambda _: "", progress_cb=lambda _: None)
+    summary = engine.run()
+
+    # Final loop ended with flat delta and patience=3 -> decision must be max_loops_reached, not marginal_continue
+    assert summary["history"][-1]["loop"] == 1
+    assert summary["history"][-1]["decision"] == "max_loops_reached"
+
+    fake_rows = [{"messages": [{"role": "user", "content": f"row_{i}"}, {"role": "assistant", "content": '```json\n{"ok":true}\n```'}]} for i in range(6)]
+    p1 = tmp_path / "d1.jsonl"
+    p2 = tmp_path / "d2.jsonl"
+    engine._mine_dpo_pairs("rotate-win-qwen2.5-1.5b-l0", fake_rows, p1, max_prompts=3, loop_idx=1)
+    engine._mine_dpo_pairs("rotate-win-qwen2.5-1.5b-l0", fake_rows, p2, max_prompts=3, loop_idx=2)
+    prompts_1 = {json.loads(ln)["prompt"][0]["content"] for ln in p1.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    prompts_2 = {json.loads(ln)["prompt"][0]["content"] for ln in p2.read_text(encoding="utf-8").splitlines() if ln.strip()}
+    assert prompts_1 == {"row_0", "row_1", "row_2"}
+    assert prompts_2 == {"row_3", "row_4", "row_5"}
+
+

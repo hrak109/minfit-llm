@@ -26,13 +26,8 @@ from rightsize_llm.config import (
     TrainingConfig,
     ValidationConfig,
 )
-from rightsize_llm.data.dataset_builder import (
-    generate_dataset_shard,
-    merge_dataset_shards,
-    preview_goal_examples,
-)
+from rightsize_llm.data.dataset_validator import resolve_dataset_input, validate_dataset_file
 from rightsize_llm.engine.orchestrator import AdaptiveSizingEngine
-from rightsize_llm.llm.client import LLMClient
 from rightsize_llm.models.registry import list_models, order_students_by_size, resolve_model
 from rightsize_llm.reporting.report import render_leaderboard_md, render_research_report_md
 from rightsize_llm.task import load_task_spec
@@ -138,7 +133,6 @@ def _format_gate1_default(v: ValidationConfig) -> str:
 @app.command()
 def init(
     out: Path = typer.Option(Path("experiment.yaml"), "--out", "-o", help="Output config path (.yaml or .json)"),
-    preview: bool = typer.Option(False, help="Preview teacher-generated examples immediately (goal_description mode)"),
     default_teacher: Optional[str] = typer.Option(None, hidden=True),
     default_students: Optional[str] = typer.Option(None, hidden=True),
     default_max_params: Optional[float] = typer.Option(None, hidden=True),
@@ -186,85 +180,68 @@ def init(
 
     goal_desc = ""
     train_path: str | None = None
-    context_path: str | None = None
     reference_knowledge_path: str | None = None
     reference_knowledge_note = ""
-    few_shot_pairs: list[dict[str, str]] = []
-    augment_with_teacher = False
     has_per_sample_system = False
-    num_syn_train = 300
-    num_syn_eval = 80
     prompt_field = "prompt"
     answer_field = "answer"
     default_dcfg = prev_cfg.data if prev_cfg else DataConfig()
-    diversity_memory = default_dcfg.diversity_memory
     balanced_quotas = default_dcfg.balanced_quotas
     idf_reference_retrieval = default_dcfg.idf_reference_retrieval
     reference_categories = list(default_dcfg.reference_categories)
-    self_repair_retries = default_dcfg.self_repair_retries
     minify_json_blocks = default_dcfg.minify_json_blocks
-    multiturn_ratio = default_dcfg.multiturn_ratio
     verify_eval_with_judge = default_dcfg.verify_eval_with_judge
+    mode = "direct_dataset"
+    manifest_sys_prompt: str | None = None
 
     if spec:
-        mode = spec.get("mode", "goal_description")
+        mode = spec.get("mode", "direct_dataset")
+        if mode not in {"direct_dataset", "prompt_answer_pairs"}:
+            mode = "direct_dataset"
         goal_desc = spec.get("goal_description", "")
         train_path = spec.get("train_path")
-        context_path = spec.get("context_path")
         reference_knowledge_path = spec.get("reference_knowledge_path")
         reference_knowledge_note = str(spec.get("reference_knowledge_note") or "")
-        few_shot_pairs = list(spec.get("few_shot_pairs") or [])
-        augment_with_teacher = bool(spec.get("augment_with_teacher", False))
         has_per_sample_system = bool(spec.get("has_per_sample_system", False))
-        num_syn_train = int(spec.get("num_synthetic_train", 300))
-        num_syn_eval = int(spec.get("num_synthetic_eval", 80))
         prompt_field = str(spec.get("prompt_field", "prompt"))
         answer_field = str(spec.get("answer_field", "answer"))
-        diversity_memory = bool(spec.get("diversity_memory", diversity_memory))
         balanced_quotas = bool(spec.get("balanced_quotas", balanced_quotas))
         idf_reference_retrieval = bool(spec.get("idf_reference_retrieval", idf_reference_retrieval))
         reference_categories = list(spec.get("reference_categories") or [])
-        self_repair_retries = int(spec.get("self_repair_retries", self_repair_retries))
         minify_json_blocks = bool(spec.get("minify_json_blocks", minify_json_blocks))
-        multiturn_ratio = float(spec.get("multiturn_ratio", multiturn_ratio))
         verify_eval_with_judge = bool(spec.get("verify_eval_with_judge", verify_eval_with_judge))
-        summary_label = train_path or context_path or (goal_desc[:50] if goal_desc else mode)
+        summary_label = train_path or mode
         console.print(f"[green]Dataset (from Step 4):[/green] {mode} — {summary_label}")
         if reference_knowledge_path:
             console.print(f"[green]Reference Knowledge Addon:[/green] {reference_knowledge_path}")
     else:
         console.print(
-            "\n[dim]Dataset modes:\n"
-            "  1. goal_description    = describe task in plain English; teacher generates examples\n"
-            "  2. prompts_only        = provide raw prompts; teacher generates answers\n"
-            "  3. prompt_answer_pairs = provide (prompt, answer) JSONL/JSON/CSV\n"
-            "  4. direct_dataset      = provide OpenAI chat-format JSONL\n"
-            "  5. domain_knowledge    = provide docs (.txt/.md/.pdf/.docx); teacher generates Q&A pairs[/dim]"
+            "[dim]Tip: Point to an existing dataset (.jsonl / .json / .csv) or an `autogen-datasets` output folder.\n"
+            "Need to generate or augment a dataset first? Run `autogen-datasets ui`.[/dim]"
         )
-        mode_map = {
-            "1": "goal_description",
-            "2": "prompts_only",
-            "3": "prompt_answer_pairs",
-            "4": "direct_dataset",
-            "5": "domain_knowledge",
-        }
-        mode_raw = typer.prompt("Dataset mode (1-5 or name)", default="goal_description").strip()
-        mode = mode_map.get(mode_raw, mode_raw)
-        if mode not in set(mode_map.values()):
-            console.print(f"[yellow]Unknown mode '{mode}', defaulting to 'goal_description'.[/yellow]")
-            mode = "goal_description"
-
-        if mode == "goal_description":
-            goal_desc = typer.prompt("Describe what you want your model to do")
-            if not preview:
-                preview = typer.confirm("Preview 3 teacher-generated examples now? (requires running teacher)", default=False)
-        elif mode == "domain_knowledge":
-            context_path = typer.prompt("Path to domain knowledge file or folder (.txt/.md/.pdf/.docx/.json/.csv)")
-            goal_desc = typer.prompt("Optional generation instructions", default="Generate clear, accurate Q&A and task pairs.")
+        default_tr = prev_cfg.data.train_path if (prev_cfg and prev_cfg.data.train_path) else ""
+        train_path = typer.prompt("Path to training dataset file or autogen-datasets folder", default=default_tr).strip()
+        exp_p = Path(os.path.expandvars(train_path)).expanduser()
+        if exp_p.exists():
+            resolved_p, manifest = resolve_dataset_input(exp_p)
+            rep = validate_dataset_file(resolved_p, require_answers=True, max_preview=2)
+            if rep.ok:
+                mode = "direct_dataset" if rep.detected_format == "openai_chat" else "prompt_answer_pairs"
+                has_per_sample_system = rep.has_per_sample_system
+                prompt_field = rep.prompt_field
+                answer_field = rep.answer_field
+                console.print(f"[green]Detected {rep.detected_format}:[/green] {rep.valid_rows} valid row(s)")
+            else:
+                mode = prev_cfg.data.mode if prev_cfg else "direct_dataset"
+            if manifest:
+                goal_desc = str(manifest.get("goal_description") or "")
+                reference_knowledge_path = manifest.get("reference_knowledge_path") or None
+                reference_knowledge_note = str(manifest.get("reference_knowledge_note") or "")
+                if manifest.get("system_prompt") and not manifest.get("has_per_sample_system"):
+                    manifest_sys_prompt = str(manifest["system_prompt"])
         else:
-            train_path = typer.prompt("Path to training dataset (.jsonl / .json / .csv)")
-            if not Path(os.path.expandvars(train_path)).expanduser().exists():
-                console.print(f"[yellow]Note: '{train_path}' not found yet — make sure it exists before running.[/yellow]")
+            mode = prev_cfg.data.mode if prev_cfg else "direct_dataset"
+            console.print(f"[yellow]Note: '{train_path}' not found yet — make sure it exists before running.[/yellow]")
 
     if has_per_sample_system:
         sys_prompt = "You are a helpful, accurate assistant."
@@ -272,6 +249,7 @@ def init(
     else:
         default_sys = (
             (spec or {}).get("system_prompt")
+            or manifest_sys_prompt
             or (prev_cfg.system_prompt if prev_cfg else None)
             or "You are a helpful, accurate assistant."
         )
@@ -434,13 +412,51 @@ def init(
             pass
         console.print("[yellow]Please enter a positive number in tokens/sec (e.g. 30).[/yellow]")
 
+    console.print(
+        "\n[dim]Adaptive refinement & early-stopping controls:\n"
+        "  • Max loops: Loop 0 is QLoRA SFT; Loops 1..N-1 run Inquisitor+DPO (auto-rolls back to best adapter on regression).\n"
+        "  • Min gain (%): loops gaining less than this % count toward patience before escalating to the next larger model.\n"
+        "  • Patience: consecutive flat/regressed DPO loops allowed before moving on (e.g. 2 = stop after 2 non-improving loops).[/dim]"
+    )
+    default_max_loops = str(prev_cfg.targets.max_loops_per_model if prev_cfg else 5)
+    while True:
+        raw_loops = str(typer.prompt("Max training loops per model (1 SFT + N-1 DPO/Inquisitor)", default=default_max_loops)).strip()
+        try:
+            max_loops = int(raw_loops)
+            if max_loops >= 1:
+                break
+        except ValueError:
+            pass
+        console.print("[yellow]Please enter a positive integer (recommended: 5).[/yellow]")
+
+    default_min_gain = str(prev_cfg.targets.min_marginal_gain_pct if prev_cfg else 1.0)
+    while True:
+        raw_gain = str(typer.prompt("Min accuracy gain per loop to count as improvement (%)", default=default_min_gain)).strip().rstrip("%")
+        try:
+            min_gain = float(raw_gain)
+            if min_gain >= 0.0:
+                break
+        except ValueError:
+            pass
+        console.print("[yellow]Please enter a non-negative number (recommended: 1.0).[/yellow]")
+
+    default_patience = str(prev_cfg.targets.patience if prev_cfg else 2)
+    while True:
+        raw_pat = str(typer.prompt("Patience (consecutive non-improving loops before stopping)", default=default_patience)).strip()
+        try:
+            patience = int(raw_pat)
+            if patience >= 1:
+                break
+        except ValueError:
+            pass
+        console.print("[yellow]Please enter an integer >= 1 (recommended: 2).[/yellow]")
+
     # Standard defaults (or preserved values from existing experiment config)
     task_plugin: Optional[str] = prev_cfg.task_plugin if prev_cfg else None
     strategy = prev_cfg.targets.search_strategy if prev_cfg else "ascending"
     load_in_4bit = prev_cfg.training.load_in_4bit if prev_cfg else True
     quants = list(prev_cfg.training.quants) if prev_cfg else ["q4_k_m"]
     router_on = prev_cfg.router.enabled if prev_cfg else False
-    max_loops = prev_cfg.targets.max_loops_per_model if prev_cfg else 3
     inquisitor_on = prev_cfg.training.inquisitor_enabled if prev_cfg else True
 
     if prev_cfg:
@@ -453,8 +469,6 @@ def init(
             non_defaults.append("16-bit LoRA")
         if quants != ["q4_k_m"]:
             non_defaults.append(f"quants={','.join(quants)}")
-        if max_loops != 3:
-            non_defaults.append(f"max_loops={max_loops}")
         if not inquisitor_on:
             non_defaults.append("inquisitor=off")
         if router_on:
@@ -465,7 +479,7 @@ def init(
             console.print(f"[dim]Preserved advanced options: {', '.join(non_defaults)}[/dim]")
 
     if typer.confirm(
-        "Configure advanced / non-default options? (vLLM/API teacher, custom plugin, 16-bit LoRA, extra GGUF quants, search strategy, Inquisitor/loops, ONNX router)",
+        "Configure advanced / non-default options? (vLLM/API teacher, custom plugin, 16-bit LoRA, extra GGUF quants, search strategy, Inquisitor, ONNX router)",
         default=False,
     ):
         teacher_provider = typer.prompt("Teacher provider (ollama / vllm / openai_compat)", default=teacher_provider)
@@ -493,7 +507,6 @@ def init(
         load_in_4bit = typer.confirm("Use 4-bit QLoRA for student training? (No = 16-bit LoRA)", default=load_in_4bit)
         quants_raw = typer.prompt("Export GGUF quantizations (comma-separated: q4_k_m, q8_0, f16)", default=",".join(quants))
         quants = [q.strip().lower() for q in quants_raw.split(",") if q.strip()] or ["q4_k_m"]
-        max_loops = max(1, int(typer.prompt("Max loops per model (1 SFT + N-1 DPO/Inquisitor)", default=str(max_loops))))
         inquisitor_on = typer.confirm("Enable Inquisitor adversarial hard-probe generator during DPO loops?", default=inquisitor_on)
         router_on = typer.confirm("Train optional ONNX INT8 complexity router on the winning student?", default=router_on)
 
@@ -515,23 +528,15 @@ def init(
             mode=mode,  # type: ignore[arg-type]
             goal_description=goal_desc,
             train_path=train_path,
-            context_path=context_path,
             reference_knowledge_path=reference_knowledge_path,
             reference_knowledge_note=reference_knowledge_note,
-            few_shot_pairs=few_shot_pairs,
-            augment_with_teacher=augment_with_teacher,
             has_per_sample_system=has_per_sample_system,
-            num_synthetic_train=num_syn_train,
-            num_synthetic_eval=num_syn_eval,
             prompt_field=prompt_field,
             answer_field=answer_field,
-            diversity_memory=diversity_memory,
             balanced_quotas=balanced_quotas,
             idf_reference_retrieval=idf_reference_retrieval,
             reference_categories=reference_categories,
-            self_repair_retries=self_repair_retries,
             minify_json_blocks=minify_json_blocks,
-            multiturn_ratio=multiturn_ratio,
             verify_eval_with_judge=verify_eval_with_judge,
         ),
         validation=ValidationConfig(
@@ -556,27 +561,13 @@ def init(
             max_p95_latency_ms=None,
             max_params_b=max_params,
             max_loops_per_model=max_loops,
+            min_marginal_gain_pct=min_gain,
+            patience=patience,
             search_strategy=strategy,  # type: ignore[arg-type]
         ),
         router=RouterConfig(enabled=router_on),
         task_plugin=task_plugin,
     )
-
-    if preview and mode == "goal_description":
-        console.print("\n[yellow]Generating 3 preview examples from teacher for your review...[/yellow]")
-        try:
-            with LLMClient(cfg.teacher) as client:
-                task = load_task_spec(cfg)
-                examples = preview_goal_examples(cfg, task, lambda m: client.chat(m).text, count=3)
-            for idx, ex in enumerate(examples, 1):
-                console.print(f"\n[bold]Example #{idx}[/bold] ({ex.category})")
-                console.print(f"  [cyan]Prompt:[/cyan] {ex.prompt}")
-                console.print(f"  [green]Answer:[/green] {ex.answer}")
-        except Exception as exc:
-            console.print(
-                f"[yellow]Could not connect to teacher for preview ({exc}). "
-                "Your config will still be saved — start Ollama or run via Slurm.[/yellow]"
-            )
 
     saved = cfg.save(out)
     ordered = order_students_by_size(cfg.students, max_params_b=cfg.targets.max_params_b)
@@ -637,18 +628,14 @@ def doctor(
         " -> ".join(f"{m.key}({m.params_b}B)" for m in ordered) if ordered else "No students <= max_params_b",
     )
 
-    if cfg.data.mode == "goal_description":
-        _row("Goal description", bool(cfg.data.goal_description.strip()), cfg.data.goal_description[:60] or "empty")
-    elif cfg.data.mode == "domain_knowledge":
-        ctx_ok = bool(cfg.data.context_path and Path(os.path.expandvars(cfg.data.context_path)).expanduser().exists())
-        _row("Domain knowledge", ctx_ok, str(cfg.data.context_path or "missing"))
-    elif cfg.data.mode == "few_shot_examples":
-        fs_ok = bool(cfg.data.few_shot_pairs) or bool(cfg.data.train_path and Path(os.path.expandvars(cfg.data.train_path)).expanduser().exists())
-        detail = f"{len(cfg.data.few_shot_pairs)} inline seed(s)" if cfg.data.few_shot_pairs else str(cfg.data.train_path or "missing")
-        _row("Few-shot seeds", fs_ok, detail)
+    if cfg.data.train_path:
+        raw_ds = Path(os.path.expandvars(cfg.data.train_path)).expanduser()
+        resolved_ds, manifest = resolve_dataset_input(raw_ds)
+        ds_ok = resolved_ds.exists()
+        detail = f"{resolved_ds}" + (" (manifest detected)" if manifest else "")
+        _row("Dataset path", ds_ok, detail)
     else:
-        ds_ok = bool(cfg.data.train_path and Path(os.path.expandvars(cfg.data.train_path)).expanduser().exists())
-        _row("Dataset path", ds_ok, str(cfg.data.train_path or "missing"))
+        _row("Dataset path", False, "missing data.train_path")
 
     if cfg.data.reference_knowledge_path:
         rk_ok = Path(os.path.expandvars(cfg.data.reference_knowledge_path)).expanduser().exists()
@@ -806,40 +793,6 @@ def report(
     out_md = summary_json.with_name("REPORT.md")
     out_md.write_text(render_research_report_md(summary), encoding="utf-8")
     console.print(f"[green]Updated {out_md}[/green]")
-
-
-@app.command("gen-shard")
-def gen_shard(
-    config_path: Path = typer.Argument(..., help="Path to experiment.yaml or experiment.json"),
-    shard_id: int = typer.Option(..., "--shard-id", help="0-indexed shard ID"),
-    num_shards: int = typer.Option(..., "--num-shards", help="Total number of parallel shards"),
-) -> None:
-    """Generate one teacher-distillation shard for parallel multi-GPU runs."""
-    cfg = ExperimentConfig.load(config_path)
-    task = load_task_spec(cfg)
-    with LLMClient(cfg.teacher) as client:
-        out_path = generate_dataset_shard(
-            cfg,
-            task,
-            teacher_fn=lambda msgs: client.chat(msgs).text,
-            shard_id=shard_id,
-            num_shards=num_shards,
-        )
-    console.print(f"[green]Wrote shard {shard_id}/{num_shards} -> {out_path}[/green]")
-
-
-@app.command("merge-shards")
-def merge_shards(
-    config_path: Path = typer.Argument(..., help="Path to experiment.yaml or experiment.json"),
-) -> None:
-    """Merge parallel teacher shards into deduplicated, leakage-audited train/eval files."""
-    cfg = ExperimentConfig.load(config_path)
-    task = load_task_spec(cfg)
-    bundle = merge_dataset_shards(cfg, task)
-    console.print(
-        f"[green]Merged shards -> {bundle.train_count} train / {bundle.eval_count} frozen eval "
-        f"(leakage passed={bundle.leakage.passed}, sha256={bundle.dataset_sha256})[/green]"
-    )
 
 
 def precache_hf_models(model_ids: list[str], hf_home: Path | None = None) -> None:
@@ -1022,32 +975,22 @@ def slurm_gen(
     time_limit: str = typer.Option("04:00:00", help="Slurm walltime limit"),
     mem: str = typer.Option("64G", help="Memory request"),
     cpus: int = typer.Option(8, "--cpus", help="CPUs per task"),
-    shards: int = typer.Option(1, "--shards", help="Number of parallel GPU shards for teacher generation (1 = single-GPU)"),
-    start_ollama: bool = typer.Option(True, "--start-ollama/--no-start-ollama", help="Auto-start isolated ollama serve inside each Slurm job"),
+    start_ollama: bool = typer.Option(True, "--start-ollama/--no-start-ollama", help="Auto-start isolated ollama serve inside the Slurm job"),
     ollama_models_dir: Optional[Path] = typer.Option(None, "--ollama-models-dir", help="Custom OLLAMA_MODELS directory for the Slurm job"),
     hf_home_dir: Optional[Path] = typer.Option(None, "--hf-home-dir", help="Custom HF_HOME cache directory for the Slurm job"),
 ) -> None:
-    """Generate a Slurm sbatch script for single-GPU or multi-shard parallel runs."""
+    """Generate a Slurm sbatch script for GPU fine-tuning & model right-sizing."""
     mem = mem.strip().upper()
     if mem.isdigit():
         mem = f"{mem}G"
     teacher_model = "gemma4:31b"
     judge_pull_line = ""
-    shard_mem = mem
     if config_path.exists():
         try:
-            from rightsize_llm.models.resources import estimate_slurm_resources, parse_mem_gb
-
             loaded_cfg = ExperimentConfig.load(config_path)
             teacher_model = loaded_cfg.teacher.model
             if loaded_cfg.judge and loaded_cfg.judge.provider == "ollama" and loaded_cfg.judge.model != teacher_model:
                 judge_pull_line = f'\n"$OLLAMA_BIN" list | grep -q "{loaded_cfg.judge.model}" || "$OLLAMA_BIN" pull "{loaded_cfg.judge.model}"'
-            est_res = estimate_slurm_resources(loaded_cfg, shards=max(1, shards))
-            mem_gb_val = parse_mem_gb(mem)
-            if mem_gb_val is not None:
-                shard_mem = f"{min(int(mem_gb_val), est_res.shard_ram_gb)}G"
-            else:
-                shard_mem = f"{est_res.shard_ram_gb}G"
         except Exception:
             pass
 
@@ -1090,66 +1033,6 @@ until curl -sf "http://127.0.0.1:${{OLLAMA_PORT}}/api/tags" >/dev/null; do sleep
         f"#SBATCH --gres=gpu:{gpu}{constraint_line}"
     )
 
-    if shards > 1:
-        shard_script = out.with_name(f"{out.stem}_shards{out.suffix}")
-        shard_body = f"""#!/usr/bin/env bash
-#SBATCH --job-name=rightsize-shard
-#SBATCH --array=0-{shards - 1}
-{gpu_header}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={shard_mem}
-#SBATCH --time={time_limit}
-#SBATCH --output=slurm-rightsize-shard-%A_%a.out
-
-set -euo pipefail
-
-export OLLAMA_NUM_PARALLEL=4
-export OLLAMA_MAX_LOADED_MODELS=1
-export OLLAMA_KEEP_ALIVE=2m
-export OLLAMA_FLASH_ATTENTION=1
-export OLLAMA_KV_CACHE_TYPE=q8_0
-export OLLAMA_CONTEXT_LENGTH=8192
-{ollama_boot}
-if [ -f ".venv/bin/activate" ]; then
-    source .venv/bin/activate
-fi
-
-rightsize gen-shard "{config_path}" --shard-id "$SLURM_ARRAY_TASK_ID" --num-shards {shards}
-"""
-        shard_script.write_text(shard_body, encoding="utf-8")
-        run_body = f"""#!/usr/bin/env bash
-#SBATCH --job-name=rightsize-run
-{gpu_header}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={mem}
-#SBATCH --time={time_limit}
-#SBATCH --output=slurm-rightsize-%j.out
-
-set -euo pipefail
-
-export OLLAMA_NUM_PARALLEL=4
-export OLLAMA_MAX_LOADED_MODELS=1
-export OLLAMA_KEEP_ALIVE=2m
-export OLLAMA_FLASH_ATTENTION=1
-export OLLAMA_KV_CACHE_TYPE=q8_0
-export OLLAMA_CONTEXT_LENGTH=8192
-{ollama_boot}
-if [ -f ".venv/bin/activate" ]; then
-    source .venv/bin/activate
-fi
-
-rightsize merge-shards "{config_path}"
-rightsize run "{config_path}" --resume
-"""
-        out.write_text(run_body, encoding="utf-8")
-        console.print(f"[green]Generated {shards}-shard array script -> {shard_script}[/green]")
-        console.print(f"[green]Generated merge + sizing script -> {out}[/green]")
-        console.print(
-            f"Submit with:\n  SHARD_JOB=$(sbatch --parsable {shard_script})\n"
-            f"  sbatch --dependency=afterok:$SHARD_JOB {out}"
-        )
-        return
-
     script = f"""#!/usr/bin/env bash
 #SBATCH --job-name=rightsize-run
 {gpu_header}
@@ -1176,98 +1059,6 @@ rightsize run "{config_path}" --resume
     out.write_text(script, encoding="utf-8")
     console.print(f"[green]Generated Slurm script -> {out}[/green]")
     console.print(f"Submit with:\n  [bold]sbatch {out}[/bold]")
-
-
-@app.command("dataset-preview")
-def dataset_preview(
-    spec_path: Path = typer.Argument(..., help="Path to dataset_spec.json created in Step 4"),
-    out: Path = typer.Option(Path("dataset_preview.json"), "--out", "-o", help="Output JSON path for preview results"),
-    count: int = typer.Option(10, "--count", "-n", help="Number of preview examples to generate/check"),
-    timeout_sec: float = typer.Option(300.0, "--timeout", help="Per-request HTTP timeout in seconds (allows cold-loading large models)"),
-) -> None:
-    """Run a teacher batch preview (default 10 examples) to validate/confirm dataset format."""
-    from rightsize_llm.data.dataset_validator import run_dataset_preview
-
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    ep = EndpointConfig(
-        provider=spec.get("teacher_provider", "ollama"),
-        base_url=spec.get("teacher_url", "http://127.0.0.1:11434/v1"),
-        model=spec.get("teacher_model", "gemma4:31b"),
-        timeout_sec=timeout_sec,
-    )
-    console.print(f"[yellow]Running {count}-example dataset preview with teacher '{ep.model}'...[/yellow]")
-    with LLMClient(ep) as client:
-        result = run_dataset_preview(spec, lambda msgs: client.chat(msgs).text, count=count)
-
-    out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    if result.get("ok"):
-        console.print(f"[bold green]Preview complete -> {out}[/bold green]")
-        for note in result.get("notes") or []:
-            console.print(f"  [dim]{note}[/dim]")
-        for idx, s in enumerate(result.get("samples") or [], 1):
-            console.print(f"\n[bold cyan]Sample #{idx}[/bold cyan] [dim]({s.get('category', 'general')})[/dim]")
-            console.print(f"  [cyan]Prompt:[/cyan]   {s.get('prompt', '')[:300]}")
-            console.print(f"  [green]Response:[/green] {s.get('response', '')[:300]}")
-    else:
-        console.print(f"[red]Preview failed:[/red] {'; '.join(result.get('errors') or ['unknown error'])}")
-        raise typer.Exit(code=1)
-
-
-def slurm_gen_preview(
-    spec_path: Path,
-    preview_out: Path = Path("dataset_preview.json"),
-    out: Path = Path("preview_dataset.sbatch"),
-    gpu: str = "<YOUR_GPU>:1",
-    time_limit: str = "00:30:00",
-    mem: str = "48G",
-    count: int = 10,
-    ollama_models_dir: Optional[Path] = None,
-) -> Path:
-    """Generate an editable Slurm GPU template script to run a 10-example teacher dataset preview."""
-    mem = mem.strip().upper()
-    if mem.isdigit():
-        mem = f"{mem}G"
-    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
-    teacher_model = spec.get("teacher_model", "gemma4:31b")
-    eff_om = str(ollama_models_dir) if ollama_models_dir else os.environ.get("OLLAMA_MODELS", "")
-    cache_line = f'export OLLAMA_MODELS="{eff_om}"\nmkdir -p "$OLLAMA_MODELS"' if eff_om else ""
-    script = f"""#!/usr/bin/env bash
-# Editable Slurm template — check your cluster's GPU names with: sinfo -o "%P %G %f" | sort -u
-#   Option A — specific GPU:   #SBATCH --gres=gpu:l40s:1
-#   Option B — any from list:  #SBATCH --gres=gpu:1  +  #SBATCH --constraint="l40s|a100|h100"
-#SBATCH --job-name=rightsize-preview
-#SBATCH --gres=gpu:{gpu}
-#SBATCH --cpus-per-task=4
-#SBATCH --mem={mem}
-#SBATCH --time={time_limit}
-#SBATCH --output=slurm-rightsize-preview-%j.out
-
-set -euo pipefail
-
-export OLLAMA_NUM_PARALLEL=2
-export OLLAMA_MAX_LOADED_MODELS=1
-export OLLAMA_KEEP_ALIVE=2m
-export OLLAMA_FLASH_ATTENTION=1
-export OLLAMA_KV_CACHE_TYPE=q8_0
-export OLLAMA_CONTEXT_LENGTH=8192
-{cache_line}
-OLLAMA_PORT=$((12000 + (${{SLURM_JOB_ID:-1}} % 10000)))
-export OLLAMA_HOST="127.0.0.1:${{OLLAMA_PORT}}"
-export OLLAMA_BIN="$(command -v ollama || ([ -x "${{SCRATCH:-$HOME/scratch}}/ollama/bin/ollama" ] && echo "${{SCRATCH:-$HOME/scratch}}/ollama/bin/ollama") || ([ -x "$HOME/.local/ollama/bin/ollama" ] && echo "$HOME/.local/ollama/bin/ollama") || echo "$HOME/bin/ollama")"
-"$OLLAMA_BIN" serve > "ollama_preview_${{SLURM_JOB_ID:-local}}.log" 2>&1 &
-OLLAMA_PID=$!
-trap "kill $OLLAMA_PID 2>/dev/null || true" EXIT
-until curl -sf "http://127.0.0.1:${{OLLAMA_PORT}}/api/tags" >/dev/null; do sleep 3; done
-"$OLLAMA_BIN" list | grep -q "{teacher_model}" || "$OLLAMA_BIN" pull "{teacher_model}"
-
-if [ -f ".venv/bin/activate" ]; then
-    source .venv/bin/activate
-fi
-
-rightsize dataset-preview "{spec_path}" --out "{preview_out}" --count {count}
-"""
-    out.write_text(script, encoding="utf-8")
-    return out
 
 
 if __name__ == "__main__":

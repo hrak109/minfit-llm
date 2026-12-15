@@ -13,11 +13,13 @@ from rightsize_llm.config import EndpointConfig
 
 _THINK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _THOUGHT_RE = re.compile(r"<\|thought\|>[\s\S]*?<\|/thought\|>", re.IGNORECASE)
+_CHANNEL_THOUGHT_RE = re.compile(r"<\|channel>thought[\s\S]*?<channel\|>", re.IGNORECASE)
 
 
 def strip_thoughts(text: str) -> str:
     """Remove reasoning/thinking tags from model replies."""
-    cleaned = _THINK_RE.sub("", text or "")
+    cleaned = _CHANNEL_THOUGHT_RE.sub("", text or "")
+    cleaned = _THINK_RE.sub("", cleaned)
     cleaned = _THOUGHT_RE.sub("", cleaned)
     return cleaned.strip()
 
