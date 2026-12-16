@@ -13,7 +13,15 @@
 
 ---
 
-Give **`rightsize-llm`** a teacher model, an optional verified reference knowledge file, a candidate student ladder (`0.5B–72B`), and your SLA constraints (`min_accuracy_pct`, `max_p95_latency_ms`, `max_params_b`). Inspired by **Dr. Alexander Wong et al.'s Generative Synthesis** framework (generator–inquisitor synthesis under operational constraints), it automatically distills, validates, refines via on-policy DPO, and discovers the **smallest student model** that clears your bar — outputting quantized GGUF weights, a reproducible leakage-audited report, and an optional `<10ms` CPU ONNX router.
+> **"Small open-weight models are too small for my specialized needs." — *Are they?***
+>
+> Have you been disappointed by model performance on your specialized domain prompts and strict output requirements, only to feel forced into heavier models and expensive cloud APIs?
+>
+> **`rightsize-llm`** takes your specialized task, optional verified reference databases, and hard SLA constraints (`min_accuracy_pct`, `max_p95_latency_ms`, `max_params_b`), and automatically discovers the **smallest, fastest fine-tuned open-weight model** that actually clears your bar — with leakage-audited validation, statistical benchmarks, and iterative **QLoRA SFT + Inquisitor DPO** refinement loops.
+>
+> **Downsize *and* outperform:** You don't just distill down from larger models. By feeding your own custom reference databases and domain knowledge to the teacher during synthesis and alignment, **your compact fine-tuned model can beat larger ungrounded models** — with **zero runtime RAG latency**, quantized GGUF weights, and an optional CPU ONNX complexity router.
+
+*(Inspired by Dr. Alexander Wong et al.'s Generative Synthesis framework — generator–inquisitor synthesis under operational constraints.)*
 
 ### Why `rightsize-llm`?
 
@@ -27,20 +35,37 @@ Give **`rightsize-llm`** a teacher model, an optional verified reference knowled
 
 ---
 
+## Benchmark: Grounded Calories & Workouts Estimation
+
+Evaluated on a **229-prompt** bilingual (English & Korean) held-out benchmark covering grounded food calorie/macro estimation, workout MET calorie estimation, strict JSON schema output, and multi-role tone adherence (`0.0%` train/eval leakage; `Q4_K_M` quantization on NVIDIA L40S):
+
+| Model | Params | Quant (Size) | Pass Rate (95% CI) | Gate-1 Schema % | Throughput | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Gemma-4 31B`** *(Teacher)* | 31B | — | `[TBD]` | `[TBD]` | `[TBD]` | Reference teacher (`gemma4:31b`) |
+| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **89.96%** `[86.03–93.45%]` | **96.07%** | **65.9 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
+| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **87.34%** `[82.96–91.27%]` | **93.89%** | **88.5 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
+| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **50.22%** `[43.23–56.77%]` | **81.22%** | **229.2 tok/s** | Loop 0 SFT (`early_escalate_too_far`) |
+
+> [!NOTE]
+> Teacher (`Gemma-4 31B`) standalone baseline metrics are marked `[TBD]` and will be updated once the ungrounded/grounded teacher eval pass is recorded on the same 229-prompt benchmark.
+
+---
+
 ## Table of Contents
 
-1. [Architecture & Pipeline Flow](#architecture--pipeline-flow)
-2. [Grounded Inquisitor & DPO Alignment](#grounded-inquisitor--dpo-alignment)
-3. [Installation & Hardware Support](#installation--hardware-support)
-4. [Quickstart: Interactive TUI or CLI](#quickstart-interactive-tui-or-cli)
-5. [Dataset Input Formats & Validation](#dataset-input-formats--validation)
-6. [Two-Gate Verification & Custom `TaskSpec`](#two-gate-verification--custom-taskspec)
-7. [Slurm HPC & Multi-GPU Setup](#slurm-hpc--multi-gpu-setup)
-8. [Optional ONNX INT8 Complexity Router](#optional-onnx-int8-complexity-router)
-9. [Reports & Statistical Rigor](#reports--statistical-rigor)
-10. [Warnings, Limitations & Best Practices](#warnings-limitations--best-practices)
-11. [Inspiration & References](#inspiration--references)
-12. [License](#license)
+1. [Benchmark: Grounded Calories & Workouts Estimation](#benchmark-grounded-calories--workouts-estimation)
+2. [Architecture & Pipeline Flow](#architecture--pipeline-flow)
+3. [Grounded Inquisitor & DPO Alignment](#grounded-inquisitor--dpo-alignment)
+4. [Installation & Hardware Support](#installation--hardware-support)
+5. [Quickstart: Interactive TUI or CLI](#quickstart-interactive-tui-or-cli)
+6. [Dataset Input Formats & Validation](#dataset-input-formats--validation)
+7. [Two-Gate Verification & Custom `TaskSpec`](#two-gate-verification--custom-taskspec)
+8. [Slurm HPC & Multi-GPU Setup](#slurm-hpc--multi-gpu-setup)
+9. [Optional ONNX INT8 Complexity Router](#optional-onnx-int8-complexity-router)
+10. [Reports & Statistical Rigor](#reports--statistical-rigor)
+11. [Warnings, Limitations & Best Practices](#warnings-limitations--best-practices)
+12. [Inspiration & References](#inspiration--references)
+13. [License](#license)
 
 ---
 
@@ -66,7 +91,7 @@ flowchart LR
    - **Loop 0 (Response-Only QLoRA SFT):** Trains a 4-bit QLoRA adapter (`train_final_turn_only: true` by default so prior assistant turns never leak into loss), exports quantized GGUF (`Q4_K_M`, etc.), and evaluates on the frozen eval set.
    - **Early Escalation:** If Loop 0 lands catastrophically below target (`< min_accuracy_pct - early_escalate_gap_pct`), skips DPO rounds and immediately promotes to the next larger student.
    - **Loops 1..N (Inquisitor + On-Policy DPO Refinement):** Uses the Inquisitor teacher probe synthesizer (optionally grounded in `reference_knowledge_path`) plus real Gate-1/Gate-2 student failures to mine on-policy DPO preference pairs, aligns from `best_adapter` (automatically rolling back if a prior DPO loop regressed), re-exports, and re-evaluates.
-   - **Configurable Stopping Criteria:** Stops immediately once accuracy, speed (`min_tokens_per_sec`), and size targets are met, or advances to the next candidate when `max_loops_per_model` (default `5`) is reached or marginal gain stays below `min_marginal_gain_pct` (default `1.0%`) for `patience` (default `2`) consecutive loops.
+   - **Configurable Stopping Criteria:** Stops immediately once accuracy, speed (`min_tokens_per_sec`), and size targets are met, or advances to the next candidate when `max_loops_per_model` (default `3`) is reached or marginal gain stays below `min_marginal_gain_pct` (default `1.0%`) for `patience` (default `2`) consecutive loops.
 4. **Optional ONNX INT8 Router:** When `router.enabled: true`, probes the winning student, trains a calibrated `<10ms` CPU classifier predicting `P(local_pass | prompt)`, and exports `router_int8.onnx` + `calibration.json`.
 
 ---
