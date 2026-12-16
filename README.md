@@ -39,15 +39,16 @@
 
 Evaluated on a **225-prompt** bilingual (English & Korean) held-out benchmark covering grounded food calorie/macro estimation, workout MET calorie estimation, strict JSON schema output, and multi-role tone adherence (`0.0%` train/eval leakage; `Q4_K_M` quantization on NVIDIA L40S; SLA: `>= 90.0%` accuracy, `>= 30.0 tok/s`):
 
-| Model | Params | Quant (Size) | Pass Rate (95% CI) | Gate-1 Schema % | Gate-2 Semantic % | Throughput | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Gemma-4 31B`** *(Base Teacher)* | 31B | `Q4_K_M` (~20 GB) | **31.56%** `[25.78–37.78%]` | **35.11%** | **31.56%** | **38.9 tok/s** | Ungrounded `gemma4:31b` on compact runtime prompt |
-| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | Loop 1 (SFT + Inquisitor DPO — **`SLA_MET`**) |
-| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
-| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | Loop 0 SFT (`early_escalate_too_far`) |
+| Model | Params | Quant (Size) | Avg Input Tokens | Pass Rate (95% CI) | Gate-1 Schema % | Gate-2 Semantic % | Throughput | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Gemma-4 31B`** *(Grounded Teacher)* | 31B | `Q4_K_M` (~20 GB) | 533.4 | **88.89%** `[84.89–92.89%]` | **97.33%** | **88.89%** | **35.6 tok/s** | Full teacher prompt + Reference DB |
+| **`Gemma-4 31B`** *(Compact Zero-Shot)* | 31B | `Q4_K_M` (~20 GB) | 154.9 | **31.56%** `[25.78–37.78%]` | **35.11%** | **31.56%** | **38.9 tok/s** | Base `gemma4:31b` on compact runtime prompt |
+| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **154.9 (-71.0%)** | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | Loop 1 (SFT + Inquisitor DPO — **`SLA_MET`**) |
+| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **154.9 (-71.0%)** | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
+| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **154.9 (-71.0%)** | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | Loop 0 SFT (`early_escalate_too_far`) |
 
 > [!NOTE]
-> Even the un-finetuned 31B teacher scores only `31.56%` (`35.11%` Gate-1 schema compliance) on the compact runtime prompt without teacher-only reference grounding and QLoRA/DPO distillation — whereas fine-tuned **4.5B `Gemma-4 E4B`** reaches **`90.22%`** (`+58.66` pts) at **`1.65×`** higher throughput (`64.0` vs `38.9 tok/s`).
+> **Context Distillation & Outperformance:** The grounded 31B teacher requires full detailed instructions + retrieved reference rows (**533.4** avg input tokens) to reach `88.89%`. Through teacher-only reference grounding + QLoRA SFT + Inquisitor DPO, **4.5B `Gemma-4 E4B`** uses **71.0% fewer input tokens** (**154.9** avg tokens, zero runtime RAG), runs **1.80× faster** (`64.0` vs `35.6 tok/s`), and outperforms the grounded 31B teacher (**`90.22%`** vs **`88.89%`**).
 
 ---
 
