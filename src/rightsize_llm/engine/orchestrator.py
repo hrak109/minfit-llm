@@ -577,6 +577,8 @@ class AdaptiveSizingEngine:
             last_prev = prior_for_model[-1]
             if last_prev.decision == "SLA_MET":
                 tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
+                if hasattr(self.backend, "ensure_tag"):
+                    self.backend.ensure_tag(tag, self.run_dir / "models" / spec.key / f"loop_{best_prev.loop}" / "gguf")
                 self.progress(f"[RESUME] {spec.key} already met SLA at loop {best_prev.loop} ({best_prev.pass_rate_pct}%).")
                 return True, best_prev, tag
             if last_prev.decision in {"early_escalate_too_far", "marginal_stop", "max_loops_reached"} or last_prev.decision.startswith("pruned:"):
