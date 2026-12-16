@@ -37,17 +37,17 @@
 
 ## Benchmark: Grounded Calories & Workouts Estimation
 
-Evaluated on a **229-prompt** bilingual (English & Korean) held-out benchmark covering grounded food calorie/macro estimation, workout MET calorie estimation, strict JSON schema output, and multi-role tone adherence (`0.0%` train/eval leakage; `Q4_K_M` quantization on NVIDIA L40S):
+Evaluated on a **225-prompt** bilingual (English & Korean) held-out benchmark covering grounded food calorie/macro estimation, workout MET calorie estimation, strict JSON schema output, and multi-role tone adherence (`0.0%` train/eval leakage; `Q4_K_M` quantization on NVIDIA L40S; SLA: `>= 90.0%` accuracy, `>= 30.0 tok/s`):
 
 | Model | Params | Quant (Size) | Pass Rate (95% CI) | Gate-1 Schema % | Throughput | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`Gemma-4 31B`** *(Teacher)* | 31B | — | `[TBD]` | `[TBD]` | `[TBD]` | Reference teacher (`gemma4:31b`) |
-| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **89.96%** `[86.03–93.45%]` | **96.07%** | **65.9 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
-| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **87.34%** `[82.96–91.27%]` | **93.89%** | **88.5 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
-| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **50.22%** `[43.23–56.77%]` | **81.22%** | **229.2 tok/s** | Loop 0 SFT (`early_escalate_too_far`) |
+| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **90.22%** `[86.22–94.22%]` | **96.44%** | **64.0 tok/s** | Loop 1 (SFT + Inquisitor DPO — **`SLA_MET`**) |
+| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **84.44%** `[79.56–88.89%]` | **92.00%** | **87.7 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
+| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **42.67%** `[36.44–48.89%]` | **69.78%** | **242.1 tok/s** | Loop 0 SFT (`early_escalate_too_far`) |
 
 > [!NOTE]
-> Teacher (`Gemma-4 31B`) standalone baseline metrics are marked `[TBD]` and will be updated once the ungrounded/grounded teacher eval pass is recorded on the same 229-prompt benchmark.
+> Teacher (`Gemma-4 31B`) standalone baseline metrics are marked `[TBD]` and will be updated once the ungrounded/grounded teacher eval pass is recorded on the same 225-prompt benchmark.
 
 ---
 
