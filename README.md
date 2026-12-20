@@ -23,6 +23,13 @@
 
 *(Inspired by Dr. Alexander Wong et al.'s Generative Synthesis framework — generator–inquisitor synthesis under operational constraints.)*
 
+### Headline Results
+
+- **`90.22%` vs. `88.89%`** — Fine-tuned **4.5B `Gemma-4 E4B` (`4.97 GB` `Q4_K_M`)** matches/exceeds the **grounded 31B teacher** (`+1.33` pts; McNemar `p = 0.766` parity) and outperforms the **compact zero-shot 31B baseline** by **`+58.66` pts** (`31.56%`, McNemar `p < 1e-30`) on a leakage-audited 225-prompt bilingual benchmark.
+- **`-71.0%` Input Prompt Tokens** — Context distillation compresses average prompts from **`533.4` → `154.9` tokens/request** with **zero runtime RAG**.
+- **`6.9×` Smaller & `1.80×` Faster** — `4.5B` (`4.97 GB`, **`64.0 tok/s`**, `P95 6.76 s`) vs. `31B` (`~20 GB`, `35.6 tok/s`, `P95 11.99 s`).
+- **`5.33 ms` P95 Calibrated ONNX INT8 CPU Router (`129.5 MB`)** — Temperature-scaled multilingual DistilBERT (`T*=1.1`, ECE `0.0374 → 0.0290`) handles **`43.8%`** of traffic on-device at **`99.17%`** estimated end-to-end quality (`tau*=0.96`).
+
 ### Why `rightsize-llm`?
 
 | Capability | What It Does |
@@ -35,38 +42,97 @@
 
 ---
 
-## Benchmark: Grounded Calories & Workouts Estimation
+## Empirical Benchmarks
 
-Evaluated on a **225-prompt** bilingual (English & Korean) held-out benchmark covering grounded food calorie/macro estimation, workout MET calorie estimation, strict JSON schema output, and multi-role tone adherence (`0.0%` train/eval leakage; `Q4_K_M` quantization on NVIDIA L40S; SLA: `>= 90.0%` accuracy, `>= 30.0 tok/s`):
+Evaluated on a **225-prompt** bilingual (English `N=112` & Korean `N=113`; single-turn `N=199`, multi-turn `N=26`) held-out benchmark covering grounded calorie/macro estimation, workout MET estimation, strict JSON schema adherence, and 7-tone multi-role persona following (`1,266` train / `225` frozen eval, `0.0%` exact & fuzzy overlap, SHA-256 `cc7517fa3b045001`, `Q4_K_M` on NVIDIA L40S; SLA: `>= 90.0%` accuracy, `>= 30.0 tok/s`):
 
-| Model | Params | Quant (Size) | Avg Input Tokens | Pass Rate (95% CI) | Gate-1 Schema % | Gate-2 Semantic % | Throughput | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Gemma-4 31B`** *(Grounded Teacher)* | 31B | `Q4_K_M` (~20 GB) | 533.4 | **88.89%** `[84.89–92.89%]` | **97.33%** | **88.89%** | **35.6 tok/s** | Full teacher prompt + Reference DB |
-| **`Gemma-4 31B`** *(Compact Zero-Shot)* | 31B | `Q4_K_M` (~20 GB) | 154.9 | **31.56%** `[25.78–37.78%]` | **35.11%** | **31.56%** | **38.9 tok/s** | Base `gemma4:31b` on compact runtime prompt |
-| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **154.9 (-71.0%)** | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | Loop 1 (SFT + Inquisitor DPO — **`SLA_MET`**) |
-| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **154.9 (-71.0%)** | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | Loop 2 (SFT + 2× Inquisitor DPO) |
-| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **154.9 (-71.0%)** | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | Loop 0 SFT (`early_escalate_too_far`) |
+| Model | Params | Quant (Size) | Avg Input Tokens | Pass Rate (95% CI) | Gate-1 Schema % | Gate-2 Semantic % | Throughput | P95 Latency | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Gemma-4 31B`** *(Grounded Teacher)* | 31B | `Q4_K_M` (~20 GB) | 533.4 | **88.89%** `[84.89–92.89%]` | **97.33%** | **88.89%** | **35.6 tok/s** | 11.99 s | Full teacher prompt + Reference DB |
+| **`Gemma-4 31B`** *(Compact Zero-Shot)* | 31B | `Q4_K_M` (~20 GB) | 154.9 | **31.56%** `[25.78–37.78%]` | **35.11%** | **31.56%** | **38.9 tok/s** | 11.31 s | Base `gemma4:31b` on compact runtime prompt |
+| **`Gemma-4 E4B`** *(Fine-Tuned)* | 4.5B | `Q4_K_M` (4.97 GB) | **154.9 (-71.0%)** | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | **6.76 s** | Loop 1 (SFT + Inquisitor DPO — **`SLA_MET`**) |
+| **`Gemma-4 E2B`** *(Fine-Tuned)* | 2.3B | `Q4_K_M` (3.19 GB) | **154.9 (-71.0%)** | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | **4.78 s** | Loop 2 (SFT + 2× Inquisitor DPO) |
+| **`Llama-3.2 1B`** *(Fine-Tuned)* | 1.2B | `Q4_K_M` (0.75 GB) | **154.9 (-71.0%)** | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | **1.86 s** | Loop 0 SFT (`early_escalate_too_far`) |
 
 > [!NOTE]
-> **Context Distillation & Outperformance:** The grounded 31B teacher requires full detailed instructions + retrieved reference rows (**533.4** avg input tokens) to reach `88.89%`. Through teacher-only reference grounding + QLoRA SFT + Inquisitor DPO, **4.5B `Gemma-4 E4B`** uses **71.0% fewer input tokens** (**154.9** avg tokens, zero runtime RAG), runs **1.80× faster** (`64.0` vs `35.6 tok/s`), and outperforms the grounded 31B teacher (**`90.22%`** vs **`88.89%`**).
+> **Paired McNemar Significance (`N=225`):**
+> - `Gemma-4 E4B` vs. **Compact 31B Zero-Shot**: **138 improved / 6 regressed** (`p < 1e-30`, highly significant).
+> - `Gemma-4 E4B` vs. **Grounded 31B Teacher**: **24 improved / 21 regressed** (`p = 0.766` — statistical parity at **`6.9×` fewer params**, **`1.80×` throughput**, and **`71.0%` fewer input tokens**). Note that `31B` missed 3/3 JSON travel rows due to single-quoted JSON syntax errors; the distilled student learned strict double-quoted JSON output (`100%` on travel).
+
+### 1. Adaptive Sizing Trajectory & Automatic DPO Rollback
+
+| Model | Loop (Type) | Pass Rate (95% CI) | Gate-1 % | Speed | Δ vs Best (McNemar `p`) | Decision |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `llama3.2-1b` | 0 (SFT) | 42.67% `[36.44–48.89%]` | 69.78% | 242.1 tok/s | — | `early_escalate_too_far` |
+| `gemma4-e2b` | 0 (SFT) | 83.56% `[78.67–88.01%]` | 91.11% | 88.4 tok/s | — | `continue` |
+| `gemma4-e2b` | 1 (DPO+Inq: 80p / 8inq) | 80.89% `[75.56–85.78%]` | 90.22% | 89.5 tok/s | -2.67% (`p=0.1796`) | `marginal_continue` *(rolled back)* |
+| `gemma4-e2b` | 2 (DPO+Inq: 74p / 9inq) | 84.44% `[79.56–88.89%]` | 92.00% | 87.7 tok/s | +0.88% (`p=0.7905`) | `marginal_stop` |
+| `gemma4-e4b` | 0 (SFT) | 88.89% `[84.44–93.33%]` | 96.00% | 67.6 tok/s | — | `continue` |
+| **`gemma4-e4b`** | **1 (DPO+Inq: 51p / 10inq)** | **90.22% `[86.22–94.22%]`** | **96.44%** | **64.0 tok/s** | **+1.33% (`p=0.5488`)** | **`SLA_MET`** |
+
+- **Early escalation saves GPU hours:** `llama3.2-1b` landed `> 25` pts below target at Loop 0 and immediately promoted without wasting DPO cycles.
+- **`best_adapter` rollback recovers from DPO regression:** `gemma4-e2b` Loop 1 dipped `-2.67%`; Loop 2 automatically branched off Loop 0's `best_adapter` (with a rotated mining window) and recovered to **`84.44%`** (**14 improved / 6 regressed** vs. Loop 1, `p=0.1153`).
+- **Targeted Inquisitor+DPO lift on `gemma4-e4b`:** `+1.33%` overall (`7` improved / `4` regressed), concentrated on the hardest slices: hardest persona tone **`68.8% → 78.1%` (`+9.3` pts)**, long-form guidance **`78.3% → 87.0%` (`+8.7` pts)**, and structured credential queries **`78.6% → 85.7%` (`+7.1` pts)**.
+
+### 2. Cross-Lingual & Multi-Turn Breakdown (`N=225`)
+
+| Slice | N | Grounded 31B | Compact 31B | `Gemma-4 E4B` (L1) | `Gemma-4 E2B` (L2) | `Llama-3.2 1B` (L0) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **English** | 112 | 89.29% | 39.29% | **96.43%** *(+7.14 vs 31B)* | 90.18% | 63.39% |
+| **Korean** | 113 | **88.50%** | 23.89% | 84.07% | 78.76% | 22.12% |
+| **Single-Turn** | 199 | 90.45% | 30.15% | **90.95%** | 83.92% | 43.72% |
+| **Multi-Turn** | 26 | 76.92% | 42.31% | **84.62%** | **88.46%** | 34.62% |
+
+- **Final-turn-only loss masking** boosts multi-turn accuracy **`+7.7` to `+11.5` pts above the grounded 31B teacher** (`84.62%` / `88.46%` vs. `76.92%`).
+- Reveals a sharp **cross-lingual capacity cliff at 1B** (`63.39%` EN vs. `22.12%` KO) that closes rapidly at 2.3B (`78.76%`) and 4.5B (`84.07%`).
+
+### 3. Quantization Sensitivity Study (`Q4_K_M` vs. `Q4_0` vs. `Q3_K_M`)
+
+Evaluated on an archived **253-prompt** single-turn + multi-turn + adversarial poisoned-history suite (`Gemma-4 E2B`, `2.3B`):
+
+| Quantization | Weights | Overall % | Multi-Turn % | Poisoned-History % | Numeric Estimation % |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Q4_K_M`** *(default)* | 3.27 GB | **83.79%** | **84.38%** | **81.25%** | **34.09%** |
+| **`Q4_0`** | 3.20 GB | 82.61% | 71.88% | **81.25%** | **34.09%** |
+| **`Q3_K_M`** | 3.05 GB | **64.82%** *(-18.97 pts cliff)* | 71.88% | **50.00%** | **15.91%** |
+
+Aggressive sub-4-bit quantization (`Q3_K_M`) saves only `0.22 GB` vs. `Q4_K_M` while collapsing poisoned-history robustness (`-31.25` pts) and numeric estimation accuracy (`-18.18` pts) — motivating `rightsize-llm`'s `Q4_K_M` default.
+
+### 4. Calibrated Hybrid Edge–Cloud Routing (`router_int8.onnx`)
+
+Trained on **`distilbert-base-multilingual-cased`** (`max_length=64`) using dynamic INT8 quantization:
+
+- **Primary `Gemma-4 E4B` Router** (`600` on-policy probes, `90.33%` local pass rate): **`129.5 MB`** INT8 ONNX, **`5.33 ms` P95 CPU latency**, temperature-scaled (`T*=1.1`, ECE **`0.0374 → 0.0290`**, Brier `0.0818`), handling **`43.8%`** of traffic locally at **`99.17%`** estimated end-to-end quality (`tau*=0.96`).
+- **Threshold Operating Curve** *(archived 943-probe `2.3B` checkpoint, `59.15%` test base rate, FP32 `516.3 MB` → INT8 `393.3 MB`, **`3.1 ms` avg / `3.97 ms` P95** at **`322.6 QPS`**, `92.0%` FP32/INT8 agreement, ECE `0.1511 → 0.0965` at `T*=1.5`)*:
+
+| Threshold `tau` | Net Local Offload % | Silent Errors (`N=142`) | 2-Layer E2E Quality % |
+| :---: | :---: | :---: | :---: |
+| `0.50` | 73.24% | 34 | 76.06% |
+| `0.60` | 50.70% | 19 | 86.62% |
+| `0.70` | 27.46% | 5 | 96.48% |
+| **`0.75`** *(recommended)* | **21.13%** | **1** | **99.30%** |
+| `0.80` | 2.82% | 0 | 100.00% |
+
+*(Even a weak `59.15%` local student reaches **`99.30%`** end-to-end reliability when paired with a calibrated `<4ms` CPU router and deterministic Gate-1 fallback.)*
 
 ---
 
 ## Table of Contents
 
-1. [Benchmark: Grounded Calories & Workouts Estimation](#benchmark-grounded-calories--workouts-estimation)
+1. [Empirical Benchmarks](#empirical-benchmarks)
 2. [Architecture & Pipeline Flow](#architecture--pipeline-flow)
-3. [Grounded Inquisitor & DPO Alignment](#grounded-inquisitor--dpo-alignment)
-4. [Installation & Hardware Support](#installation--hardware-support)
-5. [Quickstart: Interactive TUI or CLI](#quickstart-interactive-tui-or-cli)
-6. [Dataset Input Formats & Validation](#dataset-input-formats--validation)
-7. [Two-Gate Verification & Custom `TaskSpec`](#two-gate-verification--custom-taskspec)
-8. [Slurm HPC & Multi-GPU Setup](#slurm-hpc--multi-gpu-setup)
-9. [Optional ONNX INT8 Complexity Router](#optional-onnx-int8-complexity-router)
-10. [Reports & Statistical Rigor](#reports--statistical-rigor)
-11. [Warnings, Limitations & Best Practices](#warnings-limitations--best-practices)
-12. [Inspiration & References](#inspiration--references)
-13. [License](#license)
+3. [Systems Engineering Highlights](#systems-engineering-highlights)
+4. [Grounded Inquisitor & DPO Alignment](#grounded-inquisitor--dpo-alignment)
+5. [Installation & Hardware Support](#installation--hardware-support)
+6. [Quickstart: Interactive TUI or CLI](#quickstart-interactive-tui-or-cli)
+7. [Dataset Input Formats & Validation](#dataset-input-formats--validation)
+8. [Two-Gate Verification & Custom `TaskSpec`](#two-gate-verification--custom-taskspec)
+9. [Slurm HPC & Multi-GPU Setup](#slurm-hpc--multi-gpu-setup)
+10. [Optional ONNX INT8 Complexity Router](#optional-onnx-int8-complexity-router)
+11. [Reports & Statistical Rigor](#reports--statistical-rigor)
+12. [Threats to Validity, Limitations & Roadmap](#threats-to-validity-limitations--roadmap)
+13. [Inspiration & References](#inspiration--references)
+14. [License](#license)
 
 ---
 
@@ -92,8 +158,18 @@ flowchart LR
    - **Loop 0 (Response-Only QLoRA SFT):** Trains a 4-bit QLoRA adapter (`train_final_turn_only: true` by default so prior assistant turns never leak into loss), exports quantized GGUF (`Q4_K_M`, etc.), and evaluates on the frozen eval set.
    - **Early Escalation:** If Loop 0 lands catastrophically below target (`< min_accuracy_pct - early_escalate_gap_pct`), skips DPO rounds and immediately promotes to the next larger student.
    - **Loops 1..N (Inquisitor + On-Policy DPO Refinement):** Uses the Inquisitor teacher probe synthesizer (optionally grounded in `reference_knowledge_path`) plus real Gate-1/Gate-2 student failures to mine on-policy DPO preference pairs, aligns from `best_adapter` (automatically rolling back if a prior DPO loop regressed), re-exports, and re-evaluates.
-   - **Configurable Stopping Criteria:** Stops immediately once accuracy, speed (`min_tokens_per_sec`), and size targets are met, or advances to the next candidate when `max_loops_per_model` (default `3`) is reached or marginal gain stays below `min_marginal_gain_pct` (default `1.0%`) for `patience` (default `2`) consecutive loops.
+   - **Configurable Stopping Criteria:** Stops immediately once accuracy, speed (`min_tokens_per_sec`), and size targets are met, or advances to the next candidate when `max_loops_per_model` (default `5`) is reached or marginal gain stays below `min_marginal_gain_pct` (default `1.0%`) for `patience` (default `2`) consecutive loops.
 4. **Optional ONNX INT8 Router:** When `router.enabled: true`, probes the winning student, trains a calibrated `<10ms` CPU classifier predicting `P(local_pass | prompt)`, and exports `router_int8.onnx` + `calibration.json`.
+
+---
+
+## Systems Engineering Highlights
+
+- **Subprocess GPU & Host-RAM Isolation** ([`qlora.py`](src/rightsize_llm/train/qlora.py), [`orchestrator.py`](src/rightsize_llm/engine/orchestrator.py)): Isolates QLoRA SFT, DPO, and 16-bit GGUF merging in dedicated subprocesses with automatic Ollama model eviction (`_free_ollama_vram` + `OLLAMA_MAX_LOADED_MODELS=1`), avoiding CUDA OOMs and host RAM spikes on a single 48 GB GPU.
+- **Final-Turn-Only Loss Masking** (`mask_to_final_response_only` in [`qlora.py`](src/rightsize_llm/train/qlora.py)): Prevents students from imitating drifted or poisoned prior assistant turns in multi-turn conversations.
+- **`best_adapter` Rollback & Rotating DPO Windows** ([`orchestrator.py`](src/rightsize_llm/engine/orchestrator.py)): Branches every DPO loop off the highest-scoring adapter rather than stacking on regressed weights, and rotates the on-policy mining slice across loops (`dpo_mine_max_prompts=400`).
+- **Zero-Leakage Provenance & Preemption-Safe Resume** ([`leakage.py`](src/rightsize_llm/eval/leakage.py), [`orchestrator.py`](src/rightsize_llm/engine/orchestrator.py)): Enforces `0.0%` exact and fuzzy Jaccard (`>= 0.80`) train/eval overlap, fingerprints datasets with SHA-256 (invalidating stale checkpoints automatically if data changes), and re-registers saved Ollama `Modelfile` tags (`ensure_tag`) across Slurm restarts.
+- **Clean Studio / Engine Separation**: Synthetic data generation lives in companion repo [`autogen-datasets`](https://github.com/hrak109/autogen-datasets) (`dataset_manifest.json` + `dataset.jsonl`), keeping `rightsize-llm` focused strictly on ingestion, alignment, sizing, verification, and edge routing.
 
 ---
 
@@ -382,17 +458,21 @@ Every run writes reproducible artifacts under `runs/<name>/`:
 
 ---
 
-## Warnings, Limitations & Best Practices
+## Threats to Validity, Limitations & Roadmap
 
 > [!WARNING]
-> Keep these practical boundaries in mind before deploying distilled small models in production:
+> Keep these practical boundaries and threats to validity in mind before deploying distilled small models or citing benchmark numbers:
 
-1. **Creative Humor & Nuanced Open-Ended Writing Ceiling (0.5B–3B):** Small quantized models (`Q4_K_M`) excel at structured extraction, tool calling, classification, grounded estimation, and concise support replies, but hit a capacity ceiling on creative comedy, sarcasm, or nuanced long-form prose. Bump `max_params_b` (7B–14B+) or route creative categories to a cloud model via the ONNX router.
-2. **Audit Your Semantic Judge (Gate 2):** Open-weight LLM judges (27B–32B) are strong on factual/structural checks but can be lenient on subtle tone or non-English naturalness. Spot-check 20–30 passing rows via `rightsize inspect` before shipping.
-3. **Binary Search Assumption:** `search_strategy: binary` assumes accuracy scales monotonically with parameter count. When mixing different model families (e.g., Gemma, Llama, Qwen, Phi), stick with the default **`ascending`** strategy.
-4. **Teacher Licensing & Distillation Terms:** Verify the license and Terms of Service of your teacher model before distilling its outputs into commercial student weights.
-5. **Data Privacy & PII:** Never send unredacted PII or confidential data to external cloud teacher APIs — use a local Ollama/vLLM teacher or scrub PII beforehand.
-6. **Quantization Trade-Offs:** Aggressive quantizations (`Q3_K_M`, `Q2_K`) degrade JSON adherence and arithmetic on models under 4B. **`Q4_K_M`** is the recommended default.
+1. **Single-Domain Primary Benchmark & Statistical Power:** The headline 225-prompt benchmark covers one bilingual multi-role assistant domain (`N=225`, McNemar `p=0.766` parity vs. grounded 31B) and does not yet include an un-finetuned zero-shot `Gemma-4 E4B` baseline or isolated `inquisitor_enabled: false` DPO ablation.
+2. **Creative Humor & Nuanced Open-Ended Writing Ceiling (0.5B–3B):** Small quantized models (`Q4_K_M`) excel at structured extraction, tool calling, classification, grounded estimation, and concise support replies, but hit a capacity ceiling on creative comedy, sarcasm, or nuanced long-form prose. Bump `max_params_b` (7B–14B+) or route creative categories to a cloud model via the ONNX router.
+3. **Audit Your Semantic Judge (Gate 2):** Open-weight LLM judges (27B–32B) are strong on factual/structural checks but can be lenient on subtle tone or non-English naturalness. Spot-check 20–30 passing rows via `rightsize inspect` before shipping.
+4. **Binary Search Assumption:** `search_strategy: binary` assumes accuracy scales monotonically with parameter count. When mixing different model families (e.g., Gemma, Llama, Qwen, Phi), stick with the default **`ascending`** strategy.
+5. **Teacher Licensing, Privacy & Quantization:** Verify teacher model licensing before commercial distillation, never send unredacted PII to external cloud APIs, and avoid aggressive sub-4-bit quants (`Q3_K_M`, `Q2_K`) for JSON/arithmetic tasks under 4B.
+
+**Planned Research & Engineering Roadmap:**
+- Add **public reproducible benchmarks** (e.g., BFCL tool-calling subset, Spider/GSM8K with reference tables) and full 4-way ablations (`Base` → `SFT` → `SFT + Standard DPO` → `SFT + Inquisitor DPO + Grounding`).
+- Add **Time-to-First-Token (TTFT)** and **peak runtime memory (RSS/VRAM)** as first-class SLA constraints in `SizingTargets`.
+- Add an **Apple Silicon `MLX` (`mlx-lm`) backend** and per-task **LoRA rank sizing** (`r=8, 16, 32`) on a shared base model.
 
 ---
 
