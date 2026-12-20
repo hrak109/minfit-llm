@@ -167,7 +167,7 @@ class ExperimentConfig(BaseModel):
         return self.judge or self.teacher
 
     @classmethod
-    def load(cls, path: str | Path) -> "ExperimentConfig":
+    def load(cls, path: str | Path) -> ExperimentConfig:
         p = Path(path)
         raw = p.read_text(encoding="utf-8")
         if p.suffix.lower() == ".json":

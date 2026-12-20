@@ -4,18 +4,18 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from pathlib import Path
 import platform
 import subprocess
 import tarfile
 import tempfile
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any
 
 import httpx
+import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
-import typer
 
 from rightsize_llm.config import (
     DataConfig,
@@ -42,8 +42,8 @@ console = Console()
 
 @app.command()
 def models(
-    role: Optional[str] = typer.Option(None, help="Filter by role: student or teacher"),
-    max_params: Optional[float] = typer.Option(None, help="Filter by max parameter count (B)"),
+    role: str | None = typer.Option(None, help="Filter by role: student or teacher"),
+    max_params: float | None = typer.Option(None, help="Filter by max parameter count (B)"),
     show_role: bool = typer.Option(True, hidden=True),
 ) -> None:
     """List registered Ollama and HuggingFace models."""
@@ -133,10 +133,10 @@ def _format_gate1_default(v: ValidationConfig) -> str:
 @app.command()
 def init(
     out: Path = typer.Option(Path("experiment.yaml"), "--out", "-o", help="Output config path (.yaml or .json)"),
-    default_teacher: Optional[str] = typer.Option(None, hidden=True),
-    default_students: Optional[str] = typer.Option(None, hidden=True),
-    default_max_params: Optional[float] = typer.Option(None, hidden=True),
-    dataset_spec_path: Optional[Path] = typer.Option(None, hidden=True),
+    default_teacher: str | None = typer.Option(None, hidden=True),
+    default_students: str | None = typer.Option(None, hidden=True),
+    default_max_params: float | None = typer.Option(None, hidden=True),
+    dataset_spec_path: Path | None = typer.Option(None, hidden=True),
 ) -> None:
     """Create an experiment config via interactive prompts."""
     prev_cfg: ExperimentConfig | None = None
@@ -318,7 +318,7 @@ def init(
         default=prev_cfg.validation.semantic_judge if prev_cfg else False,
     )
     semantic_rubric = prev_cfg.validation.semantic_rubric if prev_cfg else ValidationConfig().semantic_rubric
-    judge_cfg: Optional[EndpointConfig] = None
+    judge_cfg: EndpointConfig | None = None
     if semantic_judge:
         g2_criteria = {
             1: "Factual accuracy (facts, numbers, and claims match the expected answer without hallucination)",
@@ -452,7 +452,7 @@ def init(
         console.print("[yellow]Please enter an integer >= 1 (recommended: 2).[/yellow]")
 
     # Standard defaults (or preserved values from existing experiment config)
-    task_plugin: Optional[str] = prev_cfg.task_plugin if prev_cfg else None
+    task_plugin: str | None = prev_cfg.task_plugin if prev_cfg else None
     strategy = prev_cfg.targets.search_strategy if prev_cfg else "ascending"
     load_in_4bit = prev_cfg.training.load_in_4bit if prev_cfg else True
     quants = list(prev_cfg.training.quants) if prev_cfg else ["q4_k_m"]
@@ -512,10 +512,7 @@ def init(
 
     resolved_students = order_students_by_size(students)
     auto_max_b = max((m.params_b for m in resolved_students), default=8.0)
-    if default_max_params is not None:
-        max_params = max(default_max_params, auto_max_b)
-    else:
-        max_params = auto_max_b
+    max_params = max(default_max_params, auto_max_b) if default_max_params is not None else auto_max_b
 
     cfg = ExperimentConfig(
         name=name,
@@ -580,7 +577,7 @@ def init(
 def run(
     config_path: Path = typer.Argument(..., help="Path to experiment.yaml or experiment.json"),
     resume: bool = typer.Option(False, "--resume", help="Resume from existing run_summary.json and router_labels.jsonl"),
-    hf_token: Optional[str] = typer.Option(None, "--hf-token", help="HuggingFace token for gated/private models (prefer HF_TOKEN env var)"),
+    hf_token: str | None = typer.Option(None, "--hf-token", help="HuggingFace token for gated/private models (prefer HF_TOKEN env var)"),
 ) -> None:
     """Run the distillation and model-sizing pipeline."""
     cfg = ExperimentConfig.load(config_path)
@@ -613,7 +610,7 @@ def doctor(
     except Exception as exc:
         _row("Config schema", False, str(exc))
         console.print(table)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from exc
 
     try:
         load_task_spec(cfg)
@@ -701,9 +698,9 @@ def doctor(
 def inspect(
     run_path: Path = typer.Argument(..., help="Path to run directory or eval_outputs.jsonl"),
     status: str = typer.Option("all", "--status", help="Filter: all, pass, or fail"),
-    category: Optional[str] = typer.Option(None, "--category", help="Filter by sample category"),
-    model: Optional[str] = typer.Option(None, "--model", "-m", help="Filter by student model key (e.g. gemma4-e4b)"),
-    loop: Optional[int] = typer.Option(None, "--loop", "-l", help="Filter by loop number (e.g. 0, 1, 2)"),
+    category: str | None = typer.Option(None, "--category", help="Filter by sample category"),
+    model: str | None = typer.Option(None, "--model", "-m", help="Filter by student model key (e.g. gemma4-e4b)"),
+    loop: int | None = typer.Option(None, "--loop", "-l", help="Filter by loop number (e.g. 0, 1, 2)"),
     limit: int = typer.Option(20, "--limit", help="Maximum entries to print"),
 ) -> None:
     """Inspect qualitative pass/fail model outputs from eval_outputs.jsonl."""
@@ -816,17 +813,17 @@ def precache_hf_models(model_ids: list[str], hf_home: Path | None = None) -> Non
 
 @app.command("setup-ollama")
 def setup_ollama(
-    install_dir: Optional[Path] = typer.Option(
+    install_dir: Path | None = typer.Option(
         None,
         "--install-dir",
         help="Target install directory (defaults to $SCRATCH/ollama if set, else ~/.local/ollama)",
     ),
-    pull: Optional[str] = typer.Option(
+    pull: str | None = typer.Option(
         None,
         "--pull",
         help="Optional Ollama model tag to pull immediately after installation (e.g. gemma4:31b)",
     ),
-    models_dir: Optional[Path] = typer.Option(
+    models_dir: Path | None = typer.Option(
         None,
         "--models-dir",
         help="Directory to store downloaded Ollama models (sets OLLAMA_MODELS for the pull)",
@@ -971,13 +968,13 @@ def slurm_gen(
     config_path: Path = typer.Argument(..., help="Path to experiment.yaml"),
     out: Path = typer.Option(Path("run_slurm.sbatch"), "--out", "-o", help="Output Slurm script path"),
     gpu: str = typer.Option("<YOUR_GPU>:1", help="Slurm GPU gres spec (e.g. l40s:1, a100:1, or '1' with --gpu-constraint)"),
-    gpu_constraint: Optional[str] = typer.Option(None, "--gpu-constraint", help="Optional Slurm --constraint expression (e.g. 'l40s|a100|h100')"),
+    gpu_constraint: str | None = typer.Option(None, "--gpu-constraint", help="Optional Slurm --constraint expression (e.g. 'l40s|a100|h100')"),
     time_limit: str = typer.Option("04:00:00", help="Slurm walltime limit"),
     mem: str = typer.Option("64G", help="Memory request"),
     cpus: int = typer.Option(8, "--cpus", help="CPUs per task"),
     start_ollama: bool = typer.Option(True, "--start-ollama/--no-start-ollama", help="Auto-start isolated ollama serve inside the Slurm job"),
-    ollama_models_dir: Optional[Path] = typer.Option(None, "--ollama-models-dir", help="Custom OLLAMA_MODELS directory for the Slurm job"),
-    hf_home_dir: Optional[Path] = typer.Option(None, "--hf-home-dir", help="Custom HF_HOME cache directory for the Slurm job"),
+    ollama_models_dir: Path | None = typer.Option(None, "--ollama-models-dir", help="Custom OLLAMA_MODELS directory for the Slurm job"),
+    hf_home_dir: Path | None = typer.Option(None, "--hf-home-dir", help="Custom HF_HOME cache directory for the Slurm job"),
 ) -> None:
     """Generate a Slurm sbatch script for GPU fine-tuning & model right-sizing."""
     mem = mem.strip().upper()

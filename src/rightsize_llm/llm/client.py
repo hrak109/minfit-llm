@@ -1,10 +1,11 @@
 """Unified LLM client supporting Ollama, vLLM, and any OpenAI-compatible endpoint."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
 import os
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -44,7 +45,7 @@ class LLMClient:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> "LLMClient":
+    def __enter__(self) -> LLMClient:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -68,14 +69,12 @@ class LLMClient:
         target = model or self.config.model
         if not target or target == "auto":
             return
-        try:
+        with contextlib.suppress(Exception):
             self._client.post(
                 f"{self._ollama_root()}/api/generate",
                 json={"model": target, "keep_alive": 0},
                 timeout=15.0,
             )
-        except Exception:
-            pass
 
     def unload_all_models(self) -> list[str]:
         """Query local Ollama /api/ps and evict every currently loaded model from RAM & VRAM."""

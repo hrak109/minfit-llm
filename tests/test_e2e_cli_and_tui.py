@@ -561,3 +561,24 @@ def test_inspect_displays_expected_on_failures(tmp_path: Path):
     res = runner.invoke(cli.app, ["inspect", str(run_dir), "--status", "fail"])
     assert res.exit_code == 0
     assert "EXP: 360 kcal grounded" in res.output
+
+
+def test_receipt_extractor_zero_gpu_demo(tmp_path: Path):
+    import subprocess
+    import sys
+
+    demo_script = Path(__file__).resolve().parents[1] / "examples" / "receipt_extractor" / "run_demo.py"
+    out_dir = tmp_path / "demo_run"
+    proc = subprocess.run(
+        [sys.executable, str(demo_script), "--out", str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Winner: qwen2.5-1.5b" in proc.stdout
+    assert (out_dir / "LEADERBOARD.md").exists()
+    assert (out_dir / "REPORT.md").exists()
+    summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["winner_model"] == "qwen2.5-1.5b"
+    assert summary["leakage"]["exact_overlaps"] == 0
+    assert summary["leakage"]["passed"] is True

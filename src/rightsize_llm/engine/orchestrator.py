@@ -1,16 +1,18 @@
 """Adaptive model-sizing and iterative SFT/DPO orchestration."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+import contextlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import time
-from typing import Any, Callable, Protocol
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
 
 from rightsize_llm.config import ExperimentConfig, expand_path
 from rightsize_llm.data.dataset_builder import DatasetBundle, build_or_load_dataset
@@ -114,10 +116,8 @@ class LocalQLoRABackend:
         """Load model weights into GPU/RAM once untimed so cold-start load doesn't skew latency or tok/s."""
         if not tag or self.config.student_inference.provider != "ollama":
             return
-        try:
+        with contextlib.suppress(Exception):
             self.client.chat([{"role": "user", "content": "hi"}], model=tag, max_tokens=1, temperature=0.0)
-        except Exception:
-            pass
 
     def preflight_check(self, spec: ModelSpec, eval_rows: list[dict]) -> tuple[bool, float, str]:
         if self.config.targets.max_weights_gb and spec.est_q4_size_gb > self.config.targets.max_weights_gb:
@@ -284,8 +284,8 @@ class AdaptiveSizingEngine:
             self._teacher_client.unload_model(self.config.teacher.model)
         if self._judge_client:
             self._judge_client.unload_model(self.config.effective_judge().model)
-        if extra_tag and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
-            getattr(self.backend, "client").unload_model(extra_tag)
+        if extra_tag and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
+            self.backend.client.unload_model(extra_tag)
         if evicted:
             time.sleep(0.5)
 
@@ -311,8 +311,8 @@ class AdaptiveSizingEngine:
                 replies_by_idx[idx] = (reply, lat_ms, tps)
 
         # Free student VRAM and give Ollama a moment to reclaim GPU before loading Gate-2 judge
-        if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
-            getattr(self.backend, "client").unload_model(served_tag)
+        if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
+            self.backend.client.unload_model(served_tag)
             time.sleep(1.0)
 
         # Phase 2: Grade all replies (Gate 1 deterministic + optional Gate 2 judge)
@@ -465,8 +465,8 @@ class AdaptiveSizingEngine:
                 idx, reply = fut.result()
                 replies_by_idx[idx] = reply
 
-        if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
-            getattr(self.backend, "client").unload_model(served_tag)
+        if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
+            self.backend.client.unload_model(served_tag)
             time.sleep(0.5)
 
         # Phase 2: Grade all replies (Gate 1 + optional Gate 2 judge) and collect DPO pairs
@@ -1036,8 +1036,8 @@ class AdaptiveSizingEngine:
             for row in pending_rows:
                 reply, _ = self.backend.generate_reply(selected_tag, row["messages"][:-1])
                 probe_replies.append((row, reply))
-            if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(getattr(self.backend, "client"), LLMClient):
-                getattr(self.backend, "client").unload_model(selected_tag)
+            if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
+                self.backend.client.unload_model(selected_tag)
 
             # Phase 2: Grade & write labels, then free Ollama VRAM before PyTorch router training
             mode_open = "a" if (resume and labels_path.exists()) else "w"
@@ -1047,6 +1047,8 @@ class AdaptiveSizingEngine:
                     meta = row.get("meta") or {}
                     p_txt = meta.get("prompt", msgs[-2]["content"])
                     sys_p = msgs[0]["content"] if (msgs and msgs[0].get("role") == "system") else None
+                    sys_header = next((ln.strip() for ln in (sys_p or "").splitlines() if ln.strip()), "")[:120]
+                    num_turns = max(0, len([m for m in msgs if m.get("role") in ("user", "assistant")]) - 2)
                     sample = TaskSample(
                         prompt=p_txt,
                         answer=msgs[-1]["content"],
@@ -1065,7 +1067,14 @@ class AdaptiveSizingEngine:
                             {
                                 "category": sample.category,
                                 "prompt": sample.prompt,
-                                "router_input": format_router_input(sample.category, sample.prompt),
+                                "system_prompt_header": sys_header,
+                                "num_history_turns": num_turns,
+                                "router_input": format_router_input(
+                                    sample.category,
+                                    sample.prompt,
+                                    system_prompt=sys_p,
+                                    num_history_turns=num_turns,
+                                ),
                                 "label": 1 if verdict.passed else 0,
                                 "student_reply": reply,
                             },

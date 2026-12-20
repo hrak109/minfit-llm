@@ -1,20 +1,20 @@
 """Interactive Rich terminal UI (`rightsize ui`) for SSH and local cluster workflows."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Iterator
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from pathlib import Path
 
+import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
-import typer
 
 
 class _CancelToMenu(Exception):
@@ -579,10 +579,8 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
         )
         state["config"] = str(out)
         if out.exists():
-            try:
+            with suppress(Exception):
                 state["run_dir"] = ExperimentConfig.load(out).output_dir
-            except Exception:
-                pass
     elif choice == "6":
         saved_cfg = Path(os.path.expandvars(state["config"])).expanduser() if state.get("config") else None
         if saved_cfg and saved_cfg.exists():

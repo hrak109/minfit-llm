@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
 import random
 import re
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 from rightsize_llm.config import ExperimentConfig, expand_path
 from rightsize_llm.data.dataset_validator import (

@@ -161,6 +161,7 @@ def test_stats_and_router_calibration():
 
 def test_cli_doctor_inspect_and_slurm_gen(tmp_path: Path):
     from typer.testing import CliRunner
+
     from rightsize_llm.cli import app
 
     runner = CliRunner()
@@ -452,6 +453,7 @@ def test_inquisitor_truncation_recovery_and_teacher_system_prompt_preservation()
 
 def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: Path):
     from unittest.mock import MagicMock
+
     from rightsize_llm.config import EndpointConfig, TrainingConfig
     from rightsize_llm.llm.client import LLMClient
 
@@ -592,6 +594,7 @@ def test_gate2_gt_alignment_prompt_and_stale_resume_sha256_invalidation(tmp_path
 def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Path, monkeypatch):
     import sys
     import types
+
     from rightsize_llm.router.onnx_router import train_and_export_router
 
     labels_path = tmp_path / "router_labels.jsonl"
@@ -845,5 +848,76 @@ def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
     prompts_2 = {json.loads(ln)["prompt"][0]["content"] for ln in p2.read_text(encoding="utf-8").splitlines() if ln.strip()}
     assert prompts_1 == {"row_0", "row_1", "row_2"}
     assert prompts_2 == {"row_3", "row_4", "row_5"}
+
+
+def test_inquisitor_preserves_language_and_role_header():
+    from rightsize_llm.engine.inquisitor import generate_inquisitor_probes
+    from rightsize_llm.task import TaskSpec
+
+    cfg = ExperimentConfig(
+        name="inq-lang-role",
+        validation=ValidationConfig(require_json=False, auto_json=False),
+        data=DataConfig(has_per_sample_system=True),
+    )
+    task = TaskSpec(cfg)
+
+    sys_ko_cal = "Role: cal_tracker | Tone: casual | Lang: Korean\nReturn JSON."
+    sys_en_cal = "Role: cal_tracker | Tone: casual | Lang: English\nReturn JSON."
+    sys_ko_work = "Role: workout | Tone: roast | Lang: Korean\nReturn JSON."
+    sys_en_work = "Role: workout | Tone: roast | Lang: English\nReturn JSON."
+
+    train_rows = [
+        {"messages": [{"role": "system", "content": sys_ko_cal}, {"role": "user", "content": "사과 먹었어"}, {"role": "assistant", "content": "ok"}], "meta": {"category": "general"}},
+        {"messages": [{"role": "system", "content": sys_en_cal}, {"role": "user", "content": "ate an apple"}, {"role": "assistant", "content": "ok"}], "meta": {"category": "general"}},
+        {"messages": [{"role": "system", "content": sys_ko_work}, {"role": "user", "content": "스쿼트 30분"}, {"role": "assistant", "content": "ok"}], "meta": {"category": "general"}},
+        {"messages": [{"role": "system", "content": sys_en_work}, {"role": "user", "content": "ran 5k"}, {"role": "assistant", "content": "ok"}], "meta": {"category": "general"}},
+    ]
+
+    def fake_teacher(msgs):
+        if "adversarial QA red-teamer" in msgs[0]["content"]:
+            return json.dumps(
+                [
+                    {"prompt": "오늘 점심 치킨 먹었어 칼로리 알려줘", "category": "nutrition_analysis", "target_error": "macro calorie mismatch"},
+                    {"prompt": "Calculate calories and macros for grilled chicken", "category": "nutrition_analysis", "target_error": "macro calorie mismatch"},
+                    {"prompt": "어제 헬스장에서 벤치프레스 40분 했어", "category": "fitness", "target_error": "workout duration split"},
+                    {"prompt": "Did 40 mins bench press at the gym", "category": "fitness", "target_error": "workout duration split"},
+                ]
+            )
+        return "verified teacher answer"
+
+    probes = generate_inquisitor_probes(
+        task=task,
+        teacher_fn=fake_teacher,
+        error_breakdown={"macro_calorie_mismatch": 2},
+        sample_failures=[],
+        train_rows=train_rows,
+        eval_rows=[],
+        num_probes=4,
+        workers=1,
+        seed=7,
+    )
+    assert len(probes) == 4
+    by_prompt = {p.prompt: p.system_prompt for p in probes}
+    assert by_prompt["오늘 점심 치킨 먹었어 칼로리 알려줘"] == sys_ko_cal
+    assert by_prompt["Calculate calories and macros for grilled chicken"] == sys_en_cal
+    assert by_prompt["어제 헬스장에서 벤치프레스 40분 했어"] == sys_ko_work
+    assert by_prompt["Did 40 mins bench press at the gym"] == sys_en_work
+
+
+def test_format_router_input_includes_metadata_and_stays_backwards_compatible():
+    from rightsize_llm.router.onnx_router import format_router_input
+
+    # Backwards-compatible default
+    assert format_router_input("general", "  hello world  ") == "[cat:general] hello world"
+
+    # Metadata-conditioned format uses first header line & history turn count
+    enriched = format_router_input(
+        "general",
+        "log lunch",
+        system_prompt="Role: cal_tracker | Tone: roast | Lang: English\nExtra long schema details",
+        num_history_turns=3,
+    )
+    assert enriched == "[cat:general] [sys:Role: cal_tracker | Tone: roast | Lang: English] [turns:3] log lunch"
+
 
 

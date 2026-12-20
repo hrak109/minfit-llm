@@ -5,12 +5,13 @@ local+cloud routing can offload easy prompts locally and escalate hard prompts a
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
 import inspect
 import json
 import os
-from pathlib import Path
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -98,8 +99,21 @@ def sweep_routing_threshold(
     return best_tau, best_offload, best_e2e
 
 
-def format_router_input(category: str, prompt: str) -> str:
-    return f"[cat:{category}] {prompt.strip()}"
+def format_router_input(
+    category: str,
+    prompt: str,
+    system_prompt: str | None = None,
+    num_history_turns: int = 0,
+) -> str:
+    parts = [f"[cat:{category}]"]
+    if system_prompt:
+        header = next((ln.strip() for ln in system_prompt.splitlines() if ln.strip()), "")
+        if header:
+            parts.append(f"[sys:{header[:120]}]")
+    if num_history_turns > 0:
+        parts.append(f"[turns:{num_history_turns}]")
+    parts.append(prompt.strip())
+    return " ".join(parts)
 
 
 def train_and_export_router(
@@ -113,8 +127,8 @@ def train_and_export_router(
 ) -> RouterMetrics:
     """Train a binary encoder router, export INT8 ONNX, and calibrate on quantized logits."""
     import onnxruntime as ort
-    from onnxruntime.quantization import QuantType, quantize_dynamic
     import torch
+    from onnxruntime.quantization import QuantType, quantize_dynamic
     from torch.utils.data import DataLoader, Dataset
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
@@ -164,7 +178,18 @@ def train_and_export_router(
     va_loader = DataLoader(_DS(va_idx), batch_size=64, shuffle=False, collate_fn=_collate)
 
     optim = torch.optim.AdamW(model.parameters(), lr=3e-5, weight_decay=0.01)
-    loss_fn = torch.nn.BCEWithLogitsLoss()
+    n_pos = int(np.sum(ys[tr_idx] == 1))
+    n_neg = int(np.sum(ys[tr_idx] == 0))
+    bce_kwargs: dict[str, Any] = {}
+    if (
+        n_pos > 0
+        and n_neg > 0
+        and (max(n_pos, n_neg) / min(n_pos, n_neg)) >= 3.0
+        and "pos_weight" in inspect.signature(torch.nn.BCEWithLogitsLoss).parameters
+    ):
+        pw = float(max(0.2, min(5.0, n_neg / n_pos)))
+        bce_kwargs["pos_weight"] = torch.tensor([pw], dtype=torch.float32, device=device)
+    loss_fn = torch.nn.BCEWithLogitsLoss(**bce_kwargs)
 
     best_val_loss = float("inf")
     best_state: dict[str, Any] | None = None
@@ -220,10 +245,8 @@ def train_and_export_router(
         **export_kwargs,
     )
     quantize_dynamic(str(fp32_path), str(int8_path), weight_type=QuantType.QInt8)
-    try:
+    with contextlib.suppress(OSError):
         fp32_path.unlink()
-    except OSError:
-        pass
 
     # Calibrate temperature & threshold on the quantized INT8 ONNX model directly (zero FP32->INT8 drift)
     sess_kwargs: dict[str, Any] = {"providers": ["CPUExecutionProvider"]}

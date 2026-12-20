@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import asdict, dataclass, field
 import json
 import math
-from pathlib import Path
 import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 SMALL_DATASET_THRESHOLD = 300
@@ -97,7 +97,7 @@ def resolve_dataset_input(path: Path) -> tuple[Path, dict[str, Any] | None]:
 
 
 def _detect_field(row: dict[str, Any], aliases: tuple[str, ...]) -> str | None:
-    lower_map = {str(k).lower(): str(k) for k in row.keys()}
+    lower_map = {str(k).lower(): str(k) for k in row}
     for alias in aliases:
         if alias in lower_map:
             return lower_map[alias]
@@ -451,7 +451,7 @@ def retrieve_reference_context(
         return math.log((len(chunks) + 1.0) / (df.get(tok, 1) + 0.5)) + 0.5
 
     scored: list[tuple[float, int, dict[str, str]]] = []
-    for ch, chunk_ascii in zip(chunks, chunk_tokens_list):
+    for ch, chunk_ascii in zip(chunks, chunk_tokens_list, strict=False):
         txt_lower = ch["text"].lower()
         ascii_hits = 0
         ascii_score = 0.0

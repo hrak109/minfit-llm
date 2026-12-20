@@ -4,7 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from rightsize_llm.config import ExperimentConfig, ValidationConfig
-from rightsize_llm.models.registry import list_models, order_students_by_size, recommend_teacher_for_vram, resolve_model, select_student_range
+from rightsize_llm.models.registry import (
+    list_models,
+    order_students_by_size,
+    recommend_teacher_for_vram,
+    resolve_model,
+    select_student_range,
+)
 from rightsize_llm.task import TaskSample, load_task_spec
 
 
@@ -152,6 +158,7 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
 
 def test_ollama_unload_all_models_evicts_every_loaded_model():
     from unittest.mock import MagicMock
+
     from rightsize_llm.config import EndpointConfig
     from rightsize_llm.llm.client import LLMClient
 

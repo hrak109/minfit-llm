@@ -1,16 +1,17 @@
 """Unsloth / HuggingFace QLoRA SFT, DPO, and GGUF export primitives."""
 from __future__ import annotations
 
+import contextlib
 import gc
 import inspect
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from rightsize_llm.config import TrainingConfig
@@ -403,10 +404,8 @@ def export_to_gguf(
     if exported and "f16" not in quant_list and "bf16" not in quant_list:
         for f in list(out_dir.glob("*.gguf")):
             if "f16" in f.name.lower() or "bf16" in f.name.lower():
-                try:
+                with contextlib.suppress(OSError):
                     f.unlink()
-                except OSError:
-                    pass
 
     weights_gb = 0.0
     if primary_quant in exported:

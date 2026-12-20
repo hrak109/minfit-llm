@@ -1,8 +1,8 @@
 """Exact and fuzzy n-gram / Jaccard contamination guard between training and held-out eval sets."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 

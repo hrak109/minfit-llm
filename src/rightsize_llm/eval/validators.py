@@ -1,10 +1,10 @@
 """Two-Gate Verification Engine: Gate-1 Deterministic + Optional Gate-2 Semantic LLM Judge."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import re
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from rightsize_llm.task import TaskSample, TaskSpec
 

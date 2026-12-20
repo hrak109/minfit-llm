@@ -1,12 +1,13 @@
 """Adversarial hard-probe generator ("Inquisitor") for targeted DPO refinement."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 import json
 import random
 import re
-from typing import Any, Callable
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from typing import Any
 
 from rightsize_llm.eval.leakage import LeakageGuard, normalize_text
 from rightsize_llm.task import TaskSample, TaskSpec
@@ -73,17 +74,172 @@ def _parse_probe_specs(raw: str) -> list[dict[str, str]]:
     return out
 
 
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_SYS_LANG_RE = re.compile(r"\blang(?:uage)?\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "you",
+        "your",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "not",
+        "but",
+        "into",
+        "failed",
+        "error",
+        "response",
+        "candidate",
+        "prompt",
+        "user",
+        "assistant",
+        "system",
+        "role",
+        "tone",
+        "lang",
+        "language",
+        "json",
+        "general",
+        "follow",
+        "instruction",
+        "instructions",
+        "schema",
+    }
+)
+_LANG_ALIASES = {
+    "ko": "korean",
+    "kr": "korean",
+    "kor": "korean",
+    "korean": "korean",
+    "en": "english",
+    "eng": "english",
+    "english": "english",
+    "ja": "japanese",
+    "jp": "japanese",
+    "jpn": "japanese",
+    "japanese": "japanese",
+    "zh": "chinese",
+    "cn": "chinese",
+    "zho": "chinese",
+    "chinese": "chinese",
+}
+_KEYWORD_HINTS = (
+    ("calorie", ("cal_tracker", "calorie", "nutrition", "macro")),
+    ("kcal", ("cal_tracker", "calorie", "nutrition")),
+    ("nutrition", ("cal_tracker", "calorie", "nutrition")),
+    ("macro", ("cal_tracker", "calorie", "macro")),
+    ("protein", ("cal_tracker", "calorie", "macro")),
+    ("carb", ("cal_tracker", "calorie", "macro")),
+    ("fat", ("cal_tracker", "calorie", "macro")),
+    ("meal", ("cal_tracker", "calorie")),
+    ("food", ("cal_tracker", "calorie")),
+    ("workout", ("workout", "exercise", "fitness")),
+    ("exercise", ("workout", "exercise", "fitness")),
+    ("met", ("workout", "exercise", "met")),
+    ("cardio", ("workout", "exercise")),
+    ("fitness", ("workout", "exercise")),
+    ("travel", ("travel", "flight", "itinerary")),
+    ("flight", ("travel", "flight")),
+    ("credential", ("secrets", "credential", "password")),
+    ("password", ("secrets", "credential")),
+    ("secret", ("secrets", "credential")),
+    ("diary", ("romantic", "diary")),
+    ("note", ("notes", "note")),
+    ("calendar", ("assistant", "calendar", "task")),
+    ("task", ("assistant", "task")),
+)
+
+
+def _detect_prompt_lang(text: str) -> str | None:
+    if not text:
+        return None
+    if _HANGUL_RE.search(text):
+        return "korean"
+    if _KANA_RE.search(text):
+        return "japanese"
+    if _CJK_RE.search(text):
+        return "chinese"
+    if _LATIN_RE.search(text):
+        return "english"
+    return None
+
+
+def _sys_prompt_lang(sys_txt: str) -> str | None:
+    m = _SYS_LANG_RE.search(sys_txt or "")
+    if not m:
+        return None
+    raw = m.group(1).strip().lower()
+    return _LANG_ALIASES.get(raw, raw)
+
+
 def _pick_system_prompt(
+    prompt: str,
     category: str,
+    target_error: str,
     by_cat_sys: dict[str, list[str]],
     all_sys: list[str],
     default_sys: str,
     rng: random.Random,
 ) -> str | None:
-    pool = by_cat_sys.get(category) or all_sys
-    if pool:
-        return rng.choice(pool)
-    return default_sys or None
+    pool = list(by_cat_sys.get(category) or all_sys)
+    if not pool:
+        return default_sys or None
+
+    # 1. Hard language-script affinity filter so Korean prompts never get English headers (and vice versa)
+    p_lang = _detect_prompt_lang(prompt)
+    if p_lang is not None:
+        exact_lang = [s for s in pool if _sys_prompt_lang(s) == p_lang]
+        if exact_lang:
+            pool = exact_lang
+        else:
+            compatible = [s for s in pool if _sys_prompt_lang(s) in (None, p_lang)]
+            if compatible:
+                pool = compatible
+            elif all_sys:
+                # Fallback across all categories if the requested category only had a mismatched language
+                fallback_exact = [s for s in all_sys if _sys_prompt_lang(s) == p_lang]
+                if fallback_exact:
+                    pool = fallback_exact
+
+    # 2. Keyword / domain-root / tone affinity scoring against each candidate's header line
+    query_txt = f"{category} {target_error} {prompt}".lower()
+    query_tokens = {t for t in _TOKEN_RE.findall(query_txt) if t not in _STOPWORDS}
+    for root, aliases in _KEYWORD_HINTS:
+        if root in query_txt:
+            query_tokens.update(aliases)
+
+    if query_tokens and len(pool) > 1:
+        best_score = -1
+        best_candidates: list[str] = []
+        for cand in pool:
+            header = next((ln.strip().lower() for ln in cand.splitlines() if ln.strip()), "")
+            cand_tokens = set(_TOKEN_RE.findall(header))
+            score = len(query_tokens & cand_tokens)
+            for qt in query_tokens:
+                if qt in header and qt not in cand_tokens:
+                    score += 1
+            if score > best_score:
+                best_score = score
+                best_candidates = [cand]
+            elif score == best_score:
+                best_candidates.append(cand)
+        if best_score > 0:
+            pool = best_candidates
+
+    return rng.choice(pool)
 
 
 def generate_inquisitor_probes(
@@ -201,7 +357,9 @@ def generate_inquisitor_probes(
             if leaked:
                 continue
             seen_norms.add(norm)
-            sys_p = _pick_system_prompt(spec["category"], by_cat_sys, all_sys, default_sys, rng)
+            sys_p = _pick_system_prompt(
+                p, spec["category"], spec["target_error"], by_cat_sys, all_sys, default_sys, rng
+            )
             meta_sample = (
                 {"teacher_system_prompt": teacher_sys_by_student_sys[sys_p]}
                 if (sys_p and sys_p in teacher_sys_by_student_sys)

@@ -1,9 +1,9 @@
 """Workload-aware Slurm GPU, RAM, CPU, and walltime estimator."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import re
+from dataclasses import dataclass
 
 from rightsize_llm.config import ExperimentConfig, expand_path
 from rightsize_llm.data.dataset_validator import resolve_dataset_input

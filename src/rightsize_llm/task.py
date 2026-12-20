@@ -1,11 +1,11 @@
 """Task specification interface and plugin loader."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import importlib.util
 import json
-from pathlib import Path
 import re
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from rightsize_llm.config import ExperimentConfig, expand_path
@@ -30,9 +30,7 @@ def _has_degeneration_loop(text: str) -> bool:
             if counts[ng] >= 5:
                 return True
     lines = [ln.strip().lower() for ln in text.splitlines() if len(ln.strip()) >= 12]
-    if len(lines) >= 6 and (len(lines) - len(set(lines))) / len(lines) >= 0.5:
-        return True
-    return False
+    return bool(len(lines) >= 6 and (len(lines) - len(set(lines))) / len(lines) >= 0.5)
 
 
 def _gold_expects_json(answer: str | None) -> bool:
@@ -158,9 +156,12 @@ class TaskSpec:
             errors.append("leaked_special_token")
         if vcfg.check_repetition and _has_degeneration_loop(text):
             errors.append("repetition_loop")
-        if vcfg.check_prompt_echo and len((sample.prompt or "").strip()) >= 25:
-            if " ".join(text.lower().split()) == " ".join(sample.prompt.lower().split()):
-                errors.append("prompt_echo_collapse")
+        if (
+            vcfg.check_prompt_echo
+            and len((sample.prompt or "").strip()) >= 25
+            and " ".join(text.lower().split()) == " ".join(sample.prompt.lower().split())
+        ):
+            errors.append("prompt_echo_collapse")
         if vcfg.check_balanced_fences and text.count("```") % 2 != 0:
             errors.append("unclosed_code_fence")
         if (
