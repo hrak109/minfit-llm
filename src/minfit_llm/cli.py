@@ -1,4 +1,4 @@
-"""CLI entrypoint for `rightsize`."""
+"""CLI entrypoint for `minfit`."""
 from __future__ import annotations
 
 import importlib.util
@@ -17,7 +17,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from rightsize_llm.config import (
+from minfit_llm.config import (
     DataConfig,
     EndpointConfig,
     ExperimentConfig,
@@ -26,14 +26,14 @@ from rightsize_llm.config import (
     TrainingConfig,
     ValidationConfig,
 )
-from rightsize_llm.data.dataset_validator import resolve_dataset_input, validate_dataset_file
-from rightsize_llm.engine.orchestrator import AdaptiveSizingEngine
-from rightsize_llm.models.registry import list_models, order_students_by_size, resolve_model
-from rightsize_llm.reporting.report import render_leaderboard_md, render_research_report_md
-from rightsize_llm.task import load_task_spec
+from minfit_llm.data.dataset_validator import resolve_dataset_input, validate_dataset_file
+from minfit_llm.engine.orchestrator import AdaptiveSizingEngine
+from minfit_llm.models.registry import list_models, order_students_by_size, resolve_model
+from minfit_llm.reporting.report import render_leaderboard_md, render_research_report_md
+from minfit_llm.task import load_task_spec
 
 app = typer.Typer(
-    name="rightsize",
+    name="minfit",
     help="Constraint-driven LLM distillation, adaptive model sizing, and optional ONNX routing.",
     add_completion=False,
 )
@@ -146,7 +146,7 @@ def init(
         except Exception:
             prev_cfg = None
 
-    console.print("[bold cyan]rightsize-llm — Experiment Setup[/bold cyan]\n")
+    console.print("[bold cyan]MinFit-LLM — Experiment Setup[/bold cyan]\n")
     name = typer.prompt("Experiment name", default=prev_cfg.name if prev_cfg else "my-distillation-run")
 
     teacher_provider = prev_cfg.teacher.provider if prev_cfg else "ollama"
@@ -570,7 +570,7 @@ def init(
     ordered = order_students_by_size(cfg.students, max_params_b=cfg.targets.max_params_b)
     console.print(f"\n[bold green]Saved experiment config -> {saved}[/bold green]")
     console.print("Ordered candidate ladder: " + " -> ".join(f"{m.key} ({m.params_b}B)" for m in ordered))
-    console.print(f"Run with: [bold]rightsize run {saved}[/bold]")
+    console.print(f"Run with: [bold]minfit run {saved}[/bold]")
 
 
 @app.command()
@@ -775,7 +775,7 @@ def inspect(
 @app.command()
 def ui() -> None:
     """Launch the interactive Rich terminal console GUI."""
-    from rightsize_llm.tui import launch_tui
+    from minfit_llm.tui import launch_tui
 
     launch_tui()
 
@@ -853,7 +853,7 @@ def setup_ollama(
             console.print(f"[green]Ollama already installed at {ollama_bin}[/green]")
     else:
         target_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="rightsize_ollama_") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="minfit_ollama_") as tmp_dir:
             archive_path: Path | None = None
             archive_ext = ""
             for url, ext in candidates:
@@ -1031,12 +1031,12 @@ until curl -sf "http://127.0.0.1:${{OLLAMA_PORT}}/api/tags" >/dev/null; do sleep
     )
 
     script = f"""#!/usr/bin/env bash
-#SBATCH --job-name=rightsize-run
+#SBATCH --job-name=minfit-run
 {gpu_header}
 #SBATCH --cpus-per-task={cpus}
 #SBATCH --mem={mem}
 #SBATCH --time={time_limit}
-#SBATCH --output=slurm-rightsize-%j.out
+#SBATCH --output=slurm-minfit-%j.out
 
 set -euo pipefail
 
@@ -1051,7 +1051,7 @@ if [ -f ".venv/bin/activate" ]; then
     source .venv/bin/activate
 fi
 
-rightsize run "{config_path}" --resume
+minfit run "{config_path}" --resume
 """
     out.write_text(script, encoding="utf-8")
     console.print(f"[green]Generated Slurm script -> {out}[/green]")

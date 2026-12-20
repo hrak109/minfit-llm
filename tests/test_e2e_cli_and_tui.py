@@ -8,10 +8,10 @@ from unittest.mock import patch
 from rich.console import Console
 from typer.testing import CliRunner
 
-from rightsize_llm import cli, tui
-from rightsize_llm.config import DataConfig, EndpointConfig, ExperimentConfig, SizingTargets, ValidationConfig
-from rightsize_llm.engine.orchestrator import AdaptiveSizingEngine, ModelBackend
-from rightsize_llm.models.registry import ModelSpec
+from minfit_llm import cli, tui
+from minfit_llm.config import DataConfig, EndpointConfig, ExperimentConfig, SizingTargets, ValidationConfig
+from minfit_llm.engine.orchestrator import AdaptiveSizingEngine, ModelBackend
+from minfit_llm.models.registry import ModelSpec
 
 runner = CliRunner()
 
@@ -296,7 +296,7 @@ def test_prompt_path_rejects_unset_env_var(tmp_path: Path, monkeypatch):
 
 def test_expand_path_and_mid_model_adapter_reuse(tmp_path: Path, monkeypatch):
     """Verify expand_path expands env vars/~ and --resume reuses saved SFT adapters without retraining."""
-    from rightsize_llm.config import expand_path
+    from minfit_llm.config import expand_path
 
     monkeypatch.setenv("CUSTOM_DATA_DIR", str(tmp_path))
     assert expand_path("$CUSTOM_DATA_DIR/tiny.jsonl") == tmp_path / "tiny.jsonl"
@@ -333,7 +333,7 @@ def test_expand_path_and_mid_model_adapter_reuse(tmp_path: Path, monkeypatch):
 
 
 def test_inspect_model_loop_filters_and_rich_bracket_escaping(tmp_path: Path):
-    """Verify `rightsize inspect --model --loop` reads per-loop archives and preserves literal [brackets]."""
+    """Verify `minfit inspect --model --loop` reads per-loop archives and preserves literal [brackets]."""
     run_dir = tmp_path / "runs" / "bracket-run"
     p_l0 = run_dir / "models" / "llama3.2-1b" / "loop_0" / "eval_outputs.jsonl"
     p_l2 = run_dir / "models" / "gemma4-e4b" / "loop_2" / "eval_outputs.jsonl"

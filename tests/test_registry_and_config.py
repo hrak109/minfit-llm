@@ -3,15 +3,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from rightsize_llm.config import ExperimentConfig, ValidationConfig
-from rightsize_llm.models.registry import (
+from minfit_llm.config import ExperimentConfig, ValidationConfig
+from minfit_llm.models.registry import (
     list_models,
     order_students_by_size,
     recommend_teacher_for_vram,
     resolve_model,
     select_student_range,
 )
-from rightsize_llm.task import TaskSample, load_task_spec
+from minfit_llm.task import TaskSample, load_task_spec
 
 
 def test_registry_resolves_ollama_hf_and_custom_models():
@@ -69,8 +69,8 @@ def test_config_roundtrip_json_and_custom_task_plugin(tmp_path: Path):
 
 
 def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
-    from rightsize_llm.config import DataConfig, EndpointConfig, SizingTargets, TrainingConfig
-    from rightsize_llm.models.resources import (
+    from minfit_llm.config import DataConfig, EndpointConfig, SizingTargets, TrainingConfig
+    from minfit_llm.models.resources import (
         estimate_slurm_resources,
         pick_safe_default_mem,
         pick_safe_default_time,
@@ -159,8 +159,8 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
 def test_ollama_unload_all_models_evicts_every_loaded_model():
     from unittest.mock import MagicMock
 
-    from rightsize_llm.config import EndpointConfig
-    from rightsize_llm.llm.client import LLMClient
+    from minfit_llm.config import EndpointConfig
+    from minfit_llm.llm.client import LLMClient
 
     client = LLMClient(EndpointConfig(provider="ollama", model="gemma4:31b"))
     mock_get_resp = MagicMock(status_code=200)
@@ -179,8 +179,8 @@ def test_ollama_unload_all_models_evicts_every_loaded_model():
 
 
 def test_slurm_gen_single_script_and_ollama_eviction(tmp_path: Path):
-    from rightsize_llm import cli
-    from rightsize_llm.config import DataConfig, EndpointConfig, ExperimentConfig
+    from minfit_llm import cli
+    from minfit_llm.config import DataConfig, EndpointConfig, ExperimentConfig
 
     cfg_p = tmp_path / "experiment.yaml"
     cfg = ExperimentConfig(

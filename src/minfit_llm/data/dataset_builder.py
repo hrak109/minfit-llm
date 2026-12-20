@@ -10,14 +10,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from rightsize_llm.config import ExperimentConfig, expand_path
-from rightsize_llm.data.dataset_validator import (
+from minfit_llm.config import ExperimentConfig, expand_path
+from minfit_llm.data.dataset_validator import (
     ANSWER_FIELD_ALIASES,
     PROMPT_FIELD_ALIASES,
     resolve_dataset_input,
 )
-from rightsize_llm.eval.leakage import LeakageGuard, LeakageReport
-from rightsize_llm.task import TaskSample, TaskSpec, extract_json_payload
+from minfit_llm.eval.leakage import LeakageGuard, LeakageReport
+from minfit_llm.task import TaskSample, TaskSpec, extract_json_payload
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n?([\s\S]*?)```", re.IGNORECASE)
 
@@ -297,7 +297,7 @@ def build_or_load_dataset(
     if dcfg.mode not in {"direct_dataset", "prompt_answer_pairs"}:
         raise ValueError(
             f"Mode '{dcfg.mode}' is not a pre-existing dataset mode. "
-            "Use autogen-datasets first to generate or augment a dataset, then load its output in rightsize-llm."
+            "Use autogen-datasets first to generate or augment a dataset, then load its output in minfit-llm."
         )
     if not dcfg.train_path:
         raise ValueError(

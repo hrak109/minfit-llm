@@ -5,9 +5,9 @@ import math
 import re
 from dataclasses import dataclass
 
-from rightsize_llm.config import ExperimentConfig, expand_path
-from rightsize_llm.data.dataset_validator import resolve_dataset_input
-from rightsize_llm.models.registry import MODEL_REGISTRY, order_students_by_size
+from minfit_llm.config import ExperimentConfig, expand_path
+from minfit_llm.data.dataset_validator import resolve_dataset_input
+from minfit_llm.models.registry import MODEL_REGISTRY, order_students_by_size
 
 _PARAMS_B_RE = re.compile(r"(?:^|[:\-_/.])e?(\d+(?:\.\d+)?)b(?:\b|[:\-_])", re.IGNORECASE)
 _MEM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([KMGTP])?B?$", re.IGNORECASE)

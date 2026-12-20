@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from rightsize_llm.task import TaskSample, TaskSpec, ValidationResult
+from minfit_llm.task import TaskSample, TaskSpec, ValidationResult
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 

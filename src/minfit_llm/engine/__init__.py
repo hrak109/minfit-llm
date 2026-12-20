@@ -1,4 +1,4 @@
-from rightsize_llm.engine.orchestrator import (
+from minfit_llm.engine.orchestrator import (
     AdaptiveSizingEngine,
     LocalQLoRABackend,
     LoopRecord,

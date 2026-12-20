@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from rightsize_llm.task import TaskSample, TaskSpec
+from minfit_llm.task import TaskSample, TaskSpec
 
 _JSON_OBJ_RE = re.compile(r"\{[\s\S]*\}")
 

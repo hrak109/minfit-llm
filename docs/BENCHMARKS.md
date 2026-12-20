@@ -1,6 +1,6 @@
 # Empirical Benchmarks & Methodological Audit
 
-Full evaluation results, statistical tests, failure-mode taxonomy, router diagnostics, edge hardware profiling, and threats to validity for `rightsize-llm` (back to [README](../README.md)).
+Full evaluation results, statistical tests, failure-mode taxonomy, router diagnostics, edge hardware profiling, and threats to validity for **MinFit-LLM** (`minfit-llm`, back to [README](../README.md)).
 
 - **Benchmark:** `225`-prompt bilingual held-out set (`English N=112`, `Korean N=113`; `single-turn N=199`, `multi-turn/poisoned N=26`) covering grounded calorie/macro estimation, workout MET estimation, strict JSON schema adherence, and 7-tone multi-role persona following.
 - **Provenance:** `1,266` train / `225` frozen eval (`1,491` deduplicated rows, `0.0%` exact & fuzzy Jaccard overlap, SHA-256 `cc7517fa3b045001`), `Q4_K_M` GGUF, primary eval on NVIDIA L40S, SLA targets `>= 90.0%` accuracy and `>= 30.0 tok/s`.
@@ -12,10 +12,10 @@ Full evaluation results, statistical tests, failure-mode taxonomy, router diagno
 | Model | Params *(eff. / total)* | Quant (Size) | Avg Input Tokens | Pass Rate (95% CI) | Gate-1 Schema % | Gate-2 Semantic % | Throughput | P95 Latency | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`Gemma-4 31B`** *(Grounded Teacher)* | 31B | `Q4_K_M` (~20 GB) | 533.4 | **88.89%\*** `[84.89–92.89%]` | **97.33%** | **88.89%\*** | **35.6 tok/s** | 11.99 s | Full teacher prompt + Reference DB |
-| **`Gemma-4 E4B`** *(Base Prompted)* | 4.5B / 7.5B | `Q4_K_M` (6.13 GB) | 515.0 | — *(≤84.44%)* | **84.44%** `[79.54–88.89%]` | — | `20.7 tok/s`† | `22.74 s`† | Un-finetuned `gemma4:e4b` w/ full prompt + Ref DB (`81.42%` JSON G1) |
-| **`Gemma-4 E4B`** *(Distilled L1)* | 4.5B / 7.5B | `Q4_K_M` (4.97 GB) | **154.9 (-71.0%)** | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | **6.76 s** | Loop 1 (SFT + Inquisitor DPO — **`SLA_MET`**) |
-| **`Gemma-4 E2B`** *(Distilled L2)* | 2.3B / 5.1B | `Q4_K_M` (3.19 GB) | **154.9 (-71.0%)** | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | **4.78 s** | Loop 2 (SFT + 2× Inquisitor DPO) |
-| **`Llama-3.2 1B`** *(Distilled L0)* | 1.2B | `Q4_K_M` (0.75 GB) | **154.9 (-71.0%)** | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | **1.86 s** | Loop 0 SFT (`early_escalate_too_far`) |
+| **`Gemma-4 E4B`** *(Base, Prompted)* | 4.5B / 7.5B | `Q4_K_M` (6.13 GB) | 515.0 | **TBD** *(≤84.44%)* | **84.44%** `[79.54–88.89%]` | **TBD** | `20.7 tok/s`† | `22.74 s`† | Un-finetuned `gemma4:e4b` w/ full prompt + Ref DB (`81.42%` JSON G1) |
+| **`Gemma-4 E4B`** *(Distilled Student)* | 4.5B / 7.5B | `Q4_K_M` (4.97 GB) | **154.9 (-71.0%)** | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | **6.76 s** | **`SLA_MET`** (compact prompt, zero runtime RAG) |
+| **`Gemma-4 E2B`** *(Distilled Student)* | 2.3B / 5.1B | `Q4_K_M` (3.19 GB) | **154.9 (-71.0%)** | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | **4.78 s** | Compact prompt, zero runtime RAG |
+| **`Llama-3.2 1B`** *(Distilled Student)* | 1.2B | `Q4_K_M` (0.75 GB) | **154.9 (-71.0%)** | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | **1.86 s** | Compact prompt (`early_escalate_too_far`) |
 
 > [!NOTE]
 > - **Fair comparisons only:** Un-finetuned compact-prompt runs (`31B`: `31.56%`; base `E4B`: `21.78%` Gate-1) are excluded because the compact prompt omits full schemas and reference tables designed exclusively for distilled checkpoints.
@@ -54,7 +54,7 @@ Full evaluation results, statistical tests, failure-mode taxonomy, router diagno
 
 ## 3. Cross-Lingual & Multi-Turn Breakdown (`N=225`)
 
-| Slice | N | Grounded `31B`\* | `Gemma-4 E4B` (L1) | `Gemma-4 E2B` (L2) | `Llama-3.2 1B` (L0) |
+| Slice | N | Grounded `31B`\* | `Gemma-4 E4B` *(Distilled)* | `Gemma-4 E2B` *(Distilled)* | `Llama-3.2 1B` *(Distilled)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **English** | 112 | 89.29% | **96.43%** *(+7.14 vs 31B)* | 90.18% | 63.39% |
 | **Korean** | 113 | **88.50%** | 84.07% | 78.76% | 22.12% |
@@ -134,7 +134,7 @@ Measured on an **earlier archived 253-prompt checkpoint** (`Gemma-4 E2B`, `2.3B 
 | **`Q4_0`** | 3.20 GB | 82.61% (`-1.18 pts`) | 71.88% | **81.25%** | **34.09%** |
 | **`Q3_K_M`** | 3.05 GB | **64.82%** (`-18.97 pts`) | 71.88% | **50.00%** | **15.91%** |
 
-Sub-4-bit `Q3_K_M` saves only `0.22 GB` vs. `Q4_K_M` while collapsing poisoned-history robustness (`-31.25` pts) and numeric accuracy (`-18.18` pts), motivating `rightsize-llm`'s `Q4_K_M` default.
+Sub-4-bit `Q3_K_M` saves only `0.22 GB` vs. `Q4_K_M` while collapsing poisoned-history robustness (`-31.25` pts) and numeric accuracy (`-18.18` pts), motivating `minfit-llm`'s `Q4_K_M` default.
 
 ---
 

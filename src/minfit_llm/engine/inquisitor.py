@@ -9,8 +9,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
-from rightsize_llm.eval.leakage import LeakageGuard, normalize_text
-from rightsize_llm.task import TaskSample, TaskSpec
+from minfit_llm.eval.leakage import LeakageGuard, normalize_text
+from minfit_llm.task import TaskSample, TaskSpec
 
 _JSON_ARRAY_RE = re.compile(r"\[[\s\S]*\]")
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)

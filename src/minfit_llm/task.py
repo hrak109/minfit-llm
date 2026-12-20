@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rightsize_llm.config import ExperimentConfig, expand_path
+from minfit_llm.config import ExperimentConfig, expand_path
 
 JSON_BLOCK_RE = re.compile(r"```json\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _LEAKED_SPECIAL_TOKEN_RE = re.compile(
@@ -96,13 +96,13 @@ class TaskSpec:
             if not any(cat_l == rc or cat_l.startswith(rc) for rc in ref_cats):
                 return ""
         if self._ref_chunks is None:
-            from rightsize_llm.data.dataset_validator import load_domain_knowledge
+            from minfit_llm.data.dataset_validator import load_domain_knowledge
 
             rep = load_domain_knowledge(expand_path(ref_path))
             self._ref_chunks = rep.chunks if rep.ok else []
         if not self._ref_chunks:
             return ""
-        from rightsize_llm.data.dataset_validator import retrieve_reference_context
+        from minfit_llm.data.dataset_validator import retrieve_reference_context
 
         return retrieve_reference_context(
             sample.prompt,
@@ -232,7 +232,7 @@ def load_task_spec(config: ExperimentConfig) -> TaskSpec:
     if not plugin_path.exists():
         raise FileNotFoundError(f"Task plugin file not found: {plugin_path}")
 
-    mod_spec = importlib.util.spec_from_file_location("rightsize_llm_user_plugin", plugin_path)
+    mod_spec = importlib.util.spec_from_file_location("minfit_llm_user_plugin", plugin_path)
     if mod_spec is None or mod_spec.loader is None:
         raise ImportError(f"Could not load task plugin module from {plugin_path}")
     module = importlib.util.module_from_spec(mod_spec)
@@ -240,5 +240,5 @@ def load_task_spec(config: ExperimentConfig) -> TaskSpec:
 
     cls = getattr(module, cls_name, None)
     if cls is None or not issubclass(cls, TaskSpec):
-        raise TypeError(f"Plugin '{spec_str}' must expose a subclass of rightsize_llm.task.TaskSpec")
+        raise TypeError(f"Plugin '{spec_str}' must expose a subclass of minfit_llm.task.TaskSpec")
     return cls(config)

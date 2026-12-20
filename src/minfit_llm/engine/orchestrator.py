@@ -14,17 +14,17 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from rightsize_llm.config import ExperimentConfig, expand_path
-from rightsize_llm.data.dataset_builder import DatasetBundle, build_or_load_dataset
-from rightsize_llm.engine.inquisitor import InquisitorProbe, generate_inquisitor_probes
-from rightsize_llm.eval.validators import evaluate_two_gate
-from rightsize_llm.llm.client import LLMClient
-from rightsize_llm.models.registry import ModelSpec, order_students_by_size
-from rightsize_llm.reporting.report import render_leaderboard_md, render_research_report_md
-from rightsize_llm.reporting.stats import bootstrap_ci, latency_summary, mcnemar_test
-from rightsize_llm.router.onnx_router import format_router_input, train_and_export_router
-from rightsize_llm.task import TaskSample, TaskSpec, load_task_spec
-from rightsize_llm.train.qlora import run_in_subprocess
+from minfit_llm.config import ExperimentConfig, expand_path
+from minfit_llm.data.dataset_builder import DatasetBundle, build_or_load_dataset
+from minfit_llm.engine.inquisitor import InquisitorProbe, generate_inquisitor_probes
+from minfit_llm.eval.validators import evaluate_two_gate
+from minfit_llm.llm.client import LLMClient
+from minfit_llm.models.registry import ModelSpec, order_students_by_size
+from minfit_llm.reporting.report import render_leaderboard_md, render_research_report_md
+from minfit_llm.reporting.stats import bootstrap_ci, latency_summary, mcnemar_test
+from minfit_llm.router.onnx_router import format_router_input, train_and_export_router
+from minfit_llm.task import TaskSample, TaskSpec, load_task_spec
+from minfit_llm.train.qlora import run_in_subprocess
 
 
 @dataclass

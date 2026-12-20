@@ -1,9 +1,9 @@
-"""Zero-GPU end-to-end demo of rightsize-llm's adaptive sizing loop, custom TaskSpec,
+"""Zero-GPU end-to-end demo of minfit-llm's adaptive sizing loop, custom TaskSpec,
 leakage audit, DPO + Inquisitor refinement, and statistical report generation.
 
 Runs in <1 second with no GPU, no Ollama server, and no API keys:
     python examples/receipt_extractor/run_demo.py
-    rightsize inspect runs/demo-receipt-extractor --status all
+    minfit inspect runs/demo-receipt-extractor --status all
 """
 from __future__ import annotations
 
@@ -12,9 +12,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from rightsize_llm.config import ExperimentConfig
-from rightsize_llm.engine.orchestrator import AdaptiveSizingEngine
-from rightsize_llm.models.registry import ModelSpec
+from minfit_llm.config import ExperimentConfig
+from minfit_llm.engine.orchestrator import AdaptiveSizingEngine
+from minfit_llm.models.registry import ModelSpec
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_CFG = _REPO_ROOT / "examples" / "receipt_extractor" / "experiment.yaml"
@@ -105,7 +105,7 @@ def _demo_teacher(messages: list[dict[str, str]]) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Zero-GPU rightsize-llm receipt extractor demo")
+    parser = argparse.ArgumentParser(description="Zero-GPU minfit-llm receipt extractor demo")
     parser.add_argument("--out", default="runs/demo-receipt-extractor", help="Output directory for demo artifacts")
     args = parser.parse_args()
 
@@ -132,7 +132,7 @@ def main() -> None:
     print("\n" + (run_dir / "LEADERBOARD.md").read_text(encoding="utf-8"))
     print(f"Winner: {summary['winner_model']} (loop {summary['winner_loop']})")
     print(f"Artifacts: {run_dir / 'REPORT.md'} | {run_dir / 'eval_outputs.jsonl'}")
-    print(f"Browse outputs with: rightsize inspect {run_dir} --status all")
+    print(f"Browse outputs with: minfit inspect {run_dir} --status all")
 
 
 if __name__ == "__main__":

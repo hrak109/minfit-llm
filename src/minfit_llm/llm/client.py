@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from rightsize_llm.config import EndpointConfig
+from minfit_llm.config import EndpointConfig
 
 _THINK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _THOUGHT_RE = re.compile(r"<\|thought\|>[\s\S]*?<\|/thought\|>", re.IGNORECASE)

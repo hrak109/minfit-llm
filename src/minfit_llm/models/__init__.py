@@ -1,4 +1,4 @@
-from rightsize_llm.models.registry import (
+from minfit_llm.models.registry import (
     MODEL_REGISTRY,
     ModelSpec,
     list_models,

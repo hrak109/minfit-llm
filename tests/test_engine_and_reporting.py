@@ -6,11 +6,11 @@ from pathlib import Path
 
 import numpy as np
 
-from rightsize_llm.config import DataConfig, ExperimentConfig, SizingTargets, ValidationConfig
-from rightsize_llm.engine.orchestrator import AdaptiveSizingEngine
-from rightsize_llm.models.registry import ModelSpec
-from rightsize_llm.reporting.stats import bootstrap_ci, mcnemar_test
-from rightsize_llm.router.onnx_router import calibrate_temperature, sweep_routing_threshold
+from minfit_llm.config import DataConfig, ExperimentConfig, SizingTargets, ValidationConfig
+from minfit_llm.engine.orchestrator import AdaptiveSizingEngine
+from minfit_llm.models.registry import ModelSpec
+from minfit_llm.reporting.stats import bootstrap_ci, mcnemar_test
+from minfit_llm.router.onnx_router import calibrate_temperature, sweep_routing_threshold
 
 
 class _MockBackend:
@@ -162,7 +162,7 @@ def test_stats_and_router_calibration():
 def test_cli_doctor_inspect_and_slurm_gen(tmp_path: Path):
     from typer.testing import CliRunner
 
-    from rightsize_llm.cli import app
+    from minfit_llm.cli import app
 
     runner = CliRunner()
     data_path = _make_sample_dataset(tmp_path, n=6)
@@ -196,7 +196,7 @@ def test_cli_doctor_inspect_and_slurm_gen(tmp_path: Path):
 
 
 def test_final_turn_only_loss_masking_excludes_poisoned_prior_turns():
-    from rightsize_llm.train.qlora import mask_to_final_response_only
+    from minfit_llm.train.qlora import mask_to_final_response_only
 
     # Simulate a 2-turn conversation with response header [99, 100]:
     # Turn 1 (poisoned assistant): [1, 2, 99, 100, 10, 11]
@@ -208,8 +208,8 @@ def test_final_turn_only_loss_masking_excludes_poisoned_prior_turns():
 
 
 def test_inquisitor_probe_generation_filters_leakage_and_invalid_outputs():
-    from rightsize_llm.engine.inquisitor import generate_inquisitor_probes
-    from rightsize_llm.task import TaskSpec
+    from minfit_llm.engine.inquisitor import generate_inquisitor_probes
+    from minfit_llm.task import TaskSpec
 
     cfg = ExperimentConfig(
         name="inq-unit",
@@ -282,8 +282,8 @@ def test_inquisitor_probe_generation_filters_leakage_and_invalid_outputs():
 
 
 def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
-    from rightsize_llm.config import TrainingConfig
-    from rightsize_llm.reporting.report import render_leaderboard_md, render_research_report_md
+    from minfit_llm.config import TrainingConfig
+    from minfit_llm.reporting.report import render_leaderboard_md, render_research_report_md
 
     data_path = _make_sample_dataset(tmp_path, n=20)
     cfg = ExperimentConfig(
@@ -357,7 +357,7 @@ def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
 
 def test_final_candidate_runs_dpo_instead_of_early_escalate(tmp_path: Path):
     """Earlier candidates early-escalate when too far below target, but the final candidate still runs DPO."""
-    from rightsize_llm.config import TrainingConfig
+    from minfit_llm.config import TrainingConfig
 
     data_path = _make_sample_dataset(tmp_path, n=20)
     cfg = ExperimentConfig(
@@ -395,8 +395,8 @@ def test_final_candidate_runs_dpo_instead_of_early_escalate(tmp_path: Path):
 
 
 def test_inquisitor_truncation_recovery_and_teacher_system_prompt_preservation():
-    from rightsize_llm.engine.inquisitor import _parse_probe_specs, generate_inquisitor_probes
-    from rightsize_llm.task import TaskSpec
+    from minfit_llm.engine.inquisitor import _parse_probe_specs, generate_inquisitor_probes
+    from minfit_llm.task import TaskSpec
 
     # 1. Truncated JSON array still recovers all completed probe objects before cutoff
     truncated = (
@@ -454,8 +454,8 @@ def test_inquisitor_truncation_recovery_and_teacher_system_prompt_preservation()
 def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: Path):
     from unittest.mock import MagicMock
 
-    from rightsize_llm.config import EndpointConfig, TrainingConfig
-    from rightsize_llm.llm.client import LLMClient
+    from minfit_llm.config import EndpointConfig, TrainingConfig
+    from minfit_llm.llm.client import LLMClient
 
     # 1. Exact Ollama eval_count / eval_duration telemetry in LLMClient.chat
     client = LLMClient(EndpointConfig(provider="ollama", model="gemma4:e2b"))
@@ -527,8 +527,8 @@ def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: P
 
 
 def test_gate2_gt_alignment_prompt_and_stale_resume_sha256_invalidation(tmp_path: Path):
-    from rightsize_llm.eval.validators import build_gate2_messages
-    from rightsize_llm.task import TaskSample
+    from minfit_llm.eval.validators import build_gate2_messages
+    from minfit_llm.task import TaskSample
 
     msgs = build_gate2_messages(
         TaskSample(prompt="Log my lunch", answer="Sure! Please verify the details below:\n[]"),
@@ -595,7 +595,7 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
     import sys
     import types
 
-    from rightsize_llm.router.onnx_router import train_and_export_router
+    from minfit_llm.router.onnx_router import train_and_export_router
 
     labels_path = tmp_path / "router_labels.jsonl"
     labels_path.write_text(
@@ -743,7 +743,7 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
 
 def test_dpo_regression_rolls_back_to_best_adapter(tmp_path: Path):
     """If Loop 1 DPO regresses below Loop 0 SFT, Loop 2 DPO trains from Loop 0's best_adapter."""
-    from rightsize_llm.config import TrainingConfig
+    from minfit_llm.config import TrainingConfig
 
     class _TrackingBackend(_MockBackend):
         def __init__(self, *args, **kwargs):
@@ -792,8 +792,8 @@ def test_dpo_regression_rolls_back_to_best_adapter(tmp_path: Path):
 
 
 def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
-    from rightsize_llm.config import TrainingConfig
-    from rightsize_llm.llm.client import strip_thoughts
+    from minfit_llm.config import TrainingConfig
+    from minfit_llm.llm.client import strip_thoughts
 
     assert strip_thoughts("<|channel>thought\nhidden reasoning\n<channel|>Visible answer") == "Visible answer"
 
@@ -851,8 +851,8 @@ def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
 
 
 def test_inquisitor_preserves_language_and_role_header():
-    from rightsize_llm.engine.inquisitor import generate_inquisitor_probes
-    from rightsize_llm.task import TaskSpec
+    from minfit_llm.engine.inquisitor import generate_inquisitor_probes
+    from minfit_llm.task import TaskSpec
 
     cfg = ExperimentConfig(
         name="inq-lang-role",
@@ -905,7 +905,7 @@ def test_inquisitor_preserves_language_and_role_header():
 
 
 def test_format_router_input_includes_metadata_and_stays_backwards_compatible():
-    from rightsize_llm.router.onnx_router import format_router_input
+    from minfit_llm.router.onnx_router import format_router_input
 
     # Backwards-compatible default
     assert format_router_input("general", "  hello world  ") == "[cat:general] hello world"

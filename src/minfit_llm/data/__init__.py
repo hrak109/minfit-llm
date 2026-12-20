@@ -1,4 +1,4 @@
-from rightsize_llm.data.dataset_builder import (
+from minfit_llm.data.dataset_builder import (
     DatasetBundle,
     build_or_load_dataset,
 )

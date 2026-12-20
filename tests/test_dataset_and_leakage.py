@@ -4,12 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from rightsize_llm.config import DataConfig, ExperimentConfig, ValidationConfig
-from rightsize_llm.data.dataset_builder import build_or_load_dataset
-from rightsize_llm.data.dataset_validator import load_dataset_manifest, resolve_dataset_input
-from rightsize_llm.eval.leakage import LeakageGuard
-from rightsize_llm.eval.validators import build_gate2_messages, evaluate_two_gate
-from rightsize_llm.task import TaskSample, TaskSpec
+from minfit_llm.config import DataConfig, ExperimentConfig, ValidationConfig
+from minfit_llm.data.dataset_builder import build_or_load_dataset
+from minfit_llm.data.dataset_validator import load_dataset_manifest, resolve_dataset_input
+from minfit_llm.eval.leakage import LeakageGuard
+from minfit_llm.eval.validators import build_gate2_messages, evaluate_two_gate
+from minfit_llm.task import TaskSample, TaskSpec
 
 
 def test_leakage_guard_catches_exact_and_fuzzy_overlaps():

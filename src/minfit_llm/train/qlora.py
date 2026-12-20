@@ -14,8 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from rightsize_llm.config import TrainingConfig
-from rightsize_llm.models.registry import ModelSpec
+from minfit_llm.config import TrainingConfig
+from minfit_llm.models.registry import ModelSpec
 
 
 def _release_torch_vram(*objs: Any) -> None:
@@ -346,7 +346,7 @@ def export_to_gguf(
     try:
         model, tokenizer, _ = load_trainable_model(model_spec, train_cfg, adapter_dir=str(adapter_dir))
         txt_tok = getattr(tokenizer, "tokenizer", tokenizer)
-        with tempfile.TemporaryDirectory(prefix="rightsize_gguf_", dir=str(out_dir.resolve())) as tmp_s:
+        with tempfile.TemporaryDirectory(prefix="minfit_gguf_", dir=str(out_dir.resolve())) as tmp_s:
             orig_cwd = os.getcwd()
             try:
                 os.chdir(tmp_s)
@@ -422,7 +422,7 @@ def export_to_gguf(
 
 def run_in_subprocess(action: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Execute SFT, DPO, or GGUF export in an isolated child process so the OS reclaims 100% of host RAM & VRAM on exit."""
-    with tempfile.TemporaryDirectory(prefix=f"rightsize_{action}_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix=f"minfit_{action}_") as tmp_dir:
         req_path = Path(tmp_dir) / "request.json"
         res_path = Path(tmp_dir) / "result.json"
         req_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -431,7 +431,7 @@ def run_in_subprocess(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         worker_env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
         worker_env.setdefault("TOKENIZERS_PARALLELISM", "false")
         proc = subprocess.run(
-            [sys.executable, "-m", "rightsize_llm.train.qlora", action, str(req_path), str(res_path)],
+            [sys.executable, "-m", "minfit_llm.train.qlora", action, str(req_path), str(res_path)],
             env=worker_env,
             check=False,
         )

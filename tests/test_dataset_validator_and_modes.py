@@ -4,15 +4,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from rightsize_llm.config import DataConfig, ExperimentConfig
-from rightsize_llm.data.dataset_builder import build_or_load_dataset
-from rightsize_llm.data.dataset_validator import (
+from minfit_llm.config import DataConfig, ExperimentConfig
+from minfit_llm.data.dataset_builder import build_or_load_dataset
+from minfit_llm.data.dataset_validator import (
     load_domain_knowledge,
     retrieve_reference_context,
     validate_dataset_file,
 )
-from rightsize_llm.eval.validators import evaluate_two_gate
-from rightsize_llm.task import TaskSample, TaskSpec
+from minfit_llm.eval.validators import evaluate_two_gate
+from minfit_llm.task import TaskSample, TaskSpec
 
 
 def test_validate_openai_chat_multiturn_and_per_sample_system(tmp_path: Path):

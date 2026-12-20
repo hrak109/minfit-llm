@@ -1,4 +1,4 @@
-"""Interactive Rich terminal UI (`rightsize ui`) for SSH and local cluster workflows."""
+"""Interactive Rich terminal UI (`minfit ui`) for SSH and local cluster workflows."""
 from __future__ import annotations
 
 import json
@@ -88,7 +88,7 @@ def _enable_q_cancel() -> Iterator[None]:
 
 def _state_file() -> Path:
     cfg_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return cfg_root / "rightsize-llm" / "tui_state.json"
+    return cfg_root / "minfit-llm" / "tui_state.json"
 
 
 def _load_tui_state() -> dict[str, str]:
@@ -162,7 +162,7 @@ def _detect_local_gpu_vram() -> tuple[str, float] | None:
 
 def _parse_student_selection(raw: str, displayed: list) -> list:
     """Parse 'all', comma-separated keys/numbers ('gemma4-e2b,4'), or index ranges ('4-7'), sorted ascending."""
-    from rightsize_llm.models.registry import order_students_by_size
+    from minfit_llm.models.registry import order_students_by_size
 
     txt = raw.strip()
     if not txt or txt.lower() == "all":
@@ -220,7 +220,7 @@ def _render_preview_samples(console: Console, samples: list[dict], title: str = 
 
 
 def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> None:
-    from rightsize_llm.data.dataset_validator import (
+    from minfit_llm.data.dataset_validator import (
         SMALL_DATASET_THRESHOLD,
         load_domain_knowledge,
         resolve_dataset_input,
@@ -359,7 +359,7 @@ def _configure_dataset_step(console: Console, cli, state: dict[str, str]) -> Non
 
 def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) -> None:
     if choice == "1":
-        from rightsize_llm.models.registry import list_models, recommend_teacher_for_vram
+        from minfit_llm.models.registry import list_models, recommend_teacher_for_vram
 
         install_raw, install_path = _prompt_path(
             console,
@@ -497,7 +497,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
         else:
             console.print("[yellow]Empty token ignored.[/yellow]")
     elif choice == "3":
-        from rightsize_llm.models.registry import list_models
+        from minfit_llm.models.registry import list_models
 
         max_p_raw = Prompt.ask(
             "Max student model size you are willing to accept (in billions of params, e.g. 8, or press Enter for all)",
@@ -552,7 +552,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
     elif choice == "4":
         _configure_dataset_step(console, cli, state)
     elif choice == "5":
-        from rightsize_llm.config import ExperimentConfig
+        from minfit_llm.config import ExperimentConfig
 
         spec_p = Path(state["dataset_spec"]) if state.get("dataset_spec") else Path("dataset_spec.json")
         if not spec_p.exists():
@@ -592,7 +592,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
         cli.doctor(config_path=cfg_p)
         state["doctor"] = "checked"
     elif choice == "7":
-        from rightsize_llm.config import ExperimentConfig
+        from minfit_llm.config import ExperimentConfig
 
         saved_cfg = Path(os.path.expandvars(state["config"])).expanduser() if state.get("config") else None
         if saved_cfg and saved_cfg.exists():
@@ -627,7 +627,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
             state["run"] = "done"
             state["run_dir"] = cfg.output_dir
         else:
-            from rightsize_llm.models.resources import (
+            from minfit_llm.models.resources import (
                 estimate_slurm_resources,
                 pick_safe_default_mem,
                 pick_safe_default_time,
@@ -738,7 +738,7 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
                 "(if --constraint isn't supported, use --gres=gpu:<type>:1 directly).[/dim]"
             )
             console.print(
-                f"[dim]Standalone GPU command (if using your own job script): rightsize run \"{cfg_p}\" --resume[/dim]"
+                f"[dim]Standalone GPU command (if using your own job script): minfit run \"{cfg_p}\" --resume[/dim]"
             )
             state["slurm"] = str(out)
             state["run_dir"] = cfg.output_dir
@@ -803,14 +803,14 @@ def _dispatch_choice(choice: str, console: Console, cli, state: dict[str, str]) 
 
 
 def _ensure_global_cli_shims() -> None:
-    """Best-effort symlink of venv `rightsize` binaries into ~/.local/bin so future shells don't need `source .venv/bin/activate`."""
+    """Best-effort symlink of venv `minfit` binaries into ~/.local/bin so future shells don't need `source .venv/bin/activate`."""
     if os.name != "posix":
         return
     try:
         bin_dir = Path(sys.executable).resolve().parent
         local_bin = Path.home() / ".local" / "bin"
         local_bin.mkdir(parents=True, exist_ok=True)
-        for cmd in ("rightsize", "rightsize-llm"):
+        for cmd in ("minfit", "minfit-llm"):
             src = bin_dir / cmd
             dst = local_bin / cmd
             if src.exists() and (not dst.exists() or dst.is_symlink()):
@@ -825,7 +825,7 @@ def _ensure_global_cli_shims() -> None:
 
 def launch_tui() -> None:
     """Launch menu-driven Rich terminal dashboard."""
-    from rightsize_llm import cli
+    from minfit_llm import cli
 
     _ensure_global_cli_shims()
     console = Console()
@@ -876,7 +876,7 @@ def launch_tui() -> None:
         console.print(
             Panel(
                 menu,
-                title="[bold cyan]rightsize-llm — Terminal Console[/bold cyan]",
+                title="[bold cyan]MinFit-LLM — Terminal Console[/bold cyan]",
                 subtitle="Setup -> Dataset & Experiment -> Results  |  Type 'q' at any prompt to cancel/quit",
                 border_style="cyan",
             )

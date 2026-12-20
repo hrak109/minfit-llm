@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rightsize-llm"
+name = "minfit-llm"
 version = "0.1.0"
-description = "Grounded LLM distillation, iterative Two-Gate + DPO refinement, automated model right-sizing, and optional ONNX complexity routing."
+description = "Grounded LLM distillation, iterative Two-Gate + DPO refinement, automated minimum-fit model sizing, and optional ONNX complexity routing."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -13,7 +13,8 @@ keywords = [
     "llm",
     "fine-tuning",
     "distillation",
-    "right-sizing",
+    "model-sizing",
+    "minfit",
     "qlora",
     "dpo",
     "gguf",
@@ -74,8 +75,8 @@ docs = [
 ]
 
 [project.scripts]
-rightsize = "rightsize_llm.cli:app"
-rightsize-llm = "rightsize_llm.cli:app"
+minfit = "minfit_llm.cli:app"
+minfit-llm = "minfit_llm.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
