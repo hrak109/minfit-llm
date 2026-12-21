@@ -27,6 +27,29 @@ def bootstrap_ci(
     return mean_pct, lo, hi
 
 
+def paired_bootstrap_delta_ci(
+    a_outcomes: list[bool],
+    b_outcomes: list[bool],
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    """Return (delta_pct, ci_low_pct, ci_high_pct) for paired (a - b) via bootstrap resampling."""
+    n = min(len(a_outcomes), len(b_outcomes))
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    diff = np.asarray(a_outcomes[:n], dtype=np.float64) - np.asarray(b_outcomes[:n], dtype=np.float64)
+    delta_pct = round(100.0 * float(np.mean(diff)), 2)
+    if n == 1:
+        return delta_pct, delta_pct, delta_pct
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(n_resamples, n))
+    means = 100.0 * np.mean(diff[idx], axis=1)
+    lo = round(float(np.percentile(means, 100.0 * (alpha / 2.0))), 2)
+    hi = round(float(np.percentile(means, 100.0 * (1.0 - alpha / 2.0))), 2)
+    return delta_pct, lo, hi
+
+
 def mcnemar_test(prev_outcomes: list[bool], curr_outcomes: list[bool]) -> dict[str, float | int]:
     """Exact two-sided McNemar's test (with continuity-corrected chi2 fallback) on paired eval outcomes."""
     n = min(len(prev_outcomes), len(curr_outcomes))

@@ -182,3 +182,55 @@ def test_gate2_messages_include_system_instructions_and_benchmark_tolerance():
     assert "benchmark" in msgs[0]["content"].lower()
     assert "paraphrases" in msgs[0]["content"].lower()
     assert "System Instructions:\nRole: cal_tracker | Tone: casual | Lang: English" in msgs[1]["content"]
+
+
+def test_reload_exported_eval_set_preserves_system_history_and_metadata(tmp_path: Path):
+    import json
+
+    tr_path = tmp_path / "train.jsonl"
+    ev_path = tmp_path / "eval_set.jsonl"
+    tr_path.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "system", "content": "Role: helper | Tone: concise"},
+                    {"role": "user", "content": "What is 2 + 2?"},
+                    {"role": "assistant", "content": "4"},
+                ],
+                "meta": {"category": "math", "language": "English"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ev_path.write_text(
+        json.dumps(
+            {
+                "prompt": "What is 3 + 5?",
+                "answer": "8",
+                "category": "math",
+                "history": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+                "student_messages": [
+                    {"role": "system", "content": "Role: helper | Tone: formal"},
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello"},
+                    {"role": "user", "content": "What is 3 + 5?"},
+                ],
+                "metadata": {"role": "helper", "tone": "formal", "language": "English"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = ExperimentConfig(
+        name="reload-eval",
+        output_dir=str(tmp_path / "run_reload"),
+        data=DataConfig(mode="direct_dataset", train_path=str(tr_path), eval_path=str(ev_path)),
+    )
+    bundle = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=tmp_path / "run_reload")
+    assert bundle.eval_count == 1
+    reloaded = json.loads(bundle.eval_path.read_text(encoding="utf-8").strip())
+    assert reloaded["student_messages"][0] == {"role": "system", "content": "Role: helper | Tone: formal"}
+    assert reloaded["history"] == [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+    assert reloaded["metadata"] == {"role": "helper", "tone": "formal", "language": "English"}
+    assert "metadata" not in reloaded["metadata"]

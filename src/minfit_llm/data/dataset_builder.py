@@ -178,12 +178,28 @@ def _record_to_sample(rec: dict, cfg: ExperimentConfig) -> TaskSample:
                 a_val = rec.get(alias)
                 break
     sys_val = str(rec.get("system_prompt") or "").strip() or None
+    if not sys_val and isinstance(rec.get("student_messages"), list):
+        sys_msgs = [
+            m
+            for m in rec["student_messages"]
+            if isinstance(m, dict) and m.get("role") == "system" and str(m.get("content", "")).strip()
+        ]
+        if sys_msgs:
+            sys_val = str(sys_msgs[0]["content"]).strip()
+    if isinstance(rec.get("metadata"), dict):
+        meta_out = dict(rec["metadata"])
+    else:
+        meta_out = {
+            k: v
+            for k, v in rec.items()
+            if k not in {dcfg.prompt_field, dcfg.answer_field, "history", "student_messages", "system_prompt"}
+        }
     return TaskSample(
         prompt=str(p_val or "").strip(),
         answer=str(a_val).strip() if a_val is not None else None,
         category=str(rec.get(dcfg.category_field, "general")),
         history=list(rec.get("history") or []),
-        metadata={k: v for k, v in rec.items() if k not in {dcfg.prompt_field, dcfg.answer_field}},
+        metadata=meta_out,
         system_prompt=sys_val,
     )
 

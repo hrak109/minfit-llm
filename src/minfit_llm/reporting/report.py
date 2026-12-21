@@ -11,7 +11,11 @@ def _resolve_loop_summary(run_summary: dict[str, Any]) -> dict[str, Any]:
         return run_summary["loop_summary"]
     history = run_summary.get("history") or []
     non_pruned = [
-        h for h in history if not str(h.get("decision", "")).startswith("pruned:") and h.get("loop_type") != "pruned"
+        h
+        for h in history
+        if not str(h.get("decision", "")).startswith("pruned:")
+        and h.get("loop_type") not in ("pruned", "base_zero_shot")
+        and int(h.get("loop", 0)) >= 0
     ]
     sft_loops = sum(1 for h in non_pruned if int(h.get("loop", 0)) == 0)
     dpo_loops = sum(1 for h in non_pruned if int(h.get("loop", 0)) >= 1)
@@ -35,7 +39,8 @@ def _resolve_loop_summary(run_summary: dict[str, Any]) -> dict[str, Any]:
             },
         )
         is_pruned = str(h.get("decision", "")).startswith("pruned:") or h.get("loop_type") == "pruned"
-        if not is_pruned:
+        is_base = h.get("loop_type") == "base_zero_shot" or int(h.get("loop", 0)) < 0
+        if not is_pruned and not is_base:
             if int(h.get("loop", 0)) == 0:
                 entry["sft_loops"] += 1
             else:
@@ -65,6 +70,8 @@ def _format_loop_cell(rec: dict[str, Any]) -> str:
     ltype = rec.get("loop_type")
     if ltype == "pruned" or dec.startswith("pruned:"):
         return f"{lp} (pruned)"
+    if ltype == "base_zero_shot" or lp == -1:
+        return "Base (0-shot)"
     if lp == 0:
         return "0 (SFT)"
     dpo_p = int(rec.get("dpo_pairs", 0))

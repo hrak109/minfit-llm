@@ -1,0 +1,67 @@
+name: tool-calling-without-ref
+output_dir: runs/tool-calling-without-ref
+system_prompt: >-
+  Select the single best tool and arguments for the user request.
+  Output ONLY one compact JSON object: {"name":"<function_name>","arguments":{...}}
+task_plugin: examples/tool_calling_benchmark/tool_calling_task.py:ToolCallingTask
+workers: 1
+
+teacher:
+  provider: ollama
+  base_url: http://127.0.0.1:11434/v1
+  model: qwen3.8:27b
+  timeout_sec: 180.0
+  num_ctx: 4096
+
+students:
+  - llama3.2-1b
+  - qwen2.5-1.5b
+
+data:
+  mode: direct_dataset
+  train_path: data/tool_calling/train.jsonl
+  eval_path: data/tool_calling/eval.jsonl
+  reference_knowledge_path: null
+  has_per_sample_system: true
+  seed: 42
+
+validation:
+  check_repetition: true
+  check_special_tokens: true
+  check_garbled: true
+  check_prompt_echo: true
+  check_balanced_fences: true
+  auto_json: false
+  max_length_ratio: 6.0
+  semantic_judge: false
+
+training:
+  load_in_4bit: true
+  lora_r: 32
+  lora_alpha: 64
+  max_seq_length: 1024
+  sft_epochs: 2
+  dpo_epochs: 2
+  dpo_lr: 1.5e-5
+  dpo_rpo_alpha: 0.2
+  dpo_min_steps: 16
+  quants:
+    - q4_k_m
+  inquisitor_enabled: true
+  inquisitor_probes_per_loop: 20
+  dpo_mine_max_prompts: 300
+  train_final_turn_only: true
+
+targets:
+  min_accuracy_pct: 85.0
+  min_tokens_per_sec: 40.0
+  max_params_b: 3.0
+  search_strategy: ascending
+  max_loops_per_model: 3
+  min_marginal_gain_pct: 1.0
+  patience: 2
+  early_escalate_gap_pct: 35.0
+  eval_zero_shot_base: true
+
+router:
+  enabled: false

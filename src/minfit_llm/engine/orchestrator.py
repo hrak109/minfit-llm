@@ -237,6 +237,31 @@ class LocalQLoRABackend:
         )
         subprocess.run([ollama_bin, "create", tag, "-f", "Modelfile"], cwd=str(gguf_dir), capture_output=True, text=True)
 
+    def ensure_base_model(self, spec: ModelSpec) -> bool:
+        """Ensure the untuned base Ollama tag is available locally for optional Loop -1 baseline eval."""
+        if self.config.student_inference.provider != "ollama":
+            return True
+        tag = spec.ollama_tag
+        try:
+            resp = self.client._client.get(f"{self.client._ollama_root()}/api/tags", timeout=5.0)
+            if resp.status_code == 200:
+                names = {m.get("name", "") for m in (resp.json().get("models") or [])}
+                if tag in names or f"{tag}:latest" in names:
+                    return True
+        except Exception:
+            pass
+        scratch_bin = Path(os.environ.get("SCRATCH", str(Path.home() / "scratch"))) / "ollama" / "bin" / "ollama"
+        local_bin = Path.home() / ".local" / "ollama" / "bin" / "ollama"
+        ollama_bin = (
+            os.environ.get("OLLAMA_BIN")
+            or shutil.which("ollama")
+            or (str(scratch_bin) if scratch_bin.exists() else None)
+            or (str(local_bin) if local_bin.exists() else None)
+            or "ollama"
+        )
+        proc = subprocess.run([ollama_bin, "pull", tag], capture_output=True, text=True)
+        return proc.returncode == 0
+
 
 class AdaptiveSizingEngine:
     """Orchestrates dataset prep, iterative SFT/DPO sizing, verification, reporting, and optional routing."""
@@ -572,9 +597,17 @@ class AdaptiveSizingEngine:
             [rec for (mk, _), rec in completed.items() if mk == spec.key],
             key=lambda r: r.loop,
         )
-        if prior_for_model:
-            best_prev = max(prior_for_model, key=lambda r: r.pass_rate_pct)
-            last_prev = prior_for_model[-1]
+        prior_base = [r for r in prior_for_model if r.loop == -1 or r.loop_type == "base_zero_shot"]
+        prior_train = [r for r in prior_for_model if r.loop >= 0 and r.loop_type != "base_zero_shot"]
+
+        if any(r.decision == "SLA_MET_ZERO_SHOT" for r in prior_base):
+            base_win = next(r for r in prior_base if r.decision == "SLA_MET_ZERO_SHOT")
+            self.progress(f"[RESUME] {spec.key} already met SLA zero-shot ({base_win.pass_rate_pct}%).")
+            return True, base_win, spec.ollama_tag
+
+        if prior_train:
+            best_prev = max(prior_train, key=lambda r: r.pass_rate_pct)
+            last_prev = prior_train[-1]
             if last_prev.decision == "SLA_MET":
                 tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
                 if hasattr(self.backend, "ensure_tag"):
@@ -585,6 +618,76 @@ class AdaptiveSizingEngine:
                 tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
                 self.progress(f"[RESUME] Skipping completed {spec.key} (decision={last_prev.decision}).")
                 return False, best_prev, tag
+
+        model_root = self.run_dir / "models" / spec.key
+        best_rec: LoopRecord | None = None
+        best_tag = ""
+        best_outcomes: list[bool] | None = None
+        best_adapter: Path | None = None
+        current_adapter: Path | None = None
+        no_improve_streak = 0
+        start_loop = 0
+
+        # Optional Loop -1: Zero-shot untuned base model evaluation (proves distillation lift or exits early)
+        if targets.eval_zero_shot_base and not prior_base and not prior_train:
+            base_ready = True
+            if hasattr(self.backend, "ensure_base_model"):
+                base_ready = bool(self.backend.ensure_base_model(spec))
+            if base_ready:
+                self.progress(f"[{spec.key} | Base (0-shot)] Evaluating untuned '{spec.ollama_tag}' baseline...")
+                try:
+                    ev_base = self._evaluate_served_model(spec.ollama_tag, eval_rows)
+                    base_dir = model_root / "loop_-1"
+                    base_dir.mkdir(parents=True, exist_ok=True)
+                    with (base_dir / "eval_outputs.jsonl").open("w", encoding="utf-8") as bef:
+                        for er in ev_base.all_rows:
+                            bef.write(
+                                json.dumps(
+                                    {"model_key": spec.key, "loop": -1, "loop_type": "base_zero_shot", **er},
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+                    b_acc = ev_base.pass_rate_pct >= targets.min_accuracy_pct
+                    b_tps = (targets.min_tokens_per_sec is None) or (ev_base.avg_tokens_per_sec >= targets.min_tokens_per_sec)
+                    b_lat = (targets.max_p95_latency_ms is None) or (ev_base.p95_latency_ms <= targets.max_p95_latency_ms)
+                    b_wt = (targets.max_weights_gb is None) or (spec.est_q4_size_gb <= targets.max_weights_gb)
+                    b_met = b_acc and b_tps and b_lat and b_wt
+                    base_rec = LoopRecord(
+                        model_key=spec.key,
+                        params_b=spec.params_b,
+                        quant=self.config.training.quants[0],
+                        loop=-1,
+                        pass_rate_pct=ev_base.pass_rate_pct,
+                        ci_low_pct=ev_base.ci_low_pct,
+                        ci_high_pct=ev_base.ci_high_pct,
+                        gate1_pct=ev_base.gate1_pct,
+                        gate2_pct=ev_base.gate2_pct,
+                        p95_latency_ms=ev_base.p95_latency_ms,
+                        avg_latency_ms=ev_base.avg_latency_ms,
+                        avg_tokens_per_sec=ev_base.avg_tokens_per_sec,
+                        weights_gb=spec.est_q4_size_gb,
+                        decision="SLA_MET_ZERO_SHOT" if b_met else "base_baseline",
+                        loop_type="base_zero_shot",
+                        by_category=ev_base.by_category,
+                        error_breakdown=ev_base.error_breakdown,
+                        sample_failures=ev_base.sample_failures,
+                    )
+                    history.append(base_rec)
+                    self._persist_reports(bundle, history, base_rec if b_met else None, base_rec)
+                    self.progress(
+                        f"[{spec.key} | Base (0-shot)] Pass={ev_base.pass_rate_pct}% "
+                        f"[{ev_base.ci_low_pct}-{ev_base.ci_high_pct}%] | Speed={ev_base.avg_tokens_per_sec} tok/s "
+                        f"-> {base_rec.decision}"
+                    )
+                    if b_met:
+                        return True, base_rec, spec.ollama_tag
+                    best_rec = base_rec
+                    best_outcomes = list(ev_base.outcomes)
+                except Exception as exc:
+                    self.progress(f"[{spec.key} | Base (0-shot)] Skipping base baseline eval ({exc}).")
+            else:
+                self.progress(f"[{spec.key} | Base (0-shot)] Could not pull '{spec.ollama_tag}'; skipping base baseline.")
 
         feasible, pre_p95, pre_reason = self.backend.preflight_check(spec, eval_rows)
         if not feasible:
@@ -609,18 +712,9 @@ class AdaptiveSizingEngine:
             self.progress(f"[PRUNED] {spec.key} ({spec.params_b}B): {pre_reason}")
             return False, None, ""
 
-        model_root = self.run_dir / "models" / spec.key
-        best_rec: LoopRecord | None = None
-        best_tag = ""
-        best_outcomes: list[bool] | None = None
-        best_adapter: Path | None = None
-        current_adapter: Path | None = None
-        no_improve_streak = 0
-        start_loop = 0
-
-        if prior_for_model:
-            last_prev = prior_for_model[-1]
-            best_prev = max(prior_for_model, key=lambda r: r.pass_rate_pct)
+        if prior_train:
+            last_prev = prior_train[-1]
+            best_prev = max(prior_train, key=lambda r: r.pass_rate_pct)
             cand_adapter = model_root / f"loop_{last_prev.loop}" / ("sft" if last_prev.loop == 0 else "dpo") / "final"
             best_cand_adapter = model_root / f"loop_{best_prev.loop}" / ("sft" if best_prev.loop == 0 else "dpo") / "final"
             if best_cand_adapter.exists() or cand_adapter.exists():
@@ -629,7 +723,7 @@ class AdaptiveSizingEngine:
                 best_adapter = best_cand_adapter if best_cand_adapter.exists() else current_adapter
                 best_rec = best_prev
                 best_tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
-                for prev_r in reversed(prior_for_model):
+                for prev_r in reversed(prior_train):
                     if prev_r.decision == "marginal_continue":
                         no_improve_streak += 1
                     else:
@@ -758,7 +852,7 @@ class AdaptiveSizingEngine:
                 decision = "SLA_MET"
             elif has_larger_candidate and loop_idx == 0 and ev.pass_rate_pct < (targets.min_accuracy_pct - targets.early_escalate_gap_pct):
                 decision = "early_escalate_too_far"
-            elif best_rec and delta_pct < targets.min_marginal_gain_pct:
+            elif best_rec and best_rec.loop >= 0 and delta_pct < targets.min_marginal_gain_pct:
                 no_improve_streak += 1
                 if no_improve_streak >= targets.patience:
                     decision = "marginal_stop"
@@ -804,7 +898,7 @@ class AdaptiveSizingEngine:
                 f"| Speed={ev.avg_tokens_per_sec} tok/s | P95={ev.p95_latency_ms}ms | Size={weights_gb}GB -> {decision}"
             )
 
-            if best_rec is None or ev.pass_rate_pct >= best_rec.pass_rate_pct:
+            if best_rec is None or best_rec.loop < 0 or ev.pass_rate_pct >= best_rec.pass_rate_pct:
                 prev_best_tag = best_tag
                 best_rec = rec
                 best_tag = served_tag
@@ -828,7 +922,13 @@ class AdaptiveSizingEngine:
 
     @staticmethod
     def _build_loop_summary(history: list[LoopRecord]) -> dict[str, Any]:
-        non_pruned = [h for h in history if not h.decision.startswith("pruned:") and h.loop_type != "pruned"]
+        non_pruned = [
+            h
+            for h in history
+            if not h.decision.startswith("pruned:")
+            and h.loop_type not in ("pruned", "base_zero_shot")
+            and h.loop >= 0
+        ]
         sft_loops = sum(1 for h in non_pruned if h.loop == 0)
         dpo_inq_loops = sum(1 for h in non_pruned if h.loop >= 1)
         total_inq_probes = sum(h.inquisitor_probes for h in non_pruned)

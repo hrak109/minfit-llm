@@ -236,6 +236,26 @@ def run_sft_training(
         _release_torch_vram(trainer, model, tokenizer)
 
 
+def compute_effective_dpo_schedule(n_pairs: int, train_cfg: TrainingConfig) -> tuple[int, int]:
+    """Compute (effective_epochs, effective_grad_accum) so small DPO pair sets aren't step-starved."""
+    epochs = max(1, int(train_cfg.dpo_epochs))
+    grad_accum = max(1, int(train_cfg.dpo_grad_accum))
+    batch_size = max(1, int(train_cfg.dpo_batch_size))
+    min_steps = max(0, int(getattr(train_cfg, "dpo_min_steps", 0)))
+    if n_pairs <= 0 or min_steps == 0:
+        return epochs, grad_accum
+
+    def _est_steps(ep: int, ga: int) -> int:
+        eff_bs = max(1, batch_size * ga)
+        return max(1, (n_pairs * ep + eff_bs - 1) // eff_bs)
+
+    while _est_steps(epochs, grad_accum) < min_steps and (batch_size * grad_accum) > 2 and grad_accum > 1:
+        grad_accum -= 1
+    while _est_steps(epochs, grad_accum) < min_steps and epochs < 4:
+        epochs += 1
+    return epochs, grad_accum
+
+
 def run_dpo_training(
     model_spec: ModelSpec,
     train_cfg: TrainingConfig,
@@ -283,34 +303,36 @@ def run_dpo_training(
         use_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
         output_dir.mkdir(parents=True, exist_ok=True)
         tok_kw = "processing_class" if "processing_class" in inspect.signature(DPOTrainer.__init__).parameters else "tokenizer"
+        eff_epochs, eff_grad_accum = compute_effective_dpo_schedule(len(ds), train_cfg)
+        dpo_cfg_kwargs: dict[str, Any] = {
+            "output_dir": str(output_dir),
+            "beta": train_cfg.dpo_beta,
+            "num_train_epochs": eff_epochs,
+            "per_device_train_batch_size": train_cfg.dpo_batch_size,
+            "gradient_accumulation_steps": eff_grad_accum,
+            "learning_rate": train_cfg.dpo_lr,
+            "lr_scheduler_type": "cosine",
+            "warmup_ratio": 0.1,
+            "bf16": use_bf16,
+            "fp16": not use_bf16,
+            "optim": "adamw_8bit",
+            "report_to": "none",
+            "logging_steps": 5,
+            "save_strategy": "epoch",
+            "seed": train_cfg.seed,
+            "max_length": train_cfg.max_seq_length,
+            "max_prompt_length": train_cfg.max_seq_length // 2,
+            "dataloader_num_workers": 0,
+            "dataloader_pin_memory": False,
+        }
+        if getattr(train_cfg, "dpo_rpo_alpha", 0.0) > 0.0:
+            dpo_cfg_kwargs["rpo_alpha"] = float(train_cfg.dpo_rpo_alpha)
+
         trainer = DPOTrainer(
             model=model,
             ref_model=None,
             train_dataset=ds,
-            args=_build_trl_config(
-                DPOConfig,
-                {
-                    "output_dir": str(output_dir),
-                    "beta": train_cfg.dpo_beta,
-                    "num_train_epochs": train_cfg.dpo_epochs,
-                    "per_device_train_batch_size": train_cfg.dpo_batch_size,
-                    "gradient_accumulation_steps": train_cfg.dpo_grad_accum,
-                    "learning_rate": train_cfg.dpo_lr,
-                    "lr_scheduler_type": "cosine",
-                    "warmup_ratio": 0.1,
-                    "bf16": use_bf16,
-                    "fp16": not use_bf16,
-                    "optim": "adamw_8bit",
-                    "report_to": "none",
-                    "logging_steps": 5,
-                    "save_strategy": "epoch",
-                    "seed": train_cfg.seed,
-                    "max_length": train_cfg.max_seq_length,
-                    "max_prompt_length": train_cfg.max_seq_length // 2,
-                    "dataloader_num_workers": 0,
-                    "dataloader_pin_memory": False,
-                },
-            ),
+            args=_build_trl_config(DPOConfig, dpo_cfg_kwargs),
             **{tok_kw: txt_tok},
         )
         trainer.train()
@@ -346,7 +368,13 @@ def export_to_gguf(
     try:
         model, tokenizer, _ = load_trainable_model(model_spec, train_cfg, adapter_dir=str(adapter_dir))
         txt_tok = getattr(tokenizer, "tokenizer", tokenizer)
-        with tempfile.TemporaryDirectory(prefix="minfit_gguf_", dir=str(out_dir.resolve())) as tmp_s:
+        tmp_parent = os.environ.get("MINFIT_GGUF_TMPDIR", "").strip()
+        if tmp_parent:
+            Path(tmp_parent).mkdir(parents=True, exist_ok=True)
+            gguf_tmp_dir = str(Path(tmp_parent).resolve())
+        else:
+            gguf_tmp_dir = str(out_dir.resolve())
+        with tempfile.TemporaryDirectory(prefix="minfit_gguf_", dir=gguf_tmp_dir) as tmp_s:
             orig_cwd = os.getcwd()
             try:
                 os.chdir(tmp_s)

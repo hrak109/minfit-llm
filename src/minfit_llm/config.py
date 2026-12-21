@@ -88,11 +88,13 @@ class TrainingConfig(BaseModel):
     sft_lr: float = 2.0e-4
     sft_batch_size: int = 4
     sft_grad_accum: int = 4
-    dpo_epochs: int = 1
-    dpo_lr: float = 5.0e-6
+    dpo_epochs: int = 2
+    dpo_lr: float = 1.5e-5
     dpo_beta: float = 0.1
+    dpo_rpo_alpha: float = 0.2
+    dpo_min_steps: int = 16
     dpo_batch_size: int = 2
-    dpo_grad_accum: int = 8
+    dpo_grad_accum: int = 4
     quants: list[str] = Field(default_factory=lambda: ["q4_k_m"])
     skip_merged_save: bool = True
     train_final_turn_only: bool = True
@@ -120,6 +122,7 @@ class SizingTargets(BaseModel):
     # Skip DPO refinement loops if Loop-0 SFT is below (min_accuracy_pct - early_escalate_gap_pct)
     early_escalate_gap_pct: float = 25.0
     preflight_latency_check: bool = True
+    eval_zero_shot_base: bool = False
 
 
 class RouterConfig(BaseModel):
