@@ -179,9 +179,10 @@ def test_gate2_messages_include_system_instructions_and_benchmark_tolerance():
         system_prompt="Role: cal_tracker | Tone: casual | Lang: English",
     )
     msgs = build_gate2_messages(sample, "Sure thing! Banana is ~100 kcal.", "Verify accuracy and tone.")
-    assert "benchmark" in msgs[0]["content"].lower()
+    assert "strict binary qa judge" in msgs[0]["content"].lower()
     assert "paraphrases" in msgs[0]["content"].lower()
-    assert "System Instructions:\nRole: cal_tracker | Tone: casual | Lang: English" in msgs[1]["content"]
+    assert "Task Specification:\nRole: cal_tracker | Tone: casual | Lang: English" in msgs[1]["content"]
+    assert "Reference Answer (benchmark" in msgs[1]["content"]
 
 
 def test_reload_exported_eval_set_preserves_system_history_and_metadata(tmp_path: Path):

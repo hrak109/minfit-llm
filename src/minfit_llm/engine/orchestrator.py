@@ -208,12 +208,12 @@ class LocalQLoRABackend:
         return tag, float(res["weights_gb"])
 
     def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
-        res = self.client.chat(messages, model=served_tag, temperature=0.1)
+        res = self.client.chat(messages, model=served_tag, temperature=self.config.validation.eval_temperature)
         return res.text, res.latency_ms
 
     def generate_reply_detailed(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float, float | None]:
         """Return (reply_text, latency_ms, exact_tokens_per_sec) using engine telemetry when available."""
-        res = self.client.chat(messages, model=served_tag, temperature=0.1)
+        res = self.client.chat(messages, model=served_tag, temperature=self.config.validation.eval_temperature)
         return res.text, res.latency_ms, res.tokens_per_sec
 
     def cleanup_tag(self, tag: str) -> None:

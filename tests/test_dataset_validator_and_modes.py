@@ -103,7 +103,7 @@ def test_reference_knowledge_addon_context_distillation_and_gate2(tmp_path: Path
 
     verdict = evaluate_two_gate(task, sample, "105 kcal", judge_fn=fake_judge, use_semantic_judge=True)
     assert verdict.passed is True
-    assert any("Teacher-verified ground-truth answer" in pr and "Verified Reference Knowledge" not in pr for pr in seen_judge_prompts)
+    assert any("Reference Answer (benchmark" in pr and "Grounded Domain Reference:" in pr for pr in seen_judge_prompts)
 
 
 def test_retrieve_reference_context_ignores_stopwords_and_unrelated_roles(tmp_path: Path):

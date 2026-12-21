@@ -74,6 +74,8 @@ class ValidationConfig(BaseModel):
     semantic_rubric: str = (
         "Verify factual accuracy, instruction following, completeness, and natural tone."
     )
+    # Evaluation decoding temperature (0.0 = greedy deterministic eval to avoid jitter across loops/quants)
+    eval_temperature: float = 0.0
 
 
 class TrainingConfig(BaseModel):

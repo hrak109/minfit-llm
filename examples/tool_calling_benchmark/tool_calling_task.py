@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
+from collections import Counter
 from typing import Any
 
 from minfit_llm.task import TaskSample, TaskSpec, ValidationResult, extract_json_payload
@@ -20,6 +22,95 @@ COMPACT_SYSTEM_PROMPT = (
 _FC_TAG_RE = re.compile(r"<functioncall>\s*(\{[\s\S]*\})")
 _USER_RE = re.compile(r"USER:\s*([\s\S]*?)(?=\nASSISTANT:|\Z)")
 _ASST_RE = re.compile(r"ASSISTANT:\s*([\s\S]*?)(?=\n(?:USER:|FUNCTION RESPONSE:)|\Z)")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "for", "from", "get",
+    "help", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "please", "show",
+    "tell", "the", "this", "to", "want", "what", "when", "where", "which", "with", "would",
+    "you", "your",
+})
+
+
+def _tokenize_identifier(text: str) -> list[str]:
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", (text or "").replace("_", " "))
+    return [tok for tok in _TOKEN_RE.findall(spaced.lower()) if len(tok) > 1 and tok not in _STOP_WORDS]
+
+
+def _schema_doc_tokens(schema: dict[str, Any]) -> tuple[set[str], set[str]]:
+    name_toks = set(_tokenize_identifier(str(schema.get("name") or "")))
+    desc_parts = [str(schema.get("description") or "")]
+    props = (schema.get("parameters") or {}).get("properties") or {}
+    if isinstance(props, dict):
+        for pname, pinfo in props.items():
+            desc_parts.append(str(pname))
+            if isinstance(pinfo, dict):
+                desc_parts.append(str(pinfo.get("description") or ""))
+    body_toks = set(_tokenize_identifier(" ".join(desc_parts)))
+    return name_toks, body_toks
+
+
+def retrieve_top_k_tools(
+    user_prompt: str,
+    catalog: dict[str, dict[str, Any]],
+    top_k: int = 3,
+) -> list[dict[str, Any]]:
+    """0 ms deterministic IDF-weighted lexical retriever selecting the top-k candidate tool schemas."""
+    if not catalog or top_k <= 0:
+        return []
+    q_toks = set(_tokenize_identifier(user_prompt))
+    docs: list[tuple[str, dict[str, Any], set[str], set[str]]] = []
+    df: Counter[str] = Counter()
+    for name in sorted(catalog):
+        sc = catalog[name]
+        nt, bt = _schema_doc_tokens(sc)
+        docs.append((name, sc, nt, bt))
+        for tok in nt | bt:
+            df[tok] += 1
+    n_docs = len(docs)
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for name, sc, nt, bt in docs:
+        score = 0.0
+        for tok in q_toks:
+            idf = math.log((n_docs + 1.0) / (df.get(tok, 0) + 1.0)) + 1.0
+            if tok in nt:
+                score += 2.5 * idf
+            elif tok in bt:
+                score += 1.0 * idf
+            elif any(tok in dt or dt in tok for dt in nt if len(dt) >= 4 and len(tok) >= 4):
+                score += 1.2 * idf
+        scored.append((score, name, sc))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [sc for _, _, sc in scored[:top_k]]
+
+
+def _format_compact_schema_line(schema: dict[str, Any]) -> str:
+    name = str(schema.get("name") or "").strip()
+    props = (schema.get("parameters") or {}).get("properties") or {}
+    req = set((schema.get("parameters") or {}).get("required") or [])
+    arg_parts: list[str] = []
+    if isinstance(props, dict):
+        for pname, pinfo in props.items():
+            ptype = str(pinfo.get("type") or "any") if isinstance(pinfo, dict) else "any"
+            star = "*" if pname in req else ""
+            arg_parts.append(f"{pname}{star}:{ptype}")
+    desc = " ".join(str(schema.get("description") or "").split())
+    if len(desc) > 80:
+        desc = desc[:77].rstrip() + "..."
+    sig = f"{name}({', '.join(arg_parts)})"
+    return f"- {sig} — {desc}" if desc else f"- {sig}"
+
+
+def format_hybrid_tool_system_prompt(
+    user_prompt: str,
+    catalog: dict[str, dict[str, Any]],
+    top_k: int = 3,
+) -> str:
+    """Append compact top-k retrieved tool signatures beneath COMPACT_SYSTEM_PROMPT."""
+    selected = retrieve_top_k_tools(user_prompt, catalog, top_k=top_k)
+    if not selected:
+        return COMPACT_SYSTEM_PROMPT
+    lines = [_format_compact_schema_line(sc) for sc in selected]
+    return f"{COMPACT_SYSTEM_PROMPT}\nTools:\n" + "\n".join(lines)
 
 
 def parse_glaive_tool_schemas(system_text: str) -> list[dict[str, Any]]:

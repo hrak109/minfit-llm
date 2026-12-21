@@ -209,3 +209,32 @@ def test_preflight_check_drops_single_cold_start_spike(monkeypatch):
     monkeypatch.setattr(backend.client, "chat", _always_slow_chat)
     ok2, p95_2, reason2 = backend.preflight_check(spec, eval_rows)
     assert ok2 is False and p95_2 == 7000.0 and "exceeds_limit" in reason2
+
+
+def test_unified_gate2_messages_and_eval_temperature_default():
+    from minfit_llm.eval.validators import build_gate2_messages
+    from minfit_llm.task import TaskSample
+
+    assert ValidationConfig().eval_temperature == 0.0
+
+    sample = TaskSample(
+        prompt="How many calories in oatmeal?",
+        answer="190 kcal",
+        category="nutrition",
+        system_prompt="Role: cal_tracker | Tone: concise",
+        history=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+    )
+    msgs = build_gate2_messages(sample, "190 kcal", "Check facts.", reference_context="Oatmeal = 190 kcal")
+    assert "Grounded Domain Reference:\nOatmeal = 190 kcal" in msgs[1]["content"]
+    assert "Prior Conversation History" in msgs[1]["content"]
+    assert "strict binary QA judge" in msgs[0]["content"]
+
+    # Avoid duplicating reference_context if it is already embedded inline in system_prompt
+    inline_sample = TaskSample(
+        prompt="How many calories in oatmeal?",
+        answer="190 kcal",
+        category="nutrition",
+        system_prompt="Role: cal_tracker\nRef:\nOatmeal = 190 kcal",
+    )
+    inline_msgs = build_gate2_messages(inline_sample, "190 kcal", "Check facts.", reference_context="Oatmeal = 190 kcal")
+    assert "Grounded Domain Reference:" not in inline_msgs[1]["content"]

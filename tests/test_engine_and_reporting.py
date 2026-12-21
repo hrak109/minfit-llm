@@ -535,7 +535,7 @@ def test_gate2_gt_alignment_prompt_and_stale_resume_sha256_invalidation(tmp_path
         "Please verify the details below:\n[]",
         "Check schema and tone.",
     )
-    assert "NEVER penalize the candidate for conversational transitions" in msgs[0]["content"]
+    assert "DO NOT penalize benign conversational transitions" in msgs[0]["content"]
 
     data_path = _make_sample_dataset(tmp_path, n=20)
     run_dir = tmp_path / "run_sha"

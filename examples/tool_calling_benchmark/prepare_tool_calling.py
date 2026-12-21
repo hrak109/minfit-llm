@@ -18,6 +18,7 @@ from pathlib import Path
 from tool_calling_task import (
     COMPACT_SYSTEM_PROMPT,
     extract_first_single_turn_call,
+    format_hybrid_tool_system_prompt,
     parse_glaive_tool_schemas,
 )
 
@@ -33,6 +34,7 @@ def prepare_tool_calling(
     train_size: int = 1200,
     eval_size: int = 500,
     seed: int = 42,
+    hybrid_top_k: int = 0,
 ) -> tuple[Path, Path, Path]:
     from datasets import load_dataset
 
@@ -91,8 +93,18 @@ def prepare_tool_calling(
     eval_items = unique[:eval_size]
     train_items = unique[eval_size:need]
 
+    catalog_path = out_dir / "tool_catalog.json"
+    catalog = {name: schema_by_name[name] for name in sorted(top_tools) if name in schema_by_name}
+    catalog_path.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def _student_sys(item: dict) -> str:
+        if hybrid_top_k > 0:
+            return format_hybrid_tool_system_prompt(item["user_q"], catalog, top_k=hybrid_top_k)
+        return COMPACT_SYSTEM_PROMPT
+
     def _row(item: dict, split_name: str) -> dict:
         ans = json.dumps(item["call"], ensure_ascii=False, separators=(",", ":"))
+        sys_prompt = _student_sys(item)
         meta: dict = {
             "category": item["call"]["name"],
             "split": split_name,
@@ -101,7 +113,7 @@ def prepare_tool_calling(
             meta["full_system_prompt"] = item["full_sys"]
         return {
             "messages": [
-                {"role": "system", "content": COMPACT_SYSTEM_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": item["user_q"]},
                 {"role": "assistant", "content": ans},
             ],
@@ -110,7 +122,6 @@ def prepare_tool_calling(
 
     train_path = out_dir / "train.jsonl"
     eval_path = out_dir / "eval.jsonl"
-    catalog_path = out_dir / "tool_catalog.json"
 
     with train_path.open("w", encoding="utf-8") as f:
         for item in train_items:
@@ -119,29 +130,23 @@ def prepare_tool_calling(
         for item in eval_items:
             f.write(json.dumps(_row(item, "eval"), ensure_ascii=False) + "\n")
 
-    catalog = {name: schema_by_name[name] for name in sorted(top_tools) if name in schema_by_name}
-    catalog_path.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
     avg_full = sum(x["full_sys_tokens"] for x in eval_items) / len(eval_items)
-    avg_cmp = sum(x["compact_sys_tokens"] for x in eval_items) / len(eval_items)
+    avg_cmp = sum(_approx_tokens(_student_sys(x)) for x in eval_items) / len(eval_items)
     red_pct = 100.0 * (1.0 - avg_cmp / avg_full) if avg_full > 0 else 0.0
+    stats_payload: dict[str, object] = {
+        "dataset": "glaiveai/glaive-function-calling-v2",
+        "top_k": len(catalog),
+        "hybrid_top_k": int(hybrid_top_k),
+        "n_train": len(train_items),
+        "n_eval": len(eval_items),
+        "avg_full_sys_tokens": round(avg_full, 1),
+        "avg_compact_sys_tokens": round(avg_cmp, 1),
+        "token_reduction_pct": round(red_pct, 1),
+    }
+    if hybrid_top_k > 0:
+        stats_payload["avg_hybrid_sys_tokens"] = round(avg_cmp, 1)
     stats_path = out_dir / "eval_stats.json"
-    stats_path.write_text(
-        json.dumps(
-            {
-                "dataset": "glaiveai/glaive-function-calling-v2",
-                "top_k": len(catalog),
-                "n_train": len(train_items),
-                "n_eval": len(eval_items),
-                "avg_full_sys_tokens": round(avg_full, 1),
-                "avg_compact_sys_tokens": round(avg_cmp, 1),
-                "token_reduction_pct": round(red_pct, 1),
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    stats_path.write_text(json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8")
     print(f"Selected top {len(catalog)} tools -> {catalog_path}")
     print(f"Wrote {len(train_items)} train -> {train_path} | {len(eval_items)} eval -> {eval_path}")
     print(f"Avg system tokens: full={avg_full:.1f} vs compact={avg_cmp:.1f} ({red_pct:.1f}% reduction)")
@@ -156,6 +161,12 @@ def main() -> None:
     parser.add_argument("--train-size", type=int, default=1200)
     parser.add_argument("--eval-size", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--hybrid-top-k",
+        type=int,
+        default=0,
+        help="When >0, retrieve top-k compact tool signatures per prompt via 0 ms lexical IDF.",
+    )
     args = parser.parse_args()
     prepare_tool_calling(
         args.out_dir,
@@ -164,6 +175,7 @@ def main() -> None:
         train_size=args.train_size,
         eval_size=args.eval_size,
         seed=args.seed,
+        hybrid_top_k=args.hybrid_top_k,
     )
 
 

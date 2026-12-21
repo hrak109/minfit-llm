@@ -15,8 +15,10 @@ _SPEC.loader.exec_module(_MOD)
 
 ToolCallingTask = _MOD.ToolCallingTask
 extract_first_single_turn_call = _MOD.extract_first_single_turn_call
+format_hybrid_tool_system_prompt = _MOD.format_hybrid_tool_system_prompt
 parse_glaive_function_call = _MOD.parse_glaive_function_call
 parse_glaive_tool_schemas = _MOD.parse_glaive_tool_schemas
+retrieve_top_k_tools = _MOD.retrieve_top_k_tools
 
 
 def test_parse_glaive_schemas_and_single_turn_call():
@@ -64,3 +66,48 @@ def test_tool_calling_validate_deterministic():
 
     bad_json = task.validate_deterministic("Sorry, I can't call tools.", sample)
     assert bad_json.ok is False and "invalid_tool_call_json" in bad_json.errors
+
+
+def test_retrieve_top_k_tools_and_hybrid_prompt():
+    catalog = {
+        "get_weather": {
+            "name": "get_weather",
+            "description": "Get the current weather forecast for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string", "description": "City name"}},
+                "required": ["city"],
+            },
+        },
+        "convert_currency": {
+            "name": "convert_currency",
+            "description": "Convert an amount from one currency to another",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "number"},
+                    "from_currency": {"type": "string"},
+                    "to_currency": {"type": "string"},
+                },
+                "required": ["amount", "from_currency", "to_currency"],
+            },
+        },
+        "search_movies": {
+            "name": "search_movies",
+            "description": "Search movies by title or genre",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+        "book_flight": {
+            "name": "book_flight",
+            "description": "Book an airline flight ticket",
+            "parameters": {"type": "object", "properties": {"destination": {"type": "string"}}},
+        },
+    }
+    top = retrieve_top_k_tools("Can you convert 50 USD currency to EUR?", catalog, top_k=2)
+    assert len(top) == 2
+    assert top[0]["name"] == "convert_currency"
+
+    prompt = format_hybrid_tool_system_prompt("What is the weather in Tokyo?", catalog, top_k=2)
+    assert "Tools:" in prompt
+    assert "- get_weather(city*:string)" in prompt
+    assert len(prompt) < 420
