@@ -565,3 +565,80 @@ def test_dataset_builder_cache_hit_preserves_val_path(tmp_path: Path):
     assert b2.val_path == b1.val_path and b2.val_path is not None and b2.val_path.exists()
     assert b2.val_count == b1.val_count > 0
     assert b2.dataset_sha256 == b1.dataset_sha256
+
+
+def test_resume_completed_model_calls_ensure_tag_before_locked_test(tmp_path: Path):
+    tr_p = tmp_path / "train.jsonl"
+    va_p = tmp_path / "val.jsonl"
+    te_p = tmp_path / "test.jsonl"
+
+    def row_fn(txt: str) -> str:
+        return json.dumps({"prompt": txt, "answer": "OK"}) + "\n"
+
+    tr_p.write_text(row_fn("train alpha"), encoding="utf-8")
+    va_p.write_text(row_fn("val beta"), encoding="utf-8")
+    te_p.write_text(row_fn("test gamma"), encoding="utf-8")
+
+    run_dir = tmp_path / "run_restart"
+    cfg = ExperimentConfig(
+        name="restart-resume",
+        output_dir=str(run_dir),
+        students=["llama3.2-1b"],
+        data=DataConfig(
+            mode="prompt_answer_pairs",
+            train_path=str(tr_p),
+            val_path=str(va_p),
+            eval_path=str(te_p),
+        ),
+        validation=ValidationConfig(required_patterns=["^OK$"], semantic_judge=False),
+        targets=SizingTargets(min_accuracy_pct=95.0, max_p95_latency_ms=5000.0, max_loops_per_model=2),
+    )
+    bundle = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=run_dir)
+    (run_dir / "run_summary.json").write_text(
+        json.dumps({
+            "dataset_sha256": bundle.dataset_sha256,
+            "history": [
+                {
+                    "model_key": "llama3.2-1b", "params_b": 1.2, "quant": "q4_k_m", "loop": 0,
+                    "pass_rate_pct": 80.0, "ci_low_pct": 80.0, "ci_high_pct": 80.0,
+                    "gate1_pct": 80.0, "gate2_pct": 80.0, "p95_latency_ms": 100.0,
+                    "avg_latency_ms": 100.0, "weights_gb": 1.0, "decision": "continue", "loop_type": "sft",
+                },
+                {
+                    "model_key": "llama3.2-1b", "params_b": 1.2, "quant": "q4_k_m", "loop": 1,
+                    "pass_rate_pct": 75.0, "ci_low_pct": 75.0, "ci_high_pct": 75.0,
+                    "gate1_pct": 75.0, "gate2_pct": 75.0, "p95_latency_ms": 100.0,
+                    "avg_latency_ms": 100.0, "weights_gb": 1.0, "decision": "marginal_stop", "loop_type": "dpo",
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    class _RestartBackend(_ThreeWayFakeBackend):
+        def __init__(self):
+            super().__init__()
+            self.ensured_tags: list[str] = []
+            self.gen_calls = 0
+
+        def ensure_tag(self, tag: str, gguf_dir: Path) -> None:
+            self.ensured_tags.append(tag)
+
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            if served_tag not in self.ensured_tags:
+                raise RuntimeError(f"404 Not Found: {served_tag}")
+            self.gen_calls += 1
+            return "OK", 100.0
+
+    backend = _RestartBackend()
+    engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "OK", progress_cb=lambda _: None)
+    s1 = engine.run(resume=True)
+    assert "restart-resume-llama3.2-1b-l0" in backend.ensured_tags
+    assert s1["locked_test_record"]["pass_rate_pct"] == 100.0
+    first_gen_calls = backend.gen_calls
+    assert first_gen_calls == 1
+
+    # Second resume reuses completed locked-test output without re-running eval
+    s2 = engine.run(resume=True)
+    assert s2["locked_test_record"]["pass_rate_pct"] == 100.0
+    assert backend.gen_calls == first_gen_calls

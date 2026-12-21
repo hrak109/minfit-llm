@@ -778,6 +778,8 @@ class AdaptiveSizingEngine:
                 return True, best_prev, tag
             if last_prev.decision in {"early_escalate_too_far", "marginal_stop", "max_loops_reached"} or last_prev.decision.startswith("pruned:"):
                 tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
+                if not last_prev.decision.startswith("pruned:") and hasattr(self.backend, "ensure_tag"):
+                    self.backend.ensure_tag(tag, self.run_dir / "models" / spec.key / f"loop_{best_prev.loop}" / "gguf")
                 self.progress(f"[RESUME] Skipping completed {spec.key} (decision={last_prev.decision}).")
                 return False, best_prev, tag
 
@@ -1248,6 +1250,9 @@ class AdaptiveSizingEngine:
 
         history: list[LoopRecord] = []
         completed_map: dict[tuple[str, int], LoopRecord] = {}
+        prev_locked_test_record: LoopRecord | None = None
+        prev_locked_test_loop0_record: LoopRecord | None = None
+        prev_locked_test_l0_vs_best: dict[str, Any] | None = None
         summary_path = self.run_dir / "run_summary.json"
         if resume and summary_path.exists():
             prev = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -1265,6 +1270,16 @@ class AdaptiveSizingEngine:
                     rec = LoopRecord(**{k: v for k, v in item.items() if k in valid_fields})
                     history.append(rec)
                     completed_map[(rec.model_key, rec.loop)] = rec
+                if isinstance(prev.get("locked_test_record"), dict):
+                    prev_locked_test_record = LoopRecord(
+                        **{k: v for k, v in prev["locked_test_record"].items() if k in valid_fields}
+                    )
+                if isinstance(prev.get("locked_test_loop0_record"), dict):
+                    prev_locked_test_loop0_record = LoopRecord(
+                        **{k: v for k, v in prev["locked_test_loop0_record"].items() if k in valid_fields}
+                    )
+                if isinstance(prev.get("locked_test_l0_vs_best"), dict):
+                    prev_locked_test_l0_vs_best = dict(prev["locked_test_l0_vs_best"])
                 self._overall_best_pass_rate = max((h.pass_rate_pct for h in history), default=-1.0)
                 self.progress(f"[RESUME] Loaded {len(history)} prior loop record(s) from {summary_path}")
         else:
@@ -1342,7 +1357,32 @@ class AdaptiveSizingEngine:
         locked_test_record: LoopRecord | None = None
         locked_test_loop0_record: LoopRecord | None = None
         locked_test_l0_vs_best: dict[str, Any] | None = None
-        if bundle.has_locked_test and val_rows and selected and selected_tag:
+        if (
+            bundle.has_locked_test
+            and val_rows
+            and selected
+            and selected_tag
+            and resume
+            and prev_locked_test_record is not None
+            and (self.run_dir / "locked_test_eval_outputs.jsonl").exists()
+            and prev_locked_test_record.model_key == selected.model_key
+            and prev_locked_test_record.loop == selected.loop
+        ):
+            locked_test_record = prev_locked_test_record
+            locked_test_loop0_record = prev_locked_test_loop0_record
+            locked_test_l0_vs_best = prev_locked_test_l0_vs_best
+            self.progress(
+                f"[RESUME] Reusing completed locked-test evaluation for '{selected.model_key}' "
+                f"(loop {selected.loop}: {locked_test_record.pass_rate_pct}%)."
+            )
+        elif bundle.has_locked_test and val_rows and selected and selected_tag:
+            selected_gguf = (
+                Path(selected.artifact_dir)
+                if selected.artifact_dir
+                else (self.run_dir / "models" / selected.model_key / f"loop_{selected.loop}" / "gguf")
+            )
+            if hasattr(self.backend, "ensure_tag"):
+                self.backend.ensure_tag(selected_tag, selected_gguf)
             self.progress(
                 f"[Locked Test] Evaluating final selected checkpoint '{selected.model_key}' "
                 f"(loop {selected.loop}) ONCE on {len(eval_rows)} locked test rows..."
