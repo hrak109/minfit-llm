@@ -238,3 +238,15 @@ def test_unified_gate2_messages_and_eval_temperature_default():
     )
     inline_msgs = build_gate2_messages(inline_sample, "190 kcal", "Check facts.", reference_context="Oatmeal = 190 kcal")
     assert "Grounded Domain Reference:" not in inline_msgs[1]["content"]
+
+    # Zero-circularity mode omits Reference Answer while keeping Task Specification & Grounded Reference
+    nocirc_msgs = build_gate2_messages(
+        sample,
+        "190 kcal",
+        "Check facts.",
+        reference_context="Oatmeal = 190 kcal",
+        include_reference_answer=False,
+    )
+    assert "Reference Answer" not in nocirc_msgs[1]["content"]
+    assert "Task Specification:" in nocirc_msgs[1]["content"]
+    assert "Grounded Domain Reference:\nOatmeal = 190 kcal" in nocirc_msgs[1]["content"]

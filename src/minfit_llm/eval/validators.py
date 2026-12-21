@@ -50,6 +50,8 @@ def build_gate2_messages(
     student_reply: str,
     rubric: str,
     reference_context: str = "",
+    *,
+    include_reference_answer: bool = True,
 ) -> list[dict[str, str]]:
     """Build a model-blind, strict binary Gate-2 judge prompt shared across in-loop & offline eval."""
     sys_txt = sample.system_prompt or ""
@@ -63,7 +65,7 @@ def build_gate2_messages(
     history_block = _format_history(sample.history)
     ref_block = (
         f"Reference Answer (benchmark for factual accuracy & intent, NOT verbatim wording):\n{sample.answer}\n\n"
-        if sample.answer
+        if (include_reference_answer and sample.answer)
         else ""
     )
     sys_msg = (
@@ -72,6 +74,8 @@ def build_gate2_messages(
         "- PASS only if the response satisfies the Task Specification (role, tone, language, schema), "
         "is factually sound against the Grounded Domain Reference (when provided) and User Prompt, "
         "and completes the user's request.\n"
+        "- Use Grounded Domain Reference strictly for items listed in it; for any items NOT listed in "
+        "Grounded Domain Reference, apply reasonable physiological/factual plausibility (~±20% tolerance).\n"
         "- DO NOT require verbatim string matching to the Reference Answer. Allow natural paraphrases, "
         "equivalent titles/quotes/examples, and reasonable numeric tolerance (~±20%) when exact values "
         "are not specified by the Grounded Domain Reference.\n"
