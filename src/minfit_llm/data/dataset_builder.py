@@ -395,6 +395,7 @@ def build_or_load_dataset(
             eval_count=len(ev_lines),
             leakage=leak,
             dataset_sha256=_sha256_bundle(train_path, val_path if (has_val and val_lines) else None, eval_path),
+            val_path=val_path if (has_val and val_lines) else None,
             val_count=len(val_lines),
             has_locked_test=bool(has_val and val_lines),
         )

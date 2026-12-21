@@ -533,3 +533,35 @@ def test_locked_test_posthoc_loop0_eval_and_delta(tmp_path: Path):
     assert cmp["best_pass_rate_pct"] == 100.0
     assert cmp["delta_pct"] == 100.0
     assert cmp["mcnemar"]["improved"] == 2 and cmp["mcnemar"]["regressed"] == 0
+
+
+def test_dataset_builder_cache_hit_preserves_val_path(tmp_path: Path):
+    tr_p = tmp_path / "train.jsonl"
+    va_p = tmp_path / "val.jsonl"
+    ev_p = tmp_path / "eval.jsonl"
+    def row_fn(txt: str) -> str:
+        return json.dumps({"prompt": txt, "answer": "OK"}) + "\n"
+    tr_p.write_text(row_fn("train alpha") + row_fn("train beta"), encoding="utf-8")
+    va_p.write_text(row_fn("val gamma"), encoding="utf-8")
+    ev_p.write_text(row_fn("test omega"), encoding="utf-8")
+
+    run_dir = tmp_path / "run_cache"
+    cfg = ExperimentConfig(
+        name="cache-val-test",
+        output_dir=str(run_dir),
+        data=DataConfig(
+            mode="prompt_answer_pairs",
+            train_path=str(tr_p),
+            val_path=str(va_p),
+            eval_path=str(ev_p),
+        ),
+    )
+    b1 = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=run_dir)
+    assert b1.has_locked_test is True and b1.val_path is not None and b1.val_path.exists()
+
+    # Second call simulates --resume cache hit
+    b2 = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=run_dir)
+    assert b2.has_locked_test is True
+    assert b2.val_path == b1.val_path and b2.val_path is not None and b2.val_path.exists()
+    assert b2.val_count == b1.val_count > 0
+    assert b2.dataset_sha256 == b1.dataset_sha256
