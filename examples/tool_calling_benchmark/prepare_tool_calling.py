@@ -49,7 +49,11 @@ _TOOL_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 def _stem_token(tok: str) -> str:
     if len(tok) > 4 and tok.endswith("ies"):
-        return tok[:-3] + "y"
+        return tok[:-3] + "i"
+    if len(tok) > 3 and tok.endswith("ie"):
+        return tok[:-2] + "i"
+    if len(tok) > 3 and tok.endswith("y"):
+        return tok[:-1] + "i"
     if len(tok) > 5 and tok.endswith("ed"):
         return tok[:-2]
     if len(tok) > 4 and tok.endswith(("ches", "shes", "xes", "ses")):
@@ -160,7 +164,7 @@ def split_tool_clusters(
         if c == 0:
             eval_pool[t], val_pool[t], train_pool[t] = [], [], []
             continue
-        max_heldout = max(2, int(c * 0.45)) if c >= 4 else max(1, c - 1)
+        max_heldout = max(2, int(c * 0.40)) if c >= 5 else max(1, c - 1)
         n_eval_c = min(eval_cap, max(1, int(round(max_heldout * 0.65))))
         n_val_c = min(val_cap, max(0, max_heldout - n_eval_c)) if val_size > 0 else 0
         if c >= 2 and (c - n_eval_c - n_val_c) < 1:
@@ -268,11 +272,16 @@ def select_canonical_candidates(
         by_tool_pool: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for c in pool:
             by_tool_pool[str(c["call"]["name"])].append(c)
-        ranked_items = sorted(
-            by_tool_pool.items(),
-            key=lambda kv: (-len(cluster_by_jaccard(kv[1], threshold=0.80)), -len(kv[1]), kv[0]),
-        )
-        ordered_names = [name for name, _ in ranked_items]
+
+        def _tool_rank_key(kv: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, int, int, str]:
+            name, rows = kv
+            n_clusters = len(cluster_by_jaccard(rows, threshold=0.80))
+            n_rows = len(rows)
+            tier = 0 if (n_clusters >= 16 and n_rows >= 40) else 1
+            return (tier, -min(n_rows, 120), -n_clusters, -n_rows, name)
+
+        ordered_items = sorted(by_tool_pool.items(), key=_tool_rank_key)
+        ordered_names = [name for name, _ in ordered_items]
     else:
         counts = Counter(str(c["call"]["name"]) for c in pool)
         ordered_names = [name for name, _cnt in counts.most_common()]
@@ -323,10 +332,10 @@ def _balanced_take_by_tool(
 def prepare_tool_calling(
     out_dir: Path,
     max_scan: int = 113000,
-    top_k: int = 15,
-    train_size: int = 900,
-    eval_size: int = 300,
-    val_size: int = 150,
+    top_k: int = 12,
+    train_size: int = 720,
+    eval_size: int = 240,
+    val_size: int = 120,
     seed: int = 42,
     hybrid_top_k: int = 0,
     canonical_schema_only: bool = True,
@@ -501,10 +510,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare Glaive v2 function-calling benchmark")
     parser.add_argument("--out-dir", type=Path, default=Path("data/tool_calling"))
     parser.add_argument("--max-scan", type=int, default=113000)
-    parser.add_argument("--top-k", type=int, default=15)
-    parser.add_argument("--train-size", type=int, default=900)
-    parser.add_argument("--val-size", type=int, default=150)
-    parser.add_argument("--eval-size", type=int, default=300)
+    parser.add_argument("--top-k", type=int, default=12)
+    parser.add_argument("--train-size", type=int, default=720)
+    parser.add_argument("--val-size", type=int, default=120)
+    parser.add_argument("--eval-size", type=int, default=240)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--hybrid-top-k",

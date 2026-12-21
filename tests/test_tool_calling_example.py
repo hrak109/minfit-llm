@@ -166,6 +166,8 @@ def test_synonym_tool_deduplication():
     assert p_mod._are_synonym_tools("search_recipe", "search_recipes") is True
     assert p_mod._are_synonym_tools("get_news", "get_news_headlines") is True
     assert p_mod._are_synonym_tools("calculate_discount", "calculate_discounted_price") is True
+    assert p_mod._are_synonym_tools("search_movie", "search_movies") is True
+    assert p_mod._are_synonym_tools("search_book", "search_books") is True
     assert p_mod._are_synonym_tools("get_weather", "convert_currency") is False
     assert p_mod._are_synonym_tools("calculate_discount", "calculate_tip") is False
 
