@@ -23,7 +23,7 @@ Complete evaluation results organized into **two clearly separated tracks** — 
 Our audit of raw `glaive-v2` uncovered **40× class skew** (`calculate_discount=119` vs. `convert_temperature=3`), **24/25 tools with mutated schemas**, **ambiguous synonym collisions** (`search_recipes`/`search_recipe`, `get_news_headlines`/`get_news`), and **50.8% fuzzy template overlap** (`Jaccard >= 0.80`).
 
 **Fixed Canonical Repro Pipeline (`prepare_tool_calling.py`):**
-- Deduplicates via `normalize_text`, enforces 1 canonical schema per tool, removes synonym tool collisions (`_are_synonym_tools`, including `-ed` and `-ie/-ies/-y` stems such as `calculate_discount`/`calculate_discounted_price` and `search_movie`/`search_movies`), clusters near-duplicate templates (`Jaccard >= 0.80`) **before** splitting so every tool stays balanced (`top_k=12`, `720` train / `120` val / `240` locked test, `0` overlap), and enforces catalog membership & required args even when `sample.answer is None`.
+- Deduplicates via `normalize_text`, enforces 1 canonical schema per tool, removes synonym tool collisions (`_are_synonym_tools`, including `-ed` and `-ie/-ies/-y` stems such as `calculate_discount`/`calculate_discounted_price` and `search_movie`/`search_movies`), clusters near-duplicate templates (`Jaccard >= 0.80`) **before** splitting so every tool stays balanced (`top_k=12`, `720` train / `60` val / `120` locked test, `0` overlap), and enforces catalog membership & required args even when `sample.answer is None`.
 - Refinement capped at **max 2 Inquisitor-Generator DPO loops** (`max_loops_per_model: 3`, `patience: 1`).
 
 ```bash
@@ -161,8 +161,8 @@ Exported `Q4_K_M` **`Gemma-4 E4B`** (`4.97 GB` text-only GGUF, `100.0%` GPU offl
 | Stage | Track & Scope | Max Loops | Est. Time (`L4`) | Gate Check |
 | :--- | :--- | :---: | :---: | :--- |
 | **Stage 0** | Setup, preflight tests (`packing=False`, 3-way split), Ollama + `qwen3.8:27b` | — | ~4 min | `STAGE 0 GATE: PASS` |
-| **Stage 1** | **Track 1 (`glaive-v2`):** 12 cluster-split balanced canonical tools (`train=720 / val=120 / test=240`) + **Open-Book** (All-12 & Oracle 1-Tool) & **Closed-Book** Baselines (`llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher) | — | ~10–12 min | `0%` overlap, all 12 tools >= 15 train, 7 baselines |
-| **Stage 2** | **Track 1 (`glaive-v2`):** **Closed-Book** pure weights-only `qwen2.5-1.5b` (`with_ref`, `no_inquisitor` plain DPO control, `without_ref`) + locked `L0 SFT` & Open-Book McNemar table | **2 DPO+Inq** (`patience=1`) | ~18–25 min | Locked `test (N=240)` mirror table |
+| **Stage 1** | **Track 1 (`glaive-v2`):** 12 cluster-split balanced canonical tools (`train=720 / val=60 / test=120`) + **Open-Book** (All-12 & Oracle 1-Tool) & **Closed-Book** Baselines (`llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher) | — | ~10–12 min | `0%` overlap, all 12 tools >= 15 train, 7 baselines |
+| **Stage 2** | **Track 1 (`glaive-v2`):** **Closed-Book** pure weights-only `qwen2.5-1.5b` (`with_ref`, `no_inquisitor` plain DPO control, `without_ref`) + locked `L0 SFT` & Open-Book McNemar table | **2 DPO+Inq** (`patience=1`) | ~18–25 min | Locked `test (N=120)` mirror table |
 | **Stage 3** | **Track 2 (10-Role EN+KO):** `multilingual` SFT seed (`gemma4:31b` teacher, `upsample=2`) + 3-model `2×2` baselines (`Base-E2B`, `Base-E4B`, `31B`, `--num-ctx 4096`) + blind `qwen3.8:27b` judge | — | ~30–35 min | Role × Lang × Tone baseline table |
 | **Stage 4** | **Track 2 (10-Role EN+KO):** Student A (`gemma4-e2b`, `2.3B/5.15B`, `gemma4:31b` teacher / `qwen3.8:27b` judge) + locked `L0` vs. best | **2 DPO+Inq** (`patience=1`) | ~20–25 min | Locked `test (N=200)` vs. Stage 3 |
 | **Stage 5** | **Track 2 (10-Role EN+KO):** Student B (`gemma4-e4b`, `4.5B/8.0B`) + locked `L0` vs. best + Final Judge + Human Audit CSV | **2 DPO+Inq** (`patience=1`) | ~25–35 min | Final Role × Lang × Tone + `human_audit_sheet.csv` |

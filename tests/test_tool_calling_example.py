@@ -209,19 +209,24 @@ def test_cluster_first_split_prevents_tool_starvation_and_leakage():
     p_mod = importlib.util.module_from_spec(p_spec)
     p_spec.loader.exec_module(p_mod)
 
-    # 4 tools x 30 distinct template clusters x 3 near-duplicate phrasings (Jaccard >= 0.80)
+    # 4 distinct tools x 30 distinct template clusters x 3 near-duplicate phrasings (Jaccard >= 0.80)
     by_tool = {}
+    tool_templates = {
+        "tool_0": "compute discount invoice price for {a} item using {b} coupon and {c} tier",
+        "tool_1": "convert currency exchange rate from {a} bank to {b} market with {c} fee",
+        "tool_2": "search cinema movies directed by {a} featuring {b} actor during {c} decade",
+        "tool_3": "analyze customer sentiment review about {a} product citing {b} topic and {c} tone",
+    }
     vocab = [
         "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
         "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
         "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
         "yankee", "zulu", "amber", "cobalt", "jade", "quartz",
     ]
-    for t_idx in range(4):
-        tname = f"tool_{t_idx}"
+    for tname, tmpl in tool_templates.items():
         items = []
         for c_idx in range(30):
-            base = f"run {tname} using {vocab[c_idx]} mode with {vocab[(c_idx + 7) % 30]} and {vocab[(c_idx + 13) % 30]} settings"
+            base = tmpl.format(a=vocab[c_idx], b=vocab[(c_idx + 7) % 30], c=vocab[(c_idx + 13) % 30])
             for v_idx in range(3):
                 q = f"{base} v{v_idx}"
                 items.append({"user_q": q, "call": {"name": tname, "arguments": {}}, "schema": {"name": tname}})
@@ -240,7 +245,18 @@ def test_cluster_first_split_prevents_tool_starvation_and_leakage():
     ev_cnt = Counter(x["call"]["name"] for x in ev)
     assert set(tr_cnt) == set(va_cnt) == set(ev_cnt) == {"tool_0", "tool_1", "tool_2", "tool_3"}
     assert min(tr_cnt.values()) >= 15
+    assert max(ev_cnt.values()) - min(ev_cnt.values()) <= 2
     assert all(c == 30 for c in stats["clusters_by_tool"].values())
+
+    # Greedy leader clustering must NOT chain A-B-C when Jaccard(A, B) >= 0.8, Jaccard(B, C) >= 0.8, Jaccard(A, C) < 0.8
+    chain_items = [
+        {"user_q": "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9"},
+        {"user_q": "w0 w1 w2 w3 w4 w5 w6 w7 w8 x0"},
+        {"user_q": "w0 w1 w2 w3 w4 w5 w6 w7 x0 x1"},
+        {"user_q": "w0 w1 w2 w3 w4 w5 w6 x0 x1 x2"},
+    ]
+    chain_clusters = p_mod.cluster_by_jaccard(chain_items, threshold=0.80)
+    assert len(chain_clusters) >= 2
 
     eval_guard = LeakageGuard([x["user_q"] for x in ev])
     val_rep = eval_guard.audit([x["user_q"] for x in va])

@@ -28,7 +28,7 @@ Give `minfit-llm` a dataset, optional verified reference tables, and hard SLA ta
 
 Anyone can reproduce these public, Apache-2.0, **100% deterministic** benchmarks locally or on Colab:
 
-- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** Built on `glaiveai/glaive-function-calling-v2` with **canonical single-schema filtering**, **synonym tool-name deduplication** (collapsing `search_recipe`/`search_recipes`, `search_movie`/`search_movies`, `get_news`/`get_news_headlines`, and `calculate_discount`/`calculate_discounted_price`), **cluster-first balanced per-tool quotas** (`12` mutually exclusive tools, `720` train / `120` val / `240` locked test), pre-split `LeakageGuard`, and catalog-enforced Inquisitor validation.
+- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** Built on `glaiveai/glaive-function-calling-v2` with **canonical single-schema filtering**, **synonym tool-name deduplication** (collapsing `search_recipe`/`search_recipes`, `search_movie`/`search_movies`, `get_news`/`get_news_headlines`, and `calculate_discount`/`calculate_discounted_price`), **greedy-leader cluster-first balanced per-tool quotas** (`12` mutually exclusive tools, `720` train / `60` val / `120` locked test), pre-split `LeakageGuard`, and catalog-enforced Inquisitor validation.
 - **Math Reasoning ([`examples/gsm8k_benchmark/`](examples/gsm8k_benchmark/)):** Built on `openai/gsm8k` with a 3-way split (`train` / `val=200` / `test=250`) and exact numeric grading (`#### <num>`).
 
 | Audited Pilot (`glaive-v2`, `N=500`, `L4 24 GB`, `0/500` overlap, `591` post-guard train) | Closed-Book Compact (`36` sys tok, **`-80.5%`** vs. 1-tool) | Oracle 1-Tool Full Schema (`204–214` tok) | Key Takeaway |
@@ -156,7 +156,7 @@ minfit inspect runs/<name> --status fail           # browse pass/fail eval outpu
 1. **Completed in `main`:** All audit fixes (`packing=False`, grouped 3-way locked splits, timestamp-stripped `LeakageGuard`, hardware-aware binary search, `--resume` DPO recovery, catalog-enforced Inquisitor validation, zero-circularity Gate-2 judge, synonym-deduped balanced `glaive-v2`, `gsm8k` 3-way split, 2-loop cap + `patience=1`).
 2. **Queued Staged GPU Verification (stop & verify after each stage):**
    - **Stage 0:** Setup + preflight audit tests (`packing=False`, 3-way split) + Ollama `qwen3.8:27b`
-   - **Stage 1:** Open-source `glaive-v2` (12 balanced cluster-split canonical tools, `val=120/test=240`, **Open-Book** All-12 & Oracle 1-Tool + **Closed-Book** baselines for `llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher)
+   - **Stage 1:** Open-source `glaive-v2` (12 balanced cluster-split canonical tools, `val=60/test=120`, **Open-Book** All-12 & Oracle 1-Tool + **Closed-Book** baselines for `llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher)
    - **Stage 2:** Open-source `glaive-v2` (**Closed-Book** pure weights-only `qwen2.5-1.5b`: `with_ref`, `no_inquisitor` plain mined DPO control, `without_ref` + locked-test `L0 SFT` & Open-Book McNemar table)
    - **Stage 3:** Proprietary 10-role bilingual `multilingual` seed (`gemma4:31b` teacher, strict cross-family separation from `qwen3.8:27b` blind judge) + 3-model `2×2` baselines (`Base-E2B`, `Base-E4B`, `31B`, `--num-ctx 4096`)
    - **Stage 4–5:** `gemma4-e2b` → `gemma4-e4b` (max 2 DPO+Inq loops each, locked-test `L0 SFT` + best) + final Role × Lang × Tone blind judge + `human_audit_sheet.csv`

@@ -87,51 +87,46 @@ def cluster_by_jaccard(
     items: list[dict[str, Any]],
     threshold: float = 0.80,
 ) -> list[list[dict[str, Any]]]:
-    """Group items into single-linkage connected components where Jaccard >= threshold."""
-    n = len(items)
-    if n <= 1:
-        return [list(items)] if items else []
-    parent = list(range(n))
+    """Group items via greedy leader clustering (avoids single-linkage chaining; all leaders have Jaccard < threshold)."""
+    if not items:
+        return []
+    clusters: list[list[dict[str, Any]]] = []
+    leader_tok_sets: list[frozenset[str]] = []
+    leader_inv: dict[str, list[int]] = defaultdict(list)
 
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    tok_sets: list[frozenset[str]] = [
-        frozenset(normalize_text(str(it["user_q"]), strip_timestamps=True).split())
-        for it in items
-    ]
-    inv: dict[str, list[int]] = defaultdict(list)
-    for i, ts in enumerate(tok_sets):
+    for it in items:
+        ts = frozenset(normalize_text(str(it["user_q"]), strip_timestamps=True).split())
         if not ts:
+            clusters.append([it])
             continue
         candidates: set[int] = set()
         for tok in ts:
-            candidates.update(inv.get(tok, ()))
+            candidates.update(leader_inv.get(tok, ()))
         len_i = len(ts)
+        best_idx = -1
+        best_score = threshold
         for j in candidates:
-            len_j = len(tok_sets[j])
+            lts = leader_tok_sets[j]
+            len_l = len(lts)
             # Necessary bound: |A∩B|/|A∪B| <= min(|A|,|B|)/max(|A|,|B|)
-            if min(len_i, len_j) < threshold * max(len_i, len_j):
+            if min(len_i, len_l) < threshold * max(len_i, len_l):
                 continue
-            inter = len(ts & tok_sets[j])
-            union = len_i + len_j - inter
-            if union > 0 and (inter / union) >= threshold:
-                _union(i, j)
-        for tok in ts:
-            inv[tok].append(i)
-
-    comps: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for i, it in enumerate(items):
-        comps[_find(i)].append(it)
-    return list(comps.values())
+            inter = len(ts & lts)
+            union = len_i + len_l - inter
+            if union > 0:
+                score = inter / union
+                if score >= best_score:
+                    best_score = score
+                    best_idx = j
+        if best_idx >= 0:
+            clusters[best_idx].append(it)
+        else:
+            new_idx = len(leader_tok_sets)
+            leader_tok_sets.append(ts)
+            for tok in ts:
+                leader_inv[tok].append(new_idx)
+            clusters.append([it])
+    return clusters
 
 
 def split_tool_clusters(
@@ -157,15 +152,13 @@ def split_tool_clusters(
     for t in tools:
         clusters = cluster_by_jaccard(by_tool[t], threshold=fuzzy_threshold)
         rng.shuffle(clusters)
-        for cl in clusters:
-            rng.shuffle(cl)
         c = len(clusters)
         clusters_by_tool[t] = c
         if c == 0:
             eval_pool[t], val_pool[t], train_pool[t] = [], [], []
             continue
-        max_heldout = max(2, int(c * 0.40)) if c >= 5 else max(1, c - 1)
-        n_eval_c = min(eval_cap, max(1, int(round(max_heldout * 0.65))))
+        max_heldout = max(2, int(c * 0.45)) if c >= 5 else max(1, c - 1)
+        n_eval_c = min(eval_cap, max(1, int(round(max_heldout * 0.67))))
         n_val_c = min(val_cap, max(0, max_heldout - n_eval_c)) if val_size > 0 else 0
         if c >= 2 and (c - n_eval_c - n_val_c) < 1:
             if n_val_c > 0:
@@ -176,8 +169,10 @@ def split_tool_clusters(
         eval_clusters = clusters[:n_eval_c]
         val_clusters = clusters[n_eval_c : n_eval_c + n_val_c]
         train_clusters = clusters[n_eval_c + n_val_c :]
+        for cl in train_clusters:
+            rng.shuffle(cl)
 
-        # Strictly 1 representative item per cluster in eval and val (i.i.d.)
+        # Keep cl[0] as the true greedy leader (pairwise Jaccard < threshold across all eval & val)
         eval_pool[t] = [cl[0] for cl in eval_clusters]
         val_pool[t] = [cl[0] for cl in val_clusters]
 
@@ -273,12 +268,12 @@ def select_canonical_candidates(
         for c in pool:
             by_tool_pool[str(c["call"]["name"])].append(c)
 
-        def _tool_rank_key(kv: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, int, int, str]:
+        def _tool_rank_key(kv: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, int, int, int, str]:
             name, rows = kv
             n_clusters = len(cluster_by_jaccard(rows, threshold=0.80))
             n_rows = len(rows)
-            tier = 0 if (n_clusters >= 16 and n_rows >= 40) else 1
-            return (tier, -min(n_rows, 120), -n_clusters, -n_rows, name)
+            tier = 0 if (n_clusters >= 22 and n_rows >= 40) else 1
+            return (tier, -min(n_clusters, 40), -min(n_rows, 120), -n_clusters, -n_rows, name)
 
         ordered_items = sorted(by_tool_pool.items(), key=_tool_rank_key)
         ordered_names = [name for name, _ in ordered_items]
@@ -334,8 +329,8 @@ def prepare_tool_calling(
     max_scan: int = 113000,
     top_k: int = 12,
     train_size: int = 720,
-    eval_size: int = 240,
-    val_size: int = 120,
+    eval_size: int = 120,
+    val_size: int = 60,
     seed: int = 42,
     hybrid_top_k: int = 0,
     canonical_schema_only: bool = True,
@@ -512,8 +507,8 @@ def main() -> None:
     parser.add_argument("--max-scan", type=int, default=113000)
     parser.add_argument("--top-k", type=int, default=12)
     parser.add_argument("--train-size", type=int, default=720)
-    parser.add_argument("--val-size", type=int, default=120)
-    parser.add_argument("--eval-size", type=int, default=240)
+    parser.add_argument("--val-size", type=int, default=60)
+    parser.add_argument("--eval-size", type=int, default=120)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--hybrid-top-k",
