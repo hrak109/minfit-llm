@@ -35,6 +35,7 @@ validation:
   auto_json: false
   max_length_ratio: 6.0
   semantic_judge: false
+  eval_temperature: 0.0
 
 training:
   load_in_4bit: true
@@ -62,7 +63,7 @@ targets:
   min_marginal_gain_pct: 1.0
   patience: 2
   early_escalate_gap_pct: 35.0
-  eval_zero_shot_base: true
+  eval_zero_shot_base: false
 
 router:
   enabled: false

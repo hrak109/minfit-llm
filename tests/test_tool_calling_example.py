@@ -111,3 +111,41 @@ def test_retrieve_top_k_tools_and_hybrid_prompt():
     assert "Tools:" in prompt
     assert "- get_weather(city*:string)" in prompt
     assert len(prompt) < 420
+
+
+def test_select_canonical_candidates_drops_mutated_schemas():
+    import sys
+
+    bench_dir = str(_TASK_FILE.parent)
+    if bench_dir not in sys.path:
+        sys.path.insert(0, bench_dir)
+    prep_file = _TASK_FILE.parent / "prepare_tool_calling.py"
+    p_spec = importlib.util.spec_from_file_location("prepare_tool_calling_test_mod", prep_file)
+    assert p_spec and p_spec.loader
+    p_mod = importlib.util.module_from_spec(p_spec)
+    p_spec.loader.exec_module(p_mod)
+
+    canon_schema = {
+        "name": "calculate_discount",
+        "parameters": {"type": "object", "properties": {"price": {"type": "number"}, "discount": {"type": "number"}}},
+    }
+    mutated_schema = {
+        "name": "calculate_discount",
+        "parameters": {
+            "type": "object",
+            "properties": {"original_price": {"type": "number"}, "discount_percentage": {"type": "number"}},
+        },
+    }
+    candidates = [
+        {"user_q": f"Discount on ${100 + i} at 10%", "call": {"name": "calculate_discount", "arguments": {}}, "schema": canon_schema}
+        for i in range(3)
+    ] + [
+        {"user_q": "Discount on $999 at 25%", "call": {"name": "calculate_discount", "arguments": {}}, "schema": mutated_schema}
+    ]
+
+    kept_canon, cat_canon = p_mod.select_canonical_candidates(candidates, top_k=5, canonical_schema_only=True)
+    assert len(kept_canon) == 3
+    assert set(cat_canon["calculate_discount"]["parameters"]["properties"].keys()) == {"price", "discount"}
+
+    kept_all, _ = p_mod.select_canonical_candidates(candidates, top_k=5, canonical_schema_only=False)
+    assert len(kept_all) == 4

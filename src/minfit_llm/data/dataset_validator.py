@@ -13,7 +13,7 @@ SMALL_DATASET_THRESHOLD = 300
 
 PROMPT_FIELD_ALIASES = ("prompt", "instruction", "question", "input", "user", "query")
 ANSWER_FIELD_ALIASES = ("answer", "response", "output", "assistant", "completion", "reply")
-SUPPORTED_DOC_EXTS = {".txt", ".md", ".markdown", ".json", ".csv", ".tsv", ".yaml", ".yml", ".pdf", ".docx"}
+SUPPORTED_DOC_EXTS = {".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".pdf", ".docx"}
 
 
 @dataclass
@@ -350,8 +350,111 @@ def _chunk_text(text: str, source: str, chunk_chars: int = 1800, overlap: int = 
     return chunks
 
 
+_KEY_FIELD_NAMES: tuple[str, ...] = (
+    "name", "name_en", "name_ko", "title", "id", "key", "code", "term", "food", "exercise", "service", "aliases", "alias", "tags", "keywords",
+)
+
+
+def _extract_record_key_text(obj: Any, fallback_key: str = "") -> str:
+    parts: list[str] = []
+    if fallback_key:
+        parts.append(str(fallback_key))
+    if isinstance(obj, dict):
+        for kf in _KEY_FIELD_NAMES:
+            val = obj.get(kf)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+            elif isinstance(val, list):
+                parts.extend(str(x).strip() for x in val if isinstance(x, (str, int, float)) and str(x).strip())
+    return " ".join(parts).strip()
+
+
+def _format_record_text(obj: Any, prefix: str = "") -> str:
+    body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if not isinstance(obj, str) else obj.strip()
+    return f"{prefix}: {body}" if prefix else body
+
+
+def _chunk_structured_doc(path: Path, chunk_chars: int = 1800) -> tuple[list[dict[str, str]], int] | None:
+    """Chunk .json, .jsonl, and .csv files one record per chunk so objects are never sliced in half."""
+    suf = path.suffix.lower()
+    source = path.name
+    if suf not in {".json", ".jsonl", ".csv"}:
+        return None
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    if not raw_text.strip():
+        return [], 0
+
+    chunks: list[dict[str, str]] = []
+    idx = 0
+
+    def _emit(text: str, key_text: str = "") -> None:
+        nonlocal idx
+        clean = text.strip()
+        if not clean:
+            return
+        if len(clean) <= chunk_chars:
+            rec: dict[str, str] = {"source": source, "chunk_id": f"{source}#r{idx}", "text": clean}
+            if key_text:
+                rec["key_text"] = key_text
+            chunks.append(rec)
+            idx += 1
+        else:
+            for sub in _chunk_text(clean, source, chunk_chars=chunk_chars):
+                sub["chunk_id"] = f"{source}#r{idx}"
+                if key_text:
+                    sub["key_text"] = key_text
+                chunks.append(sub)
+                idx += 1
+
+    if suf == ".json":
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, list) and data:
+            for item in data:
+                _emit(_format_record_text(item), _extract_record_key_text(item))
+            return chunks, len(raw_text)
+        if isinstance(data, dict) and data:
+            dict_vals = sum(1 for v in data.values() if isinstance(v, dict))
+            list_vals = sum(1 for v in data.values() if isinstance(v, list) and v)
+            if dict_vals >= max(1, len(data) // 2 + (1 if len(data) % 2 else 0)):
+                for k, v in data.items():
+                    _emit(_format_record_text(v, prefix=str(k)), _extract_record_key_text(v, fallback_key=str(k)))
+                return chunks, len(raw_text)
+            if list_vals > 0 and all(isinstance(v, list) for v in data.values()):
+                for section, items in data.items():
+                    for item in items:
+                        _emit(_format_record_text(item, prefix=str(section)), _extract_record_key_text(item))
+                return chunks, len(raw_text)
+        return None
+
+    if suf == ".jsonl":
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                _emit(s)
+            else:
+                _emit(_format_record_text(obj), _extract_record_key_text(obj))
+        return chunks, len(raw_text)
+
+    # .csv -> one labeled key=value row per chunk (headers preserved on every row)
+    reader = csv.DictReader(raw_text.splitlines())
+    if not reader.fieldnames:
+        return None
+    for row in reader:
+        kv = [f"{k}={str(v).strip()}" for k, v in row.items() if k is not None and v is not None and str(v).strip()]
+        if kv:
+            _emit(" | ".join(kv), _extract_record_key_text(row))
+    return chunks, len(raw_text)
+
+
 def load_domain_knowledge(path: Path, chunk_chars: int = 1800) -> DomainKnowledgeReport:
-    """Load and chunk a domain-knowledge file or directory (.txt, .md, .pdf, .docx, .json, .csv)."""
+    """Load and chunk a domain-knowledge file or directory (.txt, .md, .pdf, .docx, .json, .jsonl, .csv)."""
     p = Path(path).expanduser()
     if not p.exists():
         return DomainKnowledgeReport(path=str(p), ok=False, errors=[f"Path not found: {p}"])
@@ -371,6 +474,20 @@ def load_domain_knowledge(path: Path, chunk_chars: int = 1800) -> DomainKnowledg
     total_chars = 0
 
     for fp in files:
+        try:
+            structured = _chunk_structured_doc(fp, chunk_chars=chunk_chars)
+        except Exception:
+            structured = None
+        if structured is not None:
+            s_chunks, s_len = structured
+            if not s_chunks:
+                warnings.append(f"'{fp.name}' contained no extractable text.")
+                continue
+            files_loaded.append(str(fp))
+            total_chars += s_len
+            chunks.extend(s_chunks)
+            continue
+
         try:
             text, err = _read_single_doc(fp)
         except Exception as exc:
@@ -417,6 +534,10 @@ _RETRIEVER_STOPWORDS: frozenset[str] = frozenset(
         "number", "count", "total", "unit", "piece", "pieces", "half", "full", "size", "type",
         "action", "create", "title", "content", "body", "topic", "memory", "location",
         "service", "username", "secret", "event",
+        # JSON / schema boilerplate tokens (prevent spurious matches on structured records)
+        "label_en", "label_ko", "multiplier", "kind", "aliases", "portions", "parameters",
+        "properties", "required", "description", "string", "integer", "boolean", "object",
+        "array", "null", "true", "false", "kcal", "30min", "light", "moderate", "intense",
     }
 )
 
@@ -433,12 +554,18 @@ def retrieve_reference_context(
     if not chunks or not query.strip():
         return ""
     q_lower = query.lower()
-    q_ascii = {w for w in re.findall(r"[a-z0-9]{3,}", q_lower) if w not in _RETRIEVER_STOPWORDS and not w.isdigit()}
+    q_ascii_seq = [w for w in re.findall(r"[a-z0-9]{3,}", q_lower) if w not in _RETRIEVER_STOPWORDS and not w.isdigit()]
+    q_ascii = set(q_ascii_seq)
+    q_bigrams = [f"{q_ascii_seq[i]} {q_ascii_seq[i + 1]}" for i in range(len(q_ascii_seq) - 1)]
     q_non_ascii = {w for w in re.findall(r"[^\x00-\x7f]{2,}", q_lower)}
     if not q_ascii and not q_non_ascii:
         return ""
 
     chunk_tokens_list: list[set[str]] = [set(re.findall(r"[a-z0-9]{3,}", ch["text"].lower())) for ch in chunks]
+    chunk_key_tokens_list: list[set[str]] = [
+        set(re.findall(r"[a-z0-9]{3,}", ch.get("key_text", "").lower())) if ch.get("key_text") else set()
+        for ch in chunks
+    ]
     df: dict[str, int] = {}
     if use_idf and len(chunks) >= 2:
         for toks in chunk_tokens_list:
@@ -451,8 +578,9 @@ def retrieve_reference_context(
         return math.log((len(chunks) + 1.0) / (df.get(tok, 1) + 0.5)) + 0.5
 
     scored: list[tuple[float, int, dict[str, str]]] = []
-    for ch, chunk_ascii in zip(chunks, chunk_tokens_list, strict=False):
+    for ch, chunk_ascii, key_ascii in zip(chunks, chunk_tokens_list, chunk_key_tokens_list, strict=False):
         txt_lower = ch["text"].lower()
+        key_lower = ch.get("key_text", "").lower()
         ascii_hits = 0
         ascii_score = 0.0
         for t in q_ascii:
@@ -465,7 +593,15 @@ def retrieve_reference_context(
                 matched_tok = f"{t}s"
             if matched_tok is not None:
                 ascii_hits += 1
-                ascii_score += _idf(matched_tok)
+                tok_idf = _idf(matched_tok)
+                ascii_score += tok_idf
+                if key_ascii and matched_tok in key_ascii:
+                    ascii_score += 1.5 * tok_idf
+
+        # Boost exact multi-word phrase matches (e.g., "avocado toast", "orange juice", "chicken breast")
+        for bg in q_bigrams:
+            if (key_lower and bg in key_lower) or bg in txt_lower:
+                ascii_score += 2.0
 
         matched_non_ascii: set[str] = set()
         if q_non_ascii:
@@ -486,7 +622,10 @@ def retrieve_reference_context(
         scored.append((score, hits, ch))
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    picked = [ch for _, _, ch in scored[:top_k]]
+    # For compact structured records (avg <= 500 chars), allow up to 5 records so multi-item queries fit
+    avg_len = sum(len(c["text"]) for c in chunks) / max(1, len(chunks))
+    effective_top_k = max(top_k, 5) if (top_k == 3 and avg_len <= 500) else top_k
+    picked = [ch for _, _, ch in scored[:effective_top_k]]
     if not picked:
         return ""
     out_parts: list[str] = []
