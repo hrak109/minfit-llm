@@ -1,148 +1,200 @@
 # Empirical Benchmarks & Methodological Audit
 
-Full evaluation results, statistical tests, failure-mode taxonomy, router diagnostics, edge hardware profiling, and threats to validity for **MinFit-LLM** (`minfit-llm`, back to [README](../README.md)).
+Complete evaluation results, exact statistical tests, ablations, quantization cliff analysis, edge hardware profiling, and threats to validity for **MinFit-LLM** (`minfit-llm`, back to [README](../README.md)).
 
-- **Benchmark:** `225`-prompt bilingual held-out set (`English N=112`, `Korean N=113`; `single-turn N=199`, `multi-turn/poisoned N=26`) covering grounded calorie/macro estimation, workout MET estimation, strict JSON schema adherence, and 7-tone multi-role persona following.
-- **Provenance:** `1,266` train / `225` frozen eval (`1,491` deduplicated rows, `0.0%` exact & fuzzy Jaccard overlap, SHA-256 `cc7517fa3b045001`), `Q4_K_M` GGUF, primary eval on NVIDIA L40S, SLA targets `>= 90.0%` accuracy and `>= 30.0 tok/s`.
-
----
-
-## 1. Fair Headline Comparison & Exact McNemar Tests (`N=225`)
-
-| Model | Params *(eff. / total)* | Quant (Size) | Avg Input Tokens | Pass Rate (95% CI) | Gate-1 Schema % | Gate-2 Semantic % | Throughput | P95 Latency | Notes |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Gemma-4 31B`** *(Grounded Teacher)* | 31B | `Q4_K_M` (~20 GB) | 533.4 | **88.89%\*** `[84.89–92.89%]` | **97.33%** | **88.89%\*** | **35.6 tok/s** | 11.99 s | Full teacher prompt + Reference DB |
-| **`Gemma-4 E4B`** *(Base, Prompted)* | 4.5B / 7.5B | `Q4_K_M` (6.13 GB) | 515.0 | **TBD** *(≤84.44%)* | **84.44%** `[79.54–88.89%]` | **TBD** | `20.7 tok/s`† | `22.74 s`† | Un-finetuned `gemma4:e4b` w/ full prompt + Ref DB (`81.42%` JSON G1) |
-| **`Gemma-4 E4B`** *(Distilled Student)* | 4.5B / 7.5B | `Q4_K_M` (4.97 GB) | **154.9 (-71.0%)** | **90.22%** `[86.22–94.22%]` | **96.44%** | **90.22%** | **64.0 tok/s** | **6.76 s** | **`SLA_MET`** (compact prompt, zero runtime RAG) |
-| **`Gemma-4 E2B`** *(Distilled Student)* | 2.3B / 5.1B | `Q4_K_M` (3.19 GB) | **154.9 (-71.0%)** | **84.44%** `[79.56–88.89%]` | **92.00%** | **84.44%** | **87.7 tok/s** | **4.78 s** | Compact prompt, zero runtime RAG |
-| **`Llama-3.2 1B`** *(Distilled Student)* | 1.2B | `Q4_K_M` (0.75 GB) | **154.9 (-71.0%)** | **42.67%** `[36.44–48.89%]` | **69.78%** | **42.67%** | **242.1 tok/s** | **1.86 s** | Compact prompt (`early_escalate_too_far`) |
-
-> [!NOTE]
-> - **Fair comparisons only:** Un-finetuned compact-prompt runs (`31B`: `31.56%`; base `E4B`: `21.78%` Gate-1) are excluded because the compact prompt omits full schemas and reference tables designed exclusively for distilled checkpoints.
-> - *\*Judge prompt-conditioning caveat:* `Gemma-4 31B` (Full+Ref) was graded against verbose teacher-prompt rules; see [Section 8](#8-methodological-audit--threats-to-validity).
-> - *†Measured on consumer **NVIDIA GeForce GTX 1060 6 GB** (`ollama`, `num_ctx=2048`, `q8_0` KV cache); base `gemma4:e4b` GGUF (`6.13 GB`) includes multimodal projectors.*
-
-| Paired Comparison (Exact Two-Sided McNemar, `N=225`) | Scores | Improved / Regressed | Exact `p`-value | Interpretation |
-| :--- | :---: | :---: | :---: | :--- |
-| `E4B` (L1, compact) vs. `Base E4B` (Full+Ref, **Gate-1**) | `96.44%` vs. `84.44%` | **+34 / -7** | `2.53e-05` | Significant (`+12.00` pts, `~70%` fewer tokens) |
-| `E4B` (L1) vs. `Llama-3.2 1B` (L0) | `90.22%` vs. `42.67%` | **+109 / -2** | `4.79e-30` | Significant (`+47.56` pts) |
-| `E4B` (L1) vs. `E2B` (L2) | `90.22%` vs. `84.44%` | **+21 / -8** | `0.0241` | Significant (`+5.78` pts) |
-| `E4B` (L1) vs. `Grounded 31B`\* | `90.22%` vs. `88.89%` | **+24 / -21** | `0.766` | Statistical near-parity (caveated by judge asymmetry) |
-| `E4B` (L1) vs. `E4B` (L0) | `90.22%` vs. `88.89%` | **+7 / -4** | `0.549` | Directional (`+1.33` pts, not significant on `N=225`) |
-| `E2B` (L2) vs. `Grounded 31B`\* | `84.44%` vs. `88.89%` | **+20 / -30** | `0.203` | Non-significant (`-4.44` pts) |
-
-![Fair Pareto Frontier and Gate-1 vs. Gate-2 Semantic Gap](figures/fig1_pareto_frontier.png)
+> [!IMPORTANT]
+> **Protocol Isolation:** Every experiment below is reported in its own controlled section — results from different judge prompts (`cross_family_judge` vs. in-loop `validators.py`) are never merged into a single ranking table. Judge-free deterministic metrics (USDA exact table match and Apache-2.0 `glaive-function-calling-v2` JSON matching) are reported alongside LLM-judged metrics.
 
 ---
 
-## 2. Adaptive Sizing Trajectory & Automatic DPO Rollback
+## 1. Blind Cross-Family Unified Judge (`Qwen-3.8 27B`, `N=225` & `EN N=112`)
 
-| Model | Loop (Type) | Pass Rate (95% CI) | Gate-1 % | Speed | Δ vs Best (McNemar `p`) | Decision |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `llama3.2-1b` | 0 (SFT) | 42.67% `[36.44–48.89%]` | 69.78% | 242.1 tok/s | — | `early_escalate_too_far` |
-| `gemma4-e2b` | 0 (SFT) | 83.56% `[78.67–88.01%]` | 91.11% | 88.4 tok/s | — | `continue` |
-| `gemma4-e2b` | 1 (DPO+Inq: 80p / 8inq) | 80.89% `[75.56–85.78%]` | 90.22% | 89.5 tok/s | -2.67% (`p=0.1796`) | `marginal_continue` *(rolled back)* |
-| `gemma4-e2b` | 2 (DPO+Inq: 74p / 9inq) | 84.44% `[79.56–88.89%]` | 92.00% | 87.7 tok/s | +0.88% (`p=0.7905`) | `marginal_stop` |
-| `gemma4-e4b` | 0 (SFT) | 88.89% `[84.44–93.33%]` | 96.00% | 67.6 tok/s | — | `continue` |
-| **`gemma4-e4b`** | **1 (DPO+Inq: 51p / 10inq)** | **90.22% `[86.22–94.22%]`** | **96.44%** | **64.0 tok/s** | **+1.33% (`p=0.5488`)** | **`SLA_MET`** |
+Re-graded all `7` saved checkpoints on the frozen **`225`-prompt** bilingual benchmark (`1,266` train / `225` eval, `0.0%` exact & fuzzy Jaccard overlap, SHA-256 `cc7517fa3b045001`) using an independent model-blind, prompt-agnostic judge (`qwen3.8:27b`) receiving the exact same compact Role/Tone/Lang/Schema spec, conversation history, and grounded USDA/MFDS/MET reference context for every model.
 
-- **Early escalation saves GPU hours:** `llama3.2-1b` landed `> 25` pts below target at Loop 0 and immediately promoted without wasting DPO cycles.
-- **`best_adapter` rollback recovers from DPO regression:** `gemma4-e2b` Loop 1 dipped `-2.67%`; Loop 2 automatically branched off Loop 0's `best_adapter` (rotated mining window) and recovered to **`84.44%`** (`+14 / -6` vs. Loop 1, `p=0.1153`).
-- **Slice lifts on `gemma4-e4b` (L0 → L1):** Hardest persona tone `68.8% → 78.1%` (`+9.3` pts), long-form guidance `78.3% → 87.0%` (`+8.7` pts), credential queries `78.6% → 85.7%` (`+7.1` pts).
+### 1.1 Headline Results & Self-Judge Blindness Audit (`N=225`)
 
----
+| Model | N | Gate-1 % | Gate-2 % (95% CI) | Agree vs. Orig `gemma4:31b` Judge (`κ`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Gemma-4 31B`** *(Teacher, Full+Ref)* | 225 | `97.33%` | **`92.89%`** `[89.33–96.00%]` | `91.6%` (`κ = 0.493`) |
+| **`Gemma-4 E4B`** *(Base, Full+Ref)* | 225 | `84.44%` | **`55.56%`** `[48.89–61.78%]` | N/A *(prev. ungraded)* |
+| **`Gemma-4 E4B`** *(Distilled Zero-RAG L1, L40S)* | 225 | `96.44%` | **`63.11%`** `[56.44–69.33%]` | **`70.2%` (`κ = 0.245`)** |
+| **`Gemma-4 E4B`** *(Distilled Zero-RAG L0, L40S)* | 225 | `96.00%` | **`62.67%`** `[56.44–68.89%]` | `71.1%` (`κ = 0.280`) |
+| **`Gemma-4 E4B`** *(Distilled Zero-RAG L1, GTX 1060)* | 225 | `97.33%` | **`64.00%`** `[57.78–69.78%]` | N/A *(prev. ungraded)* |
+| **`Gemma-4 E2B`** *(Distilled Zero-RAG L2, L40S)* | 225 | `92.00%` | **`63.11%`** `[56.44–69.33%]` | `74.2%` (`κ = 0.371`) |
+| **`Llama-3.2 1B`** *(Distilled Zero-RAG L0, L40S)* | 225 | `69.78%` | **`31.11%`** `[24.89–37.34%]` | `83.1%` (`κ = 0.642`) |
 
-## 3. Cross-Lingual & Multi-Turn Breakdown (`N=225`)
+**Key finding — Self-Judge Blindness:** Original `gemma4:31b` self-judging inflated Zero-RAG `E4B-L1` from **`63.11%` → `90.22%`** (`κ = 0.245`), missing numeric and factual hallucinations against the reference table.
 
-| Slice | N | Grounded `31B`\* | `Gemma-4 E4B` *(Distilled)* | `Gemma-4 E2B` *(Distilled)* | `Llama-3.2 1B` *(Distilled)* |
+| Exact Two-Sided McNemar (`N=225`, `qwen3.8:27b`) | Scores | Paired Δ (95% Bootstrap CI) | Improved / Regressed | Exact `p`-value |
+| :--- | :---: | :---: | :---: | :---: |
+| `E4B-L1` vs. `31B-Full` | `63.11%` vs. `92.89%` | `-29.78%` `[-36.89, -22.67]` | `+10 / -77` | `5.918e-14` |
+| `E4B-L1` vs. `Base-E4B-Full` | `63.11%` vs. `55.56%` | `+7.56%` `[-0.44, +16.00]` | `+53 / -36` | `0.0893` |
+| `E4B-L1` vs. `E2B-L2` | `63.11%` vs. `63.11%` | `+0.00%` `[-4.89, +4.89]` | `+16 / -16` | `1.000` |
+| `E4B-L1` vs. `E4B-L0` | `63.11%` vs. `62.67%` | `+0.44%` `[-2.22, +3.11]` | `+6 / -5` | `1.000` |
+| `E4B-L1` vs. `L1B-L0` | `63.11%` vs. `31.11%` | `+32.00%` `[+25.33, +38.67]` | `+77 / -5` | `1.205e-17` |
+| `E4B-L1` vs. `E4B-GTX1060` | `63.11%` vs. `64.00%` | `-0.89%` `[-4.00, +2.22]` | `+5 / -7` | `0.7744` |
+| `Base-E4B-Full` vs. `31B-Full` | `55.56%` vs. `92.89%` | `-37.33%` `[-44.44, -30.22]` | `+6 / -90` | `2.503e-20` |
+
+### 1.2 English-Only Subset (`N=112`) & Language/Turn Slices
+
+| Model | English (`N=112`) | Korean (`N=113`) | Single-Turn (`N=199`) | Multi-Turn / Poisoned (`N=26`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`31B-Full`** | `92.86%` *(G1 `96.43%`)* | `92.92%` | `92.96%` | `92.31%` |
+| **`Base-E4B-Full`** | `60.71%` *(G1 `85.71%`)* | `50.44%` | `57.79%` | `38.46%` |
+| **`E4B-L1` (L40S)** | `68.75%` *(G1 `98.21%`)* | `57.52%` | `64.32%` | `53.85%` |
+| **`E4B-GTX1060`** | `70.54%` *(G1 `99.11%`)* | `57.52%` | `66.33%` | `46.15%` |
+| **`E2B-L2`** | `65.18%` *(G1 `94.64%`)* | `61.06%` | `64.32%` | `53.85%` |
+| **`L1B-L0`** | `48.21%` *(G1 `80.36%`)* | `14.16%` | `31.66%` | `26.92%` |
+
+### 1.3 The Parametric Memorization Boundary (`N=225`, `qwen3.8:27b`)
+
+Splitting the blind cross-family scores by task type pinpoints *exactly* what compact zero-RAG distillation learns vs. what cannot fit reliably in 2B–4B weights:
+
+| Task Group | N | `31B-Full` | `Base-E4B-Full` | `E4B-L1` *(Zero-RAG)* | `E2B-L2` *(Zero-RAG)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **English** | 112 | 89.29% | **96.43%** *(+7.14 vs 31B)* | 90.18% | 63.39% |
-| **Korean** | 113 | **88.50%** | 84.07% | 78.76% | 22.12% |
-| **Single-Turn** | 199 | 90.45% | **90.95%** | 83.92% | 43.72% |
-| **Multi-Turn / Poisoned** | 26 | 76.92% | **84.62%** | **88.46%** | 34.62% |
+| **5 Behavioral / Schema / Persona Roles** | 96 | `95.8%` | `59.4%` | **`93.8%`** | **`96.9%`** |
+| **Verbatim Scripture Quotes** | 23 | `100.0%` | `95.7%` | `78.3%` | `87.0%` |
+| **2 Dense Numeric Lookup Roles** | 103 | **`91.3%`** | `42.7%` | **`31.1%`** | **`27.2%`** |
+| **Travel *(underpowered)*** | 3 | `0.0%` | `66.7%` | `66.7%` | `33.3%` |
 
-- All `26` multi-turn rows contain adversarial poisoned history turns; **final-turn-only loss masking** keeps distilled models **`+7.7` to `+11.5` pts above grounded `31B`**.
-- `Llama-3.2 1B` exhibits a sharp **cross-lingual capacity cliff** (`63.39%` EN vs. `22.12%` KO) that closes rapidly at `2.3B` (`78.76%`) and `4.5B` (`84.07%`).
-
----
-
-## 4. Failure-Mode Taxonomy Across Fair Models (`N=225`)
-
-Mutually exclusive primary bucket per failed row across deterministic **Gate-1** checks and semantic **Gate-2** checks:
-
-| Model (Loop) | Pass | Fail | Gate-1 Syntax | Gate-1 Schema / Physics | Gate-2 Tone / Persona | Gate-2 Factual / Numeric | Gate-2 Rule / Completeness | Gate-2 Other |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Llama-3.2 1B`** *(Loop 0 SFT)* | 96 | 129 | 25 | 43 | 23 | 25 | 6 | 7 |
-| **`Gemma-4 E2B`** *(Loop 0 SFT)* | 188 | 37 | 1 | 19 | 5 | 9 | 2 | 1 |
-| **`Gemma-4 E2B`** *(Loop 1 DPO+Inq)* | 182 | 43 | 1 | 21 | 6 | 11 | 2 | 2 |
-| **`Gemma-4 E2B`** *(Loop 2 DPO+Inq)* | 190 | 35 | **0** | 18 | 4 | 10 | 2 | 1 |
-| **`Gemma-4 E4B`** *(Loop 0 SFT)* | 200 | 25 | 2 | 7 | 5 | 6 | 5 | 0 |
-| **`Gemma-4 E4B`** *(Loop 1 DPO+Inq)* | **203** | **22** | **1** | **7** | **4** | **6** | **4** | **0** |
-| **`Gemma-4 31B`\*** *(Grounded Full+Ref)* | 200 | 25 | 5 | 1 | 3 | 3 | 13 | 0 |
-
-![Failure-Mode Collapse Across Fair Models and Per-Slice Accuracy Breakdown](figures/fig2_failure_taxonomy.png)
+![Blind Cross-Family Judge and Parametric Memorization Boundary](figures/fig1_pareto_frontier.png)
 
 ---
 
-## 5. 5-Way Routing Architecture Ablation (Out-of-Sample, `N=225`)
+## 2. Controlled Inquisitor Ablation & Hybrid Context Distillation (`EN N=112`)
 
-Comparing post-generation **deterministic Gate-1 fallback** (`0 MB`), a **1-line language heuristic**, a **lightweight Metadata+TF-IDF router** (`~0.5 MB`, `alpha=1.0`, `class_weight="balanced"`, Platt-calibrated on val split), and the **DistilBERT INT8 ONNX router** (`129.5 MB`, `max_length=64`, `0` overlap with `600` training probes):
+Both experiments below ran on the English-only production subset (`N=112`, identical prompts) using `qwen3.8:27b` as the in-loop teacher/Inquisitor/judge, adaptive `dpo_min_steps=16`, `dpo_lr=1.5e-5`, and fixed language/keyword-affinity Inquisitor conditioning. *(Note: the installed TRL ignored `rpo_alpha`; these gains reflect adaptive step scheduling + Inquisitor probing alone.)*
 
-- **DistilBERT INT8 (`T*=1.1`, validation `600` probes / `121` val rows):** `ECE 0.0374 → 0.0290`, Brier `0.0818`, server CPU `5.33 ms` P95. Held-out (`N=225`): `ROC-AUC = 0.7085`, within-EN **`0.5741`**, within-KO **`0.5708`**, `ECE 0.0132 → 0.0099`, desktop CPU (`i5-8500T`, 4 thr, 200 runs): **`10.49 ms` P50 / `14.59 ms` P95** (tokenize+ONNX).
-- **Metadata+TF-IDF LogReg (`479` train / `121` val, `val τ*=0.94`):** Held-out `ROC-AUC = 0.6879`, within-EN **`0.5764`**, within-KO **`0.5702`**, desktop CPU **`2.35 ms` P50 / `2.92 ms` P95** (`5×` faster and `~260×` smaller than DistilBERT).
+### 2.1 Controlled Inquisitor + Adaptive DPO Ablation (`Gemma-4 E2B`, `2.3B`, `EN N=112`)
 
-| Architecture (`N=225`, held-out) | Net Local Offload % | Local Prec. % | Oracle Cloud E2E % | Realistic `31B` E2E % | Model Size | CPU P95 |
+Both arms branched from the **exact same Loop 0 SFT adapter (`66.07%`)** — isolating `inquisitor_enabled: true` vs. `false`:
+
+| Arm & Loop | Pass Rate (95% CI) | Gate-1 % | Speed | DPO Pairs (Inq Yield) | Δ vs. Shared SFT (`+imp / -reg`, McNemar `p`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Shared `Loop 0 (SFT)` | `66.07%` `[57.14–74.11%]` | `88.39%` | `111.8 tok/s` | — | baseline |
+| Arm A `Loop 1 (Mined DPO)` | `67.86%` `[58.04–75.89%]` | `91.07%` | `112.1 tok/s` | `89` (`0`) | `+1.79%` `[-4.46, +8.04]` (`+8/-6`, `p=0.7905`) |
+| Arm A `Loop 2 (Mined DPO)` | `70.54%` `[60.71–78.57%]` | `90.18%` | `110.4 tok/s` | `69` (`0`) | `+4.46%` `[-2.68, +11.61]` (`+11/-6`, `p=0.3323`) |
+| **Arm B `Loop 1 (DPO+Inq)`** | **`73.21%`** `[65.18–81.25%]` | `91.96%` | `110.8 tok/s` | `89` (`3/5`) | **`+7.14%` `[+1.79, +13.39]` (`+10/-2`, `p=0.0386`)** |
+| **Arm B `Loop 2 (DPO+Inq)`** | **`76.79%`** `[67.86–84.82%]` | **`95.54%`** | `112.1 tok/s` | `73` (`2/5`) | **`+10.71%` `[+2.68, +18.75]` (`+16/-4`, `p=0.0118`)** |
+
+- **Head-to-head Arm B L2 vs. Arm A L2 (paired `N=112`):** Gate-2 `+6.25%` `[0.00, +13.39]` (`+11/-4`, `p=0.1185`); Gate-1 `+5.36%` `[0.00, +10.71]` (`+8/-2`, `p=0.1094`). Consistent directional advantage across both loops and both gates.
+
+### 2.2 Hybrid Auto-Sizing Run (`0 ms` Local Lookup, `EN N=112`)
+
+Injecting only the matched entries from a `0 ms` local dict lookup (avg `+136.6` chars ≈ `+34` tokens across all `112` rows; triggered on `43/112` lookup rows) keeps total input tokens ~**65–70% smaller** than the `533.4`-token teacher prompt. Auto-sizing ran `Gemma-4 E2B` first (`64.29%` SFT → `early_escalate_too_far` vs. `92.0%` target) and promoted to **`Gemma-4 E4B`** (`4.97 GB`, `61.5 tok/s`):
+
+| Model & Loop | Pass Rate (95% CI) | Gate-1 % | Speed | P95 | DPO Pairs (Inq) | Δ vs. Prev (`+imp / -reg`, McNemar `p`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Standalone `E4B-L1` *(no routing)* | 100.00% | 90.22% | 90.22% | 90.22% | 0 MB | 0 ms |
-| **Pure Gate-1 Deterministic Fallback** | **96.44%** | **93.55%** | 93.78% | **93.78%** | **0 MB** | **`<0.2 ms`** |
-| **1-Line EN/KO Heuristic + Gate-1** | 48.89% | **98.18%** | **99.11%** | **93.33%** | **0 MB** | **`<0.2 ms`** |
-| Meta+TF-IDF LogReg (`τ=0.90`) + Gate-1 | 52.00% | 97.44% | 98.67% | 92.44% | ~0.5 MB | **2.92 ms** |
-| Meta+TF-IDF LogReg (`τ*=0.94`) + Gate-1 | 29.33% | 96.97% | **99.11%** | 90.67% | ~0.5 MB | **2.92 ms** |
-| DistilBERT INT8 (`τ=0.90`, pre-only) | 52.00% | 95.73% | 97.78% | 92.44% | 129.5 MB | 14.59 ms |
-| DistilBERT INT8 (`τ*=0.96`, pre-only) | 29.33% | 96.97% | **99.11%** | 90.67% | 129.5 MB | 14.59 ms |
+| `gemma4-e2b` `L0 (SFT)` | `64.29%` `[55.36–73.21%]` | `94.64%` | `110.7 tok/s` | `3.40 s` | — | `early_escalate_too_far` |
+| `gemma4-e4b` `L-1 (Base 0-shot)` | `20.54%` `[13.39–27.68%]` | `25.00%` | `105.9 tok/s` | `5.46 s` | — | `base_baseline` |
+| `gemma4-e4b` `L0 (SFT)` | `75.00%` `[66.96–83.04%]` | `98.21%` | `62.3 tok/s` | `6.45 s` | — | `+54.46%` (`+62/-1`, `p<1e-10`) |
+| `gemma4-e4b` `L1 (DPO+Inq)` | `83.04%` `[75.89–89.29%]` | **`99.11%`** | `61.9 tok/s` | `6.90 s` | `54` (`13/14`) | **`+8.04%` (`+12/-3`, `p=0.0352`)** |
+| **`gemma4-e4b` `L2 (DPO+Inq)`** | **`89.29%`** `[83.04–94.64%]` | **`99.11%`** | `61.5 tok/s` | `6.67 s` | `46` (`5/8`) | `+6.25%` (`+12/-5`, `p=0.1435`) |
 
-**Key systems takeaway:** Once a distilled student clears `~90%` accuracy, **zero-cost post-generation Gate-1 verification outperforms a `129.5 MB` pre-inference neural router** in realistic hybrid accuracy (`93.78%` at `96.44%` local offload, `0` false escalations). Furthermore, because `router_input` lacked role/tone/history metadata, the DistilBERT encoder collapsed to language gating (`58.93%` EN / `0.00%` KO offloaded at `τ*=0.96`).
+- **Total DPO+Inquisitor lift (`L0 → L2`):** **`+14.29%` `[+7.14, +22.32]`** (`+18/-2`, exact McNemar **`p = 0.0004`**).
+- **Remaining `12/112` failures on Hybrid `4.5B` L2:** `1` Gate-1 forbidden confirmation phrase (`"added"`), `3` workout duration/rep scaling errors, `2` roast-tone misses, `2` hype/casual misses, `1` oatmeal+blueberries mismatch, `1` email domain field, `1` notes emotion hallucination, `1` travel cafe name. Multi-turn/poisoned EN slice hit **`90.0%` (`9/10`)**.
 
-![5-Way Routing Ablation and Language-Gating Diagnostic](figures/fig3_router_pareto.png)
+### 2.3 Judge-Free Deterministic Numeric Fidelity (`EN` Lookup, `N=31`)
+
+Pure Python comparison against ground-truth reference nutrition values (zero LLM judge involved):
+
+| Model | Parsed | Exact Table Match | Within `±10%` | Within `±15%` | Median Calorie Error |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Gemma-4 31B`** *(Teacher, Full+Ref)* | `31/31` | **`83.9%`** (`26/31`) | `96.8%` (`30/31`) | `96.8%` (`30/31`) | `0.0%` |
+| **`Base Gemma-4 E4B`** *(Full+Ref)* | `31/31` | `32.3%` (`10/31`) | `41.9%` (`13/31`) | `61.3%` (`19/31`) | `11.6%` |
+| **`Zero-RAG E4B-L1`** | `31/31` | `6.5%` (`2/31`) | `64.5%` (`20/31`) | `77.4%` (`24/31`) | `6.7%` |
+| **`Zero-RAG E2B-L2`** | `31/31` | `3.2%` (`1/31`) | `54.8%` (`17/31`) | `61.3%` (`19/31`) | `8.0%` |
+| **`Hybrid E4B-L2`** *(`0 ms` lookup)* | `31/31` | **`38.7%` (`12/31`, `6×` vs. Zero-RAG)** | **`67.7%` (`21/31`)** | **`87.1%` (`27/31`)** | **`3.7%`** |
+
+![Controlled Inquisitor Ablation and Public glaive-v2 Benchmark](figures/fig2_inquisitor_ablation.png)
+
+---
+
+## 3. Public Apache-2.0 Benchmark: `glaive-function-calling-v2` (`N=500`, Deterministic)
+
+Reproducible via [`examples/tool_calling_benchmark/`](../examples/tool_calling_benchmark/) (`top-k = 25` tools, `1,200` train / `500` frozen eval, **100% deterministic JSON tool-call exact match**, zero LLM judge). Compact prompts cut average system tokens **`-80.5%`** (`184.7 → 36.0` tokens).
+
+- **Full-schema prompted baselines (no fine-tuning):** `llama3.2:1b` = **`27.6%`** `[23.8–31.6%]` (`214.1` avg prompt tok); `qwen2.5:1.5b` = **`88.4%`** `[85.4–91.0%]` (`203.6` avg prompt tok).
+- **`llama3.2-1b` (`1.2B`) compact run:** `Base (0-shot, compact)` = `11.6%` (`162.5 tok/s`); pruned during preflight cold-start spike right after unloading `qwen3.8:27b` *(now fixed in `orchestrator.py`)*.
+
+| `qwen2.5-1.5b` (`0.918 GB`, `~131 tok/s`, `219 ms` P95) | Loop (Type) | Exact Match % (95% CI) | DPO Pairs (Inq Yield) | Δ vs. Prev (`+imp / -reg`, McNemar `p`) |
+| :--- | :--- | :---: | :---: | :---: |
+| **Shared** | `L-1 (Base 0-shot, 36 tok)` | `2.40%` `[1.00–3.80%]` | — | `base_baseline` |
+| **Shared** | `L0 (SFT)` | `48.20%` `[43.80–52.60%]` | — | `+45.80%` (`+237/-8`, `p<1e-10`) |
+| **`with_ref`** *(`tool_catalog.json`)* | **`L1 (DPO+Inq)`** | **`58.40%`** `[54.00–62.60%]` | `193` (`14/19`) | **`+10.20%` (`+74/-23`, `p<1e-6`)** |
+| **`with_ref`** *(`tool_catalog.json`)* | **`L2 (DPO+Inq)`** | **`57.20%`** `[52.80–61.40%]` | `175` (`17/20`) | `-1.20%` (`+32/-38`, `p=0.5501`) |
+| **`without_ref`** *(no catalog)* | `L1 (DPO+Inq)` | `59.00%` `[54.80–63.20%]` | `199` (`18/19`) | `+10.80%` (`+76/-22`, `p<1e-6`) |
+| **`without_ref`** *(no catalog)* | `L2 (DPO+Inq)` | `52.20%` `[47.80–56.60%]` | `178` (`0/20`) | **`-6.80%` (`+30/-64`, `p=0.0007`)** |
+
+- **Reference-grounded Inquisitor effect:** Total Inquisitor hard-pair yield jumped from **`46.2%` (`18/39`) → `79.5%` (`31/39`)**, preventing Loop 2 collapse (`with_ref L2` **`+5.00%` `[+1.8, +8.2]`** vs. `without_ref L2`, `+48/-23`, exact McNemar **`p = 0.0044`**).
+- **Independent confirmation of the Parametric Memorization Boundary:** Packing 25 unseen tool schemas into `1.5B` weights with zero schema context tops out at `58.4%` vs. `88.4%` full-schema prompting — motivating lightweight top-k schema retrieval.
+
+---
+
+## 4. 4-Quantization Cliff (`Hybrid Gemma-4 E4B L2`, `EN N=112`, `qwen3.8:27b`)
+
+Quantized the identical `gemma4-e4b` Loop 2 adapter into 4 GGUF formats and evaluated each on `EN N=112`:
+
+| Quantization | Size (vs. `Q8_0`) | Gate-1 % | Gate-2 % (95% CI) | Speed | P95 Latency | Regime |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Q8_0`** | `7.456 GB` (`—`) | `98.21%` | **`88.39%`** `[82.14–93.75%]` | `42.3 tok/s` | `8.57 s` | 8-bit quality reference |
+| **`Q4_K_M`** *(default)* | `4.965 GB` (`-33.4%`) | **`99.11%`** | **`86.61%`** `[79.46–92.86%]` | **`61.8 tok/s` (`1.46×`)** | `6.77 s` | **Clear Pareto knee** |
+| **`Q4_0`** | `4.830 GB` (`-35.2%`) | `96.43%` | **`77.68%`** `[69.64–84.82%]` | `66.2 tok/s` | `6.40 s` | **Silent `-8.9 pts` Gate-2 drop** |
+| **`Q3_K_M`** | `4.521 GB` (`-39.4%`) | **`59.82%`** | **`40.18%`** `[31.25–49.11%]` | `70.4 tok/s` | **`8.44 s`** | **3-bit cliff + worse P95!** |
+
+- **`Q4_0` proves why Gate-1 alone is dangerous:** Dropping mixed-precision K-quants saves just **`135 MB` (`2.7%`)**, leaves Gate-1 looking fine (`96.43%`), yet silently drops **`-8.93 pts`** on semantic Gate-2.
+- **`Q3_K_M` fails on both axes:** Saves another `309 MB` while collapsing Gate-2 by **`-46.43 pts`** (`86.61% → 40.18%`) and slowing P95 latency from `6.40 s → 8.44 s` due to rambling/malformed outputs.
+
+---
+
+## 5. Metadata + DPO-Augmented Router Ablation (`N=225`)
+
+Trained on **`610` probes** (`600` base + `10` leakage-free DPO hard negatives, `68` total negatives) with system-header/turn metadata conditioning, evaluated out-of-sample against **both** original `gemma4:31b` labels and blind cross-family `qwen3.8:27b` labels:
+
+| Router Model (CPU P50 / P95) | Size | X-Fam ROC-AUC | X-Fam EN / KO | X-Fam G2-Resid | Orig ROC-AUC | Orig EN / KO | Orig G2-Resid |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Archived DistilBERT *(no metadata)* | `129.5 MB` | — | — | — | `0.7085` | `0.5741 / 0.5708` | — |
+| **Meta+TF-IDF LR** (`0.88 / 0.93 ms`) | **`~0.5 MB`** | **`0.6282`** | **`0.5217 / 0.6699`** | **`0.6122`** | `0.6908` | **`0.5741`** `/ 0.6023` | `0.6510` |
+| **DistilBERT INT8** (`8.87 / 11.31 ms`) | `129.5 MB` | `0.5870` | `0.4831 / 0.6282` | `0.5647` | **`0.7212`** | `0.4931 /` **`0.6374`** | **`0.6851`** |
+
+| 5-Way Hybrid Routing (`N=225`, Cross-Family `qwen3.8:27b` labels) | Offload % | Local Prec. % | Oracle E2E % | Real `31B` E2E % |
+| :--- | :---: | :---: | :---: | :---: |
+| Standalone `E4B-L1` *(no routing)* | `100.00%` | `63.11%` | `63.11%` | `63.11%` |
+| Pure Gate-1 Deterministic Fallback (`0 MB`, `<0.2 ms`) | `96.44%` | `65.44%` | `66.67%` | `66.67%` |
+| 1-Line EN/KO Heuristic + Gate-1 (`0 MB`, `<0.2 ms`) | `48.89%` | `70.00%` | `85.33%` | `81.78%` |
+| DistilBERT INT8 (`τ*=0.93`) + Gate-1 (`129.5 MB`, `11.3 ms`) | `37.33%` | `69.05%` | `88.44%` | `82.67%` |
+| **Meta+TF-IDF LR (`τ*=0.92`) + Gate-1 (`0.5 MB`, `0.9 ms`)** | `32.44%` | **`75.34%`** | **`92.00%`** | **`86.22%`** |
+
+*(Under original `v2.1` labels where `E4B-L1` passed `90.22%`, `0 MB` Pure Gate-1 Fallback dominated at `93.78%` Real `31B` E2E with `96.44%` offload, and `98.21%` on EN-only.)*
+
+![4-Quantization Pareto Cliff and Metadata Router Ablation](figures/fig3_quant_cliff_and_router.png)
 
 ---
 
 ## 6. Consumer Edge GPU Profiling (GTX 1060 6 GB)
 
-Profiled the exported `Q4_K_M` **`Gemma-4 E4B`** (`4.97 GB` text-only GGUF, `4.5B eff. / 7.5B total`) on **`NVIDIA GeForce GTX 1060 6 GB`** via Ollama (`num_ctx=2048`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`) across `25` stratified bilingual prompts — isolating prompt-length prefill/TTFT cost on the exact same fine-tuned weights (the `31B` teacher at `~20 GB` OOMs on `6 GB` VRAM):
+Profiled exported `Q4_K_M` **`Gemma-4 E4B`** (`4.97 GB` text-only GGUF) on **`NVIDIA GeForce GTX 1060 6 GB`** via Ollama (`num_ctx=2048`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `25` stratified prompts; `31B` teacher OOMs on `6 GB` VRAM):
 
-- **GPU Offload & Memory:** **`100.0%` GPU offload** (`2.957 GB` active allocation via `/api/ps`; peak total `nvidia-smi` **`4,958 / 6,144 MiB`** including desktop display).
+- **Memory & Offload:** **`100.0%` GPU offload** (`2.96 GB` active via `/api/ps`; peak `nvidia-smi` **`4,958 / 6,144 MiB`** incl. desktop display).
 
-| Prompt Regime (`N=25`, GTX 1060) | Avg Prompt Tokens | Prefill P50 / P95 | TTFT P50 / P95 (Mean) | Decode `tok/s` P50 (P95) | E2E P50 / P95 |
+| Prompt Regime (`N=25`, GTX 1060) | Avg Tokens | Prefill P50 / P95 | TTFT P50 / P95 (Mean) | Decode P50 | E2E P50 / P95 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Compact Student Prompt** | **148.3 (-68.9%)** | **200.8 / 303.8 ms** | **230.7 / 318.4 ms** (`241.3 ms`) | **28.34** (`29.09`) | **3.25 / 15.69 s** |
-| **Full Teacher + Ref DB** | 476.7 | 475.8 / 895.4 ms | 496.9 / 924.8 ms (`567.2 ms`) | 28.09 (`28.66`) | 4.22 / 17.33 s |
+| **Compact Student Prompt** | **`148.3 (-68.9%)`** | **`200.8 / 303.8 ms`** | **`230.7 / 318.4 ms`** (`241.3 ms`) | **`28.3 tok/s`** | **`3.25 / 15.69 s`** |
+| **Full Teacher + Ref DB** | `476.7` | `475.8 / 895.4 ms` | `496.9 / 924.8 ms` (`567.2 ms`) | `28.1 tok/s` | `4.22 / 17.33 s` |
 
-- **Cross-Hardware Reproducibility (`N=225`, Gate-1):** Full eval on GTX 1060 6 GB (`q8_0` KV, `num_ctx=2048`) yields **`97.33%` `[95.11–99.11%]`** (`219/225`, `26.0 tok/s`, P95 `16.44 s`) vs. datacenter L40S **`96.44%`** (`217/225`) — **`223/225` (`99.11%`) exact per-prompt Gate-1 agreement** (`2` GTX-only / `0` L40S-only, McNemar `p = 0.50`).
+- **Cross-Hardware Reproducibility (`N=225`):**
+  - **Gate-1:** GTX 1060 **`97.33%`** vs. L40S **`96.44%`** — **`223/225` (`99.11%`) exact agreement** (McNemar `p = 0.500`).
+  - **Blind Cross-Family Gate-2 (`qwen3.8:27b`):** GTX 1060 **`64.00%`** vs. L40S **`63.11%`** (Δ `+0.89%`, `p = 0.774`); EN-only **`70.54%`** vs. **`68.75%`** (`p = 0.688`).
 
 ![Consumer Edge GPU Profiling on GTX 1060 6 GB](figures/fig4_edge_gtx1060.png)
 
 ---
 
-## 7. Archived Quantization Sensitivity Study (`Q4_K_M` vs. `Q4_0` vs. `Q3_K_M`)
+## 7. Methodological Audit & Threats to Validity
 
-Measured on an **earlier archived 253-prompt checkpoint** (`Gemma-4 E2B`, `2.3B eff.`, *prior to reference-DB grounding fixes*) — included solely to compare bit-width sensitivity on identical weights, not absolute accuracy vs. the current 225-prompt run (where `E4B` reaches `88.52%` on numeric estimation):
-
-| Quantization | Weights | Overall % (`Δ vs Q4_K_M`) | Multi-Turn % | Poisoned-History % | Numeric Estimation % |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Q4_K_M`** *(default)* | 3.27 GB | **83.79%** (`0.00`) | **84.38%** | **81.25%** | **34.09%** |
-| **`Q4_0`** | 3.20 GB | 82.61% (`-1.18 pts`) | 71.88% | **81.25%** | **34.09%** |
-| **`Q3_K_M`** | 3.05 GB | **64.82%** (`-18.97 pts`) | 71.88% | **50.00%** | **15.91%** |
-
-Sub-4-bit `Q3_K_M` saves only `0.22 GB` vs. `Q4_K_M` while collapsing poisoned-history robustness (`-31.25` pts) and numeric accuracy (`-18.18` pts), motivating `minfit-llm`'s `Q4_K_M` default.
-
----
-
-## 8. Methodological Audit & Threats to Validity
-
-1. **Judge Prompt-Conditioning Asymmetry:** Auditing all `25` `Gemma-4 31B` (Full+Ref) failures showed the judge penalized `31B` against verbose teacher-prompt rules (`STRICT CONFIRMATION RULE`, `Call user verbatim`, bilingual quote requirement) not enforced symmetrically on compact-prompt `E4B-L1` replies (identical patterns passed on `E4B-L1` rows `#037`, `#073`, `#203`, `#063`, `#202`). Frame `E4B-L1` as strong *near-parity* until re-graded under one unified, prompt-agnostic rubric.
-2. **Self-Judge Bias:** `gemma4:31b` acted as both teacher and Gate-2 judge; re-grading saved outputs with an independent cross-family judge removes family-preference bias.
-3. **Router Collapses to Language Gating Without Metadata *(Fixed in Source)*:** Within-language `ROC-AUC` on the v2.1 checkpoint was `0.5741` (EN) / `0.5708` (KO). `format_router_input()` and `train_and_export_router()` now include system-header/turn metadata and class-imbalance `pos_weight` (pending next GPU retrain).
-4. **Inquisitor Conditioning Bug *(Fixed in Source)* & DPO Statistical Power:** In the v2.1 logs, `5/10` (`E4B-L1`), `6/8` (`E2B-L1`), and `6/9` (`E2B-L2`) generated Inquisitor probes paired a Korean prompt with an English system header. `_pick_system_prompt()` now enforces hard language-script affinity plus keyword/domain-root scoring (verified by unit tests; pending next GPU retrain). Note that `E4B L0 → L1` (`+1.33%`) is directional (`p = 0.549` on `N=225`), and `travel` has only `N=3`.
-5. **Single-Domain Scope & Unmeasured Base `E4B` Gate-2:** Base `Gemma-4 E4B` (Full+Ref) Gate-1 (`84.44%`) strictly upper-bounds Two-Gate below distilled `90.22%`, but Gate-2 grading of base `E4B`, an isolated `inquisitor_enabled: false` ablation, and public benchmarks remain on the roadmap.
-6. **Creative Ceiling & Safety:** Small quantized models (`0.5B–3B`) hit a ceiling on nuanced humor/open-ended prose. Stick with `search_strategy: ascending` across mixed model families, verify teacher licensing before commercial distillation, never send unredacted PII to external APIs, and avoid sub-4-bit quants (`Q3_K_M`, `Q2_K`) under 4B.
+1. **Judge Prompt Wording Difference Across Sections:** Standalone `Exp 1` (`cross_family_judge.py`) used a slightly stricter system prompt (`strict binary QA judge`, separate `Grounded Domain Reference` section) than `minfit-llm`'s in-loop `validators.py` (`practical binary QA judge`, `Ref:` inline in `System Instructions`), though both used `qwen3.8:27b`. Absolute pass rates are compared strictly *within* each section; judge-free exact table matching (`6.5% → 38.7%`) independently confirms the Hybrid gain.
+2. **Decoding Temperature Variance:** Eval uses `temperature=0.1` (`generate_reply`), explaining the ~3-row difference between `Hybrid E4B` Loop 2 (`89.29%`) and the standalone `Q4_K_M` sweep re-eval (`86.61%`). Future runs should evaluate at `temperature=0.0`.
+3. **Sample Size & Single-Seed Runs:** Head-to-head `Exp 3` Arm B vs. Arm A at Loop 2 (`+6.25%`, `N=112`) is `p = 0.1185`; `travel` has only `N=2` EN (`N=3` bilingual). Multi-seed replications (`N=300+`) remain on the roadmap.
+4. **TRL `rpo_alpha` Deprecation *(Fixed in Source)*:** Colab's newer TRL ignored `rpo_alpha`; `qlora.py` now automatically maps it to `loss_type=["sigmoid", "sft"]` + `loss_weights=[1.0, rpo_alpha]` on newer TRL while keeping `rpo_alpha` on legacy TRL.
+5. **Preflight Cold-Start Pruning *(Fixed in Source)*:** `llama3.2-1b` in `Exp 4` tripped `preflight_p95_6524.1ms` due to cold-loading after `qwen3.8:27b`. `orchestrator.py` now retries warmup, caps probe `max_tokens=256`, and drops sample 0 when `>= 4` probes run.
+6. **Licensing & Safety:** Verify teacher model terms before commercial distillation, never transmit unredacted PII to external endpoints, and avoid sub-4-bit quants (`Q3_K_M`, `Q2_K`) under `4.5B`.

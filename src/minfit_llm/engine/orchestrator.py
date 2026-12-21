@@ -1,7 +1,6 @@
 """Adaptive model-sizing and iterative SFT/DPO orchestration."""
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil
@@ -116,8 +115,13 @@ class LocalQLoRABackend:
         """Load model weights into GPU/RAM once untimed so cold-start load doesn't skew latency or tok/s."""
         if not tag or self.config.student_inference.provider != "ollama":
             return
-        with contextlib.suppress(Exception):
-            self.client.chat([{"role": "user", "content": "hi"}], model=tag, max_tokens=1, temperature=0.0)
+        for attempt in range(2):
+            try:
+                self.client.chat([{"role": "user", "content": "hi"}], model=tag, max_tokens=1, temperature=0.0)
+                return
+            except Exception:
+                if attempt == 0:
+                    time.sleep(1.0)
 
     def preflight_check(self, spec: ModelSpec, eval_rows: list[dict]) -> tuple[bool, float, str]:
         if self.config.targets.max_weights_gb and spec.est_q4_size_gb > self.config.targets.max_weights_gb:
@@ -128,14 +132,22 @@ class LocalQLoRABackend:
             return True, 0.0, "ok"
         self.warmup_model(spec.ollama_tag)
         # Quick 5-sample latency probe if base tag is already present in Ollama
+        probe_max_tokens = min(256, self.config.student_inference.max_tokens)
         lats: list[float] = []
         for row in eval_rows[:5]:
             try:
-                res = self.client.chat(row["student_messages"], model=spec.ollama_tag, temperature=0.0)
+                res = self.client.chat(
+                    row["student_messages"],
+                    model=spec.ollama_tag,
+                    temperature=0.0,
+                    max_tokens=probe_max_tokens,
+                )
                 lats.append(res.latency_ms)
             except Exception:
                 return True, 0.0, "base_not_pulled_skip_preflight"
-        p95 = latency_summary(lats)["p95_ms"]
+        # Drop sample 0 when >=4 probes ran so a single cold-start/KV-compile spike can't false-prune a fast model
+        steady_lats = lats[1:] if len(lats) >= 4 else lats
+        p95 = latency_summary(steady_lats)["p95_ms"]
         if self.config.targets.max_p95_latency_ms is not None and p95 > self.config.targets.max_p95_latency_ms * 1.25:
             return False, p95, f"preflight_p95_{p95}ms_exceeds_limit"
         return True, p95, "ok"

@@ -236,6 +236,24 @@ def run_sft_training(
         _release_torch_vram(trainer, model, tokenizer)
 
 
+def apply_rpo_regularization(
+    dpo_cfg_kwargs: dict[str, Any],
+    cfg_cls: Any,
+    rpo_alpha: float,
+) -> dict[str, Any]:
+    """Enable NLL/RPO regularization cleanly across both legacy and newer TRL DPOConfig APIs."""
+    out = dict(dpo_cfg_kwargs)
+    if float(rpo_alpha) <= 0.0:
+        return out
+    params = inspect.signature(cfg_cls.__init__).parameters
+    if "rpo_alpha" in params:
+        out["rpo_alpha"] = float(rpo_alpha)
+    elif "loss_type" in params and "loss_weights" in params:
+        out["loss_type"] = ["sigmoid", "sft"]
+        out["loss_weights"] = [1.0, float(rpo_alpha)]
+    return out
+
+
 def compute_effective_dpo_schedule(n_pairs: int, train_cfg: TrainingConfig) -> tuple[int, int]:
     """Compute (effective_epochs, effective_grad_accum) so small DPO pair sets aren't step-starved."""
     epochs = max(1, int(train_cfg.dpo_epochs))
@@ -325,8 +343,11 @@ def run_dpo_training(
             "dataloader_num_workers": 0,
             "dataloader_pin_memory": False,
         }
-        if getattr(train_cfg, "dpo_rpo_alpha", 0.0) > 0.0:
-            dpo_cfg_kwargs["rpo_alpha"] = float(train_cfg.dpo_rpo_alpha)
+        dpo_cfg_kwargs = apply_rpo_regularization(
+            dpo_cfg_kwargs,
+            DPOConfig,
+            float(getattr(train_cfg, "dpo_rpo_alpha", 0.0)),
+        )
 
         trainer = DPOTrainer(
             model=model,

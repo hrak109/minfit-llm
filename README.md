@@ -13,36 +13,30 @@
 
 ---
 
-Give `minfit-llm` a dataset, optional verified reference tables (injected **only** into the teacher & judge), and hard SLA targets (`min_accuracy_pct`, `min_tokens_per_sec`, `max_params_b`). It automatically searches your candidate model ladder (`0.5B–72B`), runs **4-bit QLoRA SFT + Inquisitor DPO** with rollback protection, exports quantized **GGUF + Ollama `Modelfile`** artifacts, and verifies everything on a leakage-audited held-out split.
+Give `minfit-llm` a dataset, optional verified reference tables, and hard SLA targets (`min_accuracy_pct`, `min_tokens_per_sec`, `max_params_b`). It automatically searches your candidate model ladder (`0.5B–72B`), runs **4-bit QLoRA SFT + Inquisitor DPO** with rollback protection, exports quantized **GGUF + Ollama `Modelfile`** artifacts, and verifies every checkpoint on a leakage-audited held-out split.
 
 *(Inspired by Wong et al.'s [Generative Synthesis](https://arxiv.org/abs/1809.05904) framework — iterative generator–inquisitor synthesis under operational constraints.)*
 
-## Key Results at a Glance
+## Key Empirical Findings
 
-- **Matches/exceeds `31B` grounded teacher on Gate-2 with `71.0%` fewer input tokens:** Compact distilled `Gemma-4 E4B` (`4.5B eff.`) achieves **`90.22%` on Gate-2** (semantic fact-checking against verified reference knowledge + persona/instruction compliance), matching/exceeding the grounded **`31B` teacher (`88.89%*`, McNemar `p = 0.766`)** while matching it on easier **Gate-1 formatting/physics (`96.44%` vs. `97.33%`)** — cutting prompt length from **`533.4` → `154.9` tokens** with **zero runtime RAG**.
-- **Distillation outperforms heavy prompting on the same `4.5B` base model:** Even when un-finetuned base `Gemma-4 E4B` is given the full teacher prompt + reference DB (`515.0` tokens), our compact-prompt distilled student reaches **`96.44%` vs. `84.44%` on Gate-1** (`+12.0` pts, McNemar `p = 2.53e-05`, `N=225`; base Gate-2 `TBD`).
-- **Fits `100%` on a 6 GB consumer GPU (`GTX 1060`):** `4.97 GB` `Q4_K_M` (`2.96 GB` active VRAM, `28.3 tok/s`, **`99.11%` Gate-1 agreement** vs. datacenter L40S); prompt compression alone delivers **`2.35×` mean / `2.90×` P95 TTFT speedup** (`241 ms` vs. `567 ms`), alongside `1.80×` higher L40S throughput (`64.0` vs. `35.6 tok/s`) from downsizing `31B → 4.5B`.
-- **Zero-cost Gate-1 fallback hits `93.78%` hybrid accuracy at `96.4%` local offload:** Escalating only deterministic Gate-1 failures (`0 MB`, `<0.2 ms`) beats both standalone models (`+3.56` pts vs. distilled `E4B`, `+4.89` pts vs. `31B`) and a `129.5 MB` pre-inference DistilBERT router (`92.44%` Realistic `31B` E2E).
+Every headline claim below is verified under a **blind cross-family judge (`Qwen-3.8 27B`)**, **judge-free deterministic checks**, or a **public Apache-2.0 benchmark**:
 
-## Empirical Highlights
+- **Self-judge blindness & the Parametric Memorization Boundary (`N=225`):** Under a blind cross-family judge (`Qwen-3.8 27B`), `gemma4:31b` self-grading had inflated Zero-RAG `Gemma-4 E4B` (`90.2%` vs. `63.1%`, `κ = 0.245`). Role slicing reveals *why*: Zero-RAG `2.3B–4.5B` students **match the `31B` teacher on behavioral, persona, and schema tasks (`93.8%–96.9%` vs. `95.8%`, `N=96`; base `4.5B` = `59.4%`)**, yet collapse on dense numeric lookup tables (`27.2%–31.1%` vs. `91.3%`, `N=103`).
+- **Hybrid Context Distillation (`0 ms` local lookup) closes the gap at `4.5B` (`EN N=112`):** Decoupling dense numeric tables from model weights into a deterministic local dict lookup drives `Gemma-4 E4B` (`4.97 GB`, `61.5 tok/s`) from **`20.5%` Base → `75.0%` SFT → `83.0%` L1 (`p = 0.035`) → `89.3%` L2 (`+14.3 pts` DPO+Inq lift, `p = 0.0004`, `99.1%` Gate-1)**. Judge-free USDA table fidelity jumps **6× in exact match (`6.5% → 38.7%`, `N=31`)**, cutting median calorie error from `11.6%` (Base) / `6.7%` (Zero-RAG) to **`3.7%`**.
+- **Inquisitor + Adaptive DPO works across 3 independent runs:**
+  - *Controlled `2.3B` ablation (`EN N=112`):* Shared SFT `66.1%` → Arm B DPO+Inquisitor **`76.8%` (`+10.7 pts`, `p = 0.0118`)** vs. Arm A plain mined DPO `70.5%` (`+4.5 pts`, `p = 0.332`, n.s.).
+  - *Hybrid `4.5B` (`EN N=112`):* SFT `75.0%` → **`89.3%` (`+14.3 pts`, `p = 0.0004`)**.
+  - *Public Apache-2.0 [`glaive-function-calling-v2`](https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2) (`qwen2.5-1.5b`, `N=500`, 100% deterministic JSON, `-80.5%` system tokens `184.7 → 36.0`):* Base `2.4%` → SFT `48.2%` → **`58.4%` (`+10.2 pts`, `p < 1e-6`)**; grounding the Inquisitor with `tool_catalog.json` boosts hard-pair yield (`79.5%` vs. `46.2%`) and prevents Loop 2 collapse (`57.2%` vs. `52.2%`, `p = 0.0044`).
+- **4-Quantization Cliff (`Q8_0` / `Q4_K_M` / `Q4_0` / `Q3_K_M`, `EN N=112`):** `Q4_K_M` cuts size **`-33.4%`** (`7.46 → 4.97 GB`) and speeds decode **`1.46×`** (`42.3 → 61.8 tok/s`) with minimal Gate-2 loss (`88.4% → 86.6%`). Dropping to uniform **`Q4_0`** silently loses **`-8.9 pts` Gate-2** despite healthy `96.4%` Gate-1; **`Q3_K_M`** collapses **`-46.4 pts`** (`40.2%`) and **worsens P95 latency** (`6.4 s → 8.4 s`).
+- **Consumer Edge & Router Simplicity:** `Q4_K_M` `Gemma-4 E4B` runs `100%` offloaded on a **6 GB GTX 1060** (`2.96 GB` active VRAM, `28.3 tok/s`, **`2.35×` mean / `2.90×` P95 TTFT speedup**, cross-family Gate-2 `64.0%` vs. L40S `63.1%`, `p = 0.774`). Under cross-family labels, a **`0.5 MB` Meta+TF-IDF LR router (`0.93 ms` P95, AUC `0.628`) beats `129.5 MB` INT8 DistilBERT (`11.31 ms` P95, AUC `0.587`)** — and `0 MB` Pure Gate-1 fallback remains Pareto-optimal for high-accuracy students.
 
-Evaluated on a leakage-audited **`225`-prompt** bilingual benchmark (`1,266` train / `225` frozen eval, `0.0%` exact & fuzzy overlap, `Q4_K_M`, SLA: `>= 90.0%`, `>= 30.0 tok/s`). Gate-2 checks semantic factuality and persona/rule compliance conditional on passing Gate-1, so it equals the strict end-to-end Pass Rate:
+![Blind Cross-Family Judge and Parametric Memorization Boundary](docs/figures/fig1_pareto_frontier.png)
 
-| Model | Params *(eff. / tot.)* | Avg Input Tok | Gate-1 % | Gate-2 % (95% CI) | Speed | P95 | Size |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Gemma-4 31B`** *(Grounded Teacher)* | 31B | 533.4 | `97.33%` | `88.89%*` `[84.9–92.9%]` | `35.6 tok/s` | `11.99 s` | `~20 GB` |
-| **`Gemma-4 E4B`** *(Base, Prompted)* | 4.5B / 7.5B | 515.0 | `84.44%` | `TBD` *(≤84.44%)* | `20.7 tok/s`† | `22.74 s`† | `6.13 GB` |
-| **`Gemma-4 E4B`** *(Distilled Student)* | **4.5B / 7.5B** | **154.9 (-71%)** | **`96.44%`** | **`90.22%`** `[86.2–94.2%]` | **`64.0 tok/s`** | **`6.76 s`** | **`4.97 GB`** |
-| **`Gemma-4 E2B`** *(Distilled Student)* | 2.3B / 5.1B | 154.9 (-71%) | `92.00%` | `84.44%` `[79.6–88.9%]` | `87.7 tok/s` | `4.78 s` | `3.19 GB` |
-| **`Llama-3.2 1B`** *(Distilled Student)* | 1.2B | 154.9 (-71%) | `69.78%` | `42.67%` `[36.4–48.9%]` | `242.1 tok/s` | `1.86 s` | `0.75 GB` |
+![Controlled Inquisitor Ablation and Public glaive-v2 Benchmark](docs/figures/fig2_inquisitor_ablation.png)
 
-*(*`31B` Gate-2 included verbose teacher-prompt rules not enforced symmetrically on students — see [Limitations](#known-limitations--roadmap). †Measured on GTX 1060 6 GB. Base `E4B` Gate-2 is `TBD` pending grading; compact-prompt zero-shot runs are omitted as unfair comparisons.)*
+![4-Quantization Pareto Cliff and Metadata Router Ablation](docs/figures/fig3_quant_cliff_and_router.png)
 
-![Fair Pareto Frontier and Gate-1 vs. Gate-2 Semantic Gap](docs/figures/fig1_pareto_frontier.png)
-
-![Consumer Edge GPU Profiling on GTX 1060 6 GB](docs/figures/fig4_edge_gtx1060.png)
-
-**→ Full statistical tests, DPO rollback trajectory, failure taxonomy, out-of-sample ONNX router vs. heuristic audit, and quantization study: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
+**→ Complete tables, exact McNemar & paired bootstrap CIs, judge-free fidelity, GTX 1060 profiling (`fig4`), and threats to validity: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
 
 ---
 
@@ -59,10 +53,12 @@ flowchart LR
     V -->|"Escalate / Plateau"| S
 ```
 
-- **Zero-RAG Context Distillation:** Verified domain files (`reference_knowledge_path`) are injected *only* into the teacher, Inquisitor, and judge — students internalize accuracy with zero runtime retrieval latency.
-- **Reliability & GPU Hygiene:** Training, DPO, and GGUF merging run in isolated subprocesses with automatic Ollama eviction, **final-turn-only loss masking**, **`best_adapter` rollback** on DPO regression, and SHA-256 preemption-safe `--resume`.
-- **Two-Gate Verification & Reporting:** Deterministic Gate-1 checks (JSON schema, repetition, garbled text, echo, length bounds, or custom Python `TaskSpec`) paired with an optional Gate-2 judge, exporting Bootstrap 95% CIs, McNemar's `p`-values, and qualitative failure logs.
-- **Clean Repo Split:** Create or augment synthetic datasets in companion repo [`autogen-datasets`](https://github.com/hrak109/autogen-datasets); `minfit-llm` auto-detects its output folders (`dataset_manifest.json`).
+- **Two Distillation Modes:**
+  - *Zero-RAG Distillation:* Verified tables (`reference_knowledge_path`) are injected *only* into the teacher, Inquisitor, and judge — ideal for behavioral, persona, and schema compliance with minimal tokens.
+  - *Hybrid Context Distillation:* Pair compact student prompts with a `0 ms` deterministic local lookup for dense numeric tables, eliminating memorization errors while keeping input tokens ~65–75% smaller than full teacher prompts.
+- **Adaptive DPO & GPU Hygiene:** Isolated training/export subprocesses, automatic Ollama eviction, **final-turn-only loss masking**, adaptive `dpo_min_steps` scheduling with TRL-version-safe RPO/NLL regularization, **`best_adapter` rollback** on regression, optional `eval_zero_shot_base` (Loop `-1`), and SHA-256 preemption-safe `--resume`.
+- **Two-Gate Verification & Reporting:** Deterministic Gate-1 checks (JSON schema, repetition, garbled text, echo, length bounds, or custom Python `TaskSpec`) paired with an optional Gate-2 judge, emitting Bootstrap 95% CIs, exact McNemar `p`-values, paired bootstrap Δ CIs, and failure logs.
+- **Clean Repo Split:** Create or expand synthetic datasets in companion repo [`autogen-datasets`](https://github.com/hrak109/autogen-datasets); `minfit-llm` auto-detects its output folders (`dataset_manifest.json`).
 
 ---
 
@@ -84,7 +80,7 @@ pip install -e ".[train,router,docs]"   # or `pip install -e .` for CPU-only CLI
 
 | Hardware Tier | Recommended Workflow |
 | :--- | :--- |
-| **Consumer GPU (8–16 GB)** | Cloud API or 7B–14B local teacher; right-size **0.5B–4B** students (`minfit run`). |
+| **Consumer GPU (6–16 GB)** | Cloud API or 7B–14B local teacher; right-size **0.5B–4.5B** students (`minfit run`). |
 | **Workstation / Cloud (24–48 GB)** | Local 27B–32B Ollama/vLLM teacher; right-size **0.5B–14B** students. |
 | **Slurm HPC (no GPU on login node)** | Generate batch scripts with `minfit slurm-gen` (per-job isolated `OLLAMA_PORT`). |
 | **macOS / Windows (no WSL2)** | Use CLI/TUI/eval locally; train remotely via `slurm-gen` (Windows supports training via WSL2+CUDA). |
@@ -120,6 +116,8 @@ minfit run experiment.yaml --resume            # adaptive sizing loop (safe to p
 minfit inspect runs/<name> --status fail       # browse pass/fail eval outputs
 ```
 
+**Public benchmarks included:** [`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/) (Apache-2.0 `glaive-function-calling-v2`, 100% deterministic) and [`examples/gsm8k_benchmark/`](examples/gsm8k_benchmark/).
+
 ---
 
 ## Configuration & Extensibility
@@ -133,7 +131,7 @@ Supports `direct_dataset` (OpenAI chat `.jsonl` or `autogen-datasets` folder) an
 data:
   mode: direct_dataset
   train_path: outputs/my-dataset                  # file or autogen-datasets folder
-  reference_knowledge_path: data/lookup.json      # injected ONLY into teacher & judge
+  reference_knowledge_path: data/lookup.json      # injected into teacher, Inquisitor & judge
   reference_knowledge_note: "Anchor numeric values to the verified table."
   eval_split_ratio: 0.15
 ```
@@ -148,11 +146,12 @@ For domain math/SQL/code checks, subclass `TaskSpec` (see [examples/receipt_extr
 </details>
 
 <details>
-<summary><b>Slurm HPC batch generation (<code>minfit slurm-gen</code>)</b></summary>
+<summary><b>Slurm HPC batch generation & Colab tmpdir safety</b></summary>
 
 ```bash
 export OLLAMA_MODELS="/path/to/scratch/ollama_models"
 export HF_HOME="/path/to/scratch/hf_cache"
+export MINFIT_GGUF_TMPDIR="/tmp/minfit_gguf"   # avoids FUSE crashes when writing to Google Drive
 minfit slurm-gen experiment.yaml --gpu 1 --gpu-constraint "l40s|a100|h100" --time-limit 06:00:00
 sbatch run_slurm.sbatch
 ```
@@ -170,11 +169,11 @@ Every run writes under `runs/<name>/`: `LEADERBOARD.md`, `REPORT.md` (with `0.0%
 
 ## Known Limitations & Roadmap
 
-1. **Judge prompt asymmetry:** `Gemma-4 31B` (Full+Ref) was penalized on verbose teacher-prompt rules not equally enforced on compact students; a unified, prompt-agnostic rubric is needed for strict apples-to-apples ranking ([details](docs/BENCHMARKS.md#8-methodological-audit--threats-to-validity)).
-2. **Self-judge bias:** `gemma4:31b` acted as both teacher and Gate-2 judge; cross-family judging is on the roadmap.
-3. **Router & Inquisitor diagnostics *(fixed in source)*:** Metadata-free routing in the archived run collapsed to language gating (within-lang AUC `0.574` EN / `0.571` KO), and `5/10` (`E4B`) Inquisitor probes mismatched prompt language vs. system header. Both are now **fixed in code with regression tests** (system-header/turn conditioning + `pos_weight` balancing + hard language/keyword affinity); re-benchmarking awaits the next GPU run.
-4. **DPO statistical power:** The final `E4B` DPO gain (`+1.33%`) is directional (`p = 0.549` on `N=225`).
-5. **Roadmap:** Re-grade saved outputs with a unified cross-family judge, add public benchmarks (BFCL/Spider/GSM8K) + 4-way ablations, add TTFT/VRAM SLA targets, and add Apple Silicon `MLX` support.
+1. **Judge prompt alignment across protocols:** The standalone blind cross-family judge (`Exp 1`) used a stricter system prompt than the in-loop judge (`validators.py`, used in `Exp 3` and `Hybrid 4.5B`). Each protocol is reported strictly in its own controlled table in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), alongside judge-free deterministic checks (`USDA exact match` and `glaive-v2`). Unifying both judge prompts and running greedy `temp=0.0` eval are top roadmap items.
+2. **Zero-schema tool-calling ceiling:** On public `glaive-v2`, compact zero-schema `qwen2.5-1.5b` reaches `58.4%` vs. `88.4%` prompted with full schemas (`203.6` tok) — independently confirming the Parametric Memorization Boundary. Adding a lightweight top-k schema retriever is next.
+3. **Sample size & single-seed variance:** Head-to-head Arm B vs. Arm A at Loop 2 (`+6.25 pts`, `N=112`) is `p = 0.1185`; Loop 2 eval (`89.29%`) vs. fresh `Q4_K_M` sweep (`86.61%`) reflects ~3 rows of `temp=0.1` sampling variance. Multi-seed `N=300+` replications are planned.
+4. **RPO/NLL regularization on newer TRL:** Colab runs logged TRL deprecating `rpo_alpha` in favor of `loss_type=["sigmoid", "sft"]` + `loss_weights` (now fixed in `qlora.py`, so future runs get real RPO regularization on top of adaptive `dpo_min_steps`).
+5. **Roadmap:** Unified judge prompt + `temp=0.0` eval, Hybrid top-3 schema retrieval on `glaive-v2`, `TTFT`/`VRAM` SLA gates, and Apple Silicon `MLX` export.
 
 ---
 

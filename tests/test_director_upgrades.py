@@ -4,12 +4,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from minfit_llm.config import DataConfig, ExperimentConfig, SizingTargets, TrainingConfig, ValidationConfig
-from minfit_llm.engine.orchestrator import AdaptiveSizingEngine, ModelBackend
-from minfit_llm.models.registry import ModelSpec
+from minfit_llm.config import (
+    DataConfig,
+    EndpointConfig,
+    ExperimentConfig,
+    SizingTargets,
+    TrainingConfig,
+    ValidationConfig,
+)
+from minfit_llm.engine.orchestrator import AdaptiveSizingEngine, LocalQLoRABackend, ModelBackend
+from minfit_llm.models.registry import MODEL_REGISTRY, ModelSpec
 from minfit_llm.reporting.report import render_leaderboard_md
 from minfit_llm.reporting.stats import paired_bootstrap_delta_ci
-from minfit_llm.train.qlora import compute_effective_dpo_schedule
+from minfit_llm.train.qlora import apply_rpo_regularization, compute_effective_dpo_schedule
 
 
 def test_paired_bootstrap_delta_ci():
@@ -135,3 +142,70 @@ def test_eval_zero_shot_base_then_sft_lift(tmp_path: Path):
     assert summary["history"][1]["delta_pct"] == 100.0
     assert summary["history"][1]["mcnemar"] is not None
     assert summary["winner_loop"] == 0
+
+
+def test_apply_rpo_regularization_legacy_and_modern_trl():
+    class _LegacyDPOConfig:
+        def __init__(self, rpo_alpha: float = 0.0, learning_rate: float = 1e-5):
+            pass
+
+    class _ModernDPOConfig:
+        def __init__(
+            self,
+            loss_type: str | list[str] = "sigmoid",
+            loss_weights: list[float] | None = None,
+            learning_rate: float = 1e-5,
+        ):
+            pass
+
+    base = {"learning_rate": 1.5e-5}
+    legacy = apply_rpo_regularization(base, _LegacyDPOConfig, 0.2)
+    assert legacy == {"learning_rate": 1.5e-5, "rpo_alpha": 0.2}
+
+    modern = apply_rpo_regularization(base, _ModernDPOConfig, 0.2)
+    assert modern == {
+        "learning_rate": 1.5e-5,
+        "loss_type": ["sigmoid", "sft"],
+        "loss_weights": [1.0, 0.2],
+    }
+
+    noop = apply_rpo_regularization(base, _ModernDPOConfig, 0.0)
+    assert noop == base
+
+
+def test_preflight_check_drops_single_cold_start_spike(monkeypatch):
+    from types import SimpleNamespace
+
+    cfg = ExperimentConfig(
+        name="pf-test",
+        students=["llama3.2-1b"],
+        student_inference=EndpointConfig(provider="ollama", max_tokens=512),
+        targets=SizingTargets(max_p95_latency_ms=5000.0, preflight_latency_check=True),
+    )
+    backend = LocalQLoRABackend(cfg)
+    spec = MODEL_REGISTRY["llama3.2-1b"]
+    eval_rows = [{"student_messages": [{"role": "user", "content": f"q{i}"}]} for i in range(5)]
+
+    calls: list[dict] = []
+    monkeypatch.setattr(backend, "warmup_model", lambda tag: None)
+
+    def _cold_spike_chat(messages, model=None, temperature=0.0, max_tokens=None):
+        calls.append({"max_tokens": max_tokens})
+        lat = 6500.0 if len(calls) == 1 else 250.0
+        return SimpleNamespace(text="ok", latency_ms=lat)
+
+    monkeypatch.setattr(backend.client, "chat", _cold_spike_chat)
+    ok, p95, reason = backend.preflight_check(spec, eval_rows)
+    assert ok is True and reason == "ok" and p95 < 1000.0
+    assert all(c["max_tokens"] == 256 for c in calls)
+
+    # Steady-state slow model must still be pruned
+    calls.clear()
+
+    def _always_slow_chat(messages, model=None, temperature=0.0, max_tokens=None):
+        calls.append({"max_tokens": max_tokens})
+        return SimpleNamespace(text="ok", latency_ms=7000.0)
+
+    monkeypatch.setattr(backend.client, "chat", _always_slow_chat)
+    ok2, p95_2, reason2 = backend.preflight_check(spec, eval_rows)
+    assert ok2 is False and p95_2 == 7000.0 and "exceeds_limit" in reason2
