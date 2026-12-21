@@ -165,6 +165,7 @@ def test_synonym_tool_deduplication():
 
     assert p_mod._are_synonym_tools("search_recipe", "search_recipes") is True
     assert p_mod._are_synonym_tools("get_news", "get_news_headlines") is True
+    assert p_mod._are_synonym_tools("calculate_discount", "calculate_discounted_price") is True
     assert p_mod._are_synonym_tools("get_weather", "convert_currency") is False
     assert p_mod._are_synonym_tools("calculate_discount", "calculate_tip") is False
 
@@ -188,3 +189,61 @@ def test_synonym_tool_deduplication():
     kept, cat = p_mod.select_canonical_candidates(candidates, top_k=3, dedupe_synonym_tools=True)
     assert set(cat.keys()) == {"search_recipes", "get_news_headlines", "get_weather"}
     assert len(kept) == 9
+
+
+def test_cluster_first_split_prevents_tool_starvation_and_leakage():
+    import random
+    import sys
+    from collections import Counter
+
+    from minfit_llm.eval.leakage import LeakageGuard
+
+    bench_dir = str(_TASK_FILE.parent)
+    if bench_dir not in sys.path:
+        sys.path.insert(0, bench_dir)
+    prep_file = _TASK_FILE.parent / "prepare_tool_calling.py"
+    p_spec = importlib.util.spec_from_file_location("prepare_tool_calling_cluster_mod", prep_file)
+    assert p_spec and p_spec.loader
+    p_mod = importlib.util.module_from_spec(p_spec)
+    p_spec.loader.exec_module(p_mod)
+
+    # 4 tools x 30 distinct template clusters x 3 near-duplicate phrasings (Jaccard >= 0.80)
+    by_tool = {}
+    vocab = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+        "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+        "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
+        "yankee", "zulu", "amber", "cobalt", "jade", "quartz",
+    ]
+    for t_idx in range(4):
+        tname = f"tool_{t_idx}"
+        items = []
+        for c_idx in range(30):
+            base = f"run {tname} using {vocab[c_idx]} mode with {vocab[(c_idx + 7) % 30]} and {vocab[(c_idx + 13) % 30]} settings"
+            for v_idx in range(3):
+                q = f"{base} v{v_idx}"
+                items.append({"user_q": q, "call": {"name": tname, "arguments": {}}, "schema": {"name": tname}})
+        by_tool[tname] = items
+
+    tr, va, ev, stats = p_mod.split_tool_clusters(
+        by_tool,
+        train_size=120,
+        val_size=20,
+        eval_size=32,
+        rng=random.Random(42),
+        fuzzy_threshold=0.80,
+    )
+    tr_cnt = Counter(x["call"]["name"] for x in tr)
+    va_cnt = Counter(x["call"]["name"] for x in va)
+    ev_cnt = Counter(x["call"]["name"] for x in ev)
+    assert set(tr_cnt) == set(va_cnt) == set(ev_cnt) == {"tool_0", "tool_1", "tool_2", "tool_3"}
+    assert min(tr_cnt.values()) >= 15
+    assert all(c == 30 for c in stats["clusters_by_tool"].values())
+
+    eval_guard = LeakageGuard([x["user_q"] for x in ev])
+    val_rep = eval_guard.audit([x["user_q"] for x in va])
+    assert val_rep.passed is True and val_rep.exact_overlaps == 0 and val_rep.fuzzy_overlaps == 0
+
+    held_guard = LeakageGuard([x["user_q"] for x in ev] + [x["user_q"] for x in va])
+    tr_rep = held_guard.audit([x["user_q"] for x in tr])
+    assert tr_rep.passed is True and tr_rep.exact_overlaps == 0 and tr_rep.fuzzy_overlaps == 0

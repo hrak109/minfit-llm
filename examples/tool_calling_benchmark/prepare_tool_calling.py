@@ -50,6 +50,8 @@ _TOOL_TOKEN_RE = re.compile(r"[a-z0-9]+")
 def _stem_token(tok: str) -> str:
     if len(tok) > 4 and tok.endswith("ies"):
         return tok[:-3] + "y"
+    if len(tok) > 5 and tok.endswith("ed"):
+        return tok[:-2]
     if len(tok) > 4 and tok.endswith(("ches", "shes", "xes", "ses")):
         return tok[:-2]
     if len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us")):
@@ -77,11 +79,158 @@ def _are_synonym_tools(name_a: str, name_b: str) -> bool:
     return bool(noun_a and noun_b and (noun_a <= noun_b or noun_b <= noun_a) and noun_a & noun_b)
 
 
+def cluster_by_jaccard(
+    items: list[dict[str, Any]],
+    threshold: float = 0.80,
+) -> list[list[dict[str, Any]]]:
+    """Group items into single-linkage connected components where Jaccard >= threshold."""
+    n = len(items)
+    if n <= 1:
+        return [list(items)] if items else []
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    tok_sets: list[frozenset[str]] = [
+        frozenset(normalize_text(str(it["user_q"]), strip_timestamps=True).split())
+        for it in items
+    ]
+    inv: dict[str, list[int]] = defaultdict(list)
+    for i, ts in enumerate(tok_sets):
+        if not ts:
+            continue
+        candidates: set[int] = set()
+        for tok in ts:
+            candidates.update(inv.get(tok, ()))
+        len_i = len(ts)
+        for j in candidates:
+            len_j = len(tok_sets[j])
+            # Necessary bound: |A∩B|/|A∪B| <= min(|A|,|B|)/max(|A|,|B|)
+            if min(len_i, len_j) < threshold * max(len_i, len_j):
+                continue
+            inter = len(ts & tok_sets[j])
+            union = len_i + len_j - inter
+            if union > 0 and (inter / union) >= threshold:
+                _union(i, j)
+        for tok in ts:
+            inv[tok].append(i)
+
+    comps: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for i, it in enumerate(items):
+        comps[_find(i)].append(it)
+    return list(comps.values())
+
+
+def split_tool_clusters(
+    by_tool: dict[str, list[dict[str, Any]]],
+    train_size: int,
+    val_size: int,
+    eval_size: int,
+    rng: random.Random,
+    fuzzy_threshold: float = 0.80,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Cluster each tool first so train/val/eval stay balanced AND zero-leakage (Jaccard < threshold)."""
+    tools = sorted(by_tool)
+    n_tools = max(1, len(tools))
+    eval_cap = max(1, eval_size // n_tools)
+    val_cap = max(1, val_size // n_tools) if val_size > 0 else 0
+    max_train_per_tool = max(1, (train_size // n_tools) + 20)
+
+    eval_pool: dict[str, list[dict[str, Any]]] = {}
+    val_pool: dict[str, list[dict[str, Any]]] = {}
+    train_pool: dict[str, list[dict[str, Any]]] = {}
+    clusters_by_tool: dict[str, int] = {}
+
+    for t in tools:
+        clusters = cluster_by_jaccard(by_tool[t], threshold=fuzzy_threshold)
+        rng.shuffle(clusters)
+        for cl in clusters:
+            rng.shuffle(cl)
+        c = len(clusters)
+        clusters_by_tool[t] = c
+        if c == 0:
+            eval_pool[t], val_pool[t], train_pool[t] = [], [], []
+            continue
+        max_heldout = max(2, int(c * 0.45)) if c >= 4 else max(1, c - 1)
+        n_eval_c = min(eval_cap, max(1, int(round(max_heldout * 0.65))))
+        n_val_c = min(val_cap, max(0, max_heldout - n_eval_c)) if val_size > 0 else 0
+        if c >= 2 and (c - n_eval_c - n_val_c) < 1:
+            if n_val_c > 0:
+                n_val_c = max(0, c - 1 - n_eval_c)
+            if (c - n_eval_c - n_val_c) < 1:
+                n_eval_c = max(1, c - 1)
+
+        eval_clusters = clusters[:n_eval_c]
+        val_clusters = clusters[n_eval_c : n_eval_c + n_val_c]
+        train_clusters = clusters[n_eval_c + n_val_c :]
+
+        # Strictly 1 representative item per cluster in eval and val (i.i.d.)
+        eval_pool[t] = [cl[0] for cl in eval_clusters]
+        val_pool[t] = [cl[0] for cl in val_clusters]
+
+        # Round-robin across train clusters up to max_train_per_tool
+        t_items: list[dict[str, Any]] = []
+        idx = 0
+        while len(t_items) < max_train_per_tool and train_clusters:
+            progressed = False
+            for cl in train_clusters:
+                if idx < len(cl):
+                    t_items.append(cl[idx])
+                    progressed = True
+                    if len(t_items) >= max_train_per_tool:
+                        break
+            if not progressed:
+                break
+            idx += 1
+        train_pool[t] = t_items
+
+    eval_items, _ = _balanced_take_by_tool(eval_pool, eval_size, tools)
+    test_guard = LeakageGuard([x["user_q"] for x in eval_items])
+    dropped_val = 0
+    clean_val_pool: dict[str, list[dict[str, Any]]] = {}
+    for t in tools:
+        kept_t, drop_t = test_guard.filter_clean_records(val_pool.get(t, []), lambda x: x["user_q"])
+        clean_val_pool[t] = kept_t
+        dropped_val += drop_t
+    val_items, _ = _balanced_take_by_tool(clean_val_pool, max(0, val_size), tools)
+
+    heldout_guard = LeakageGuard([x["user_q"] for x in eval_items] + [x["user_q"] for x in val_items])
+    dropped_train = 0
+    raw_train_count = sum(len(train_pool.get(t, [])) for t in tools)
+    clean_train_pool: dict[str, list[dict[str, Any]]] = {}
+    for t in tools:
+        kept_t, drop_t = heldout_guard.filter_clean_records(train_pool.get(t, []), lambda x: x["user_q"])
+        clean_train_pool[t] = kept_t
+        dropped_train += drop_t
+    train_items, _ = _balanced_take_by_tool(clean_train_pool, train_size, tools)
+
+    rng.shuffle(eval_items)
+    rng.shuffle(val_items)
+    rng.shuffle(train_items)
+    meta_stats: dict[str, Any] = {
+        "dropped_val": dropped_val,
+        "dropped_train": dropped_train,
+        "raw_train_count": raw_train_count,
+        "clusters_by_tool": clusters_by_tool,
+    }
+    return train_items, val_items, eval_items, meta_stats
+
+
 def select_canonical_candidates(
     candidates: list[dict[str, Any]],
     top_k: int,
     canonical_schema_only: bool = True,
     dedupe_synonym_tools: bool = True,
+    rank_by_clusters: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Deduplicate by canonical prompt, optionally enforce 1 schema/tool & drop synonym tool collisions."""
     seen: set[str] = set()
@@ -115,9 +264,21 @@ def select_canonical_candidates(
         for c in pool:
             schema_lookup.setdefault(str(c["call"]["name"]), c["schema"])
 
-    counts = Counter(str(c["call"]["name"]) for c in pool)
+    if rank_by_clusters:
+        by_tool_pool: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in pool:
+            by_tool_pool[str(c["call"]["name"])].append(c)
+        ranked_items = sorted(
+            by_tool_pool.items(),
+            key=lambda kv: (-len(cluster_by_jaccard(kv[1], threshold=0.80)), -len(kv[1]), kv[0]),
+        )
+        ordered_names = [name for name, _ in ranked_items]
+    else:
+        counts = Counter(str(c["call"]["name"]) for c in pool)
+        ordered_names = [name for name, _cnt in counts.most_common()]
+
     selected_tools: list[str] = []
-    for name, _cnt in counts.most_common():
+    for name in ordered_names:
         if len(selected_tools) >= top_k:
             break
         if dedupe_synonym_tools and any(_are_synonym_tools(name, prev) for prev in selected_tools):
@@ -162,10 +323,10 @@ def _balanced_take_by_tool(
 def prepare_tool_calling(
     out_dir: Path,
     max_scan: int = 113000,
-    top_k: int = 20,
-    train_size: int = 1000,
-    eval_size: int = 400,
-    val_size: int = 200,
+    top_k: int = 15,
+    train_size: int = 900,
+    eval_size: int = 300,
+    val_size: int = 150,
     seed: int = 42,
     hybrid_top_k: int = 0,
     canonical_schema_only: bool = True,
@@ -206,38 +367,30 @@ def prepare_tool_calling(
         top_k=top_k,
         canonical_schema_only=canonical_schema_only,
         dedupe_synonym_tools=dedupe_synonym_tools,
+        rank_by_clusters=balanced_per_tool,
     )
 
     rng = random.Random(seed)
     tool_names = sorted(catalog)
     dropped_val = 0
     dropped_train = 0
+    clusters_by_tool: dict[str, int] = {}
     if balanced_per_tool and tool_names:
         by_tool: dict[str, list[dict[str, Any]]] = {t: [] for t in tool_names}
         for item in unique:
             by_tool[str(item["call"]["name"])].append(item)
-        for t in tool_names:
-            rng.shuffle(by_tool[t])
-        eval_items, rem_after_eval = _balanced_take_by_tool(by_tool, eval_size, tool_names)
-        test_guard = LeakageGuard([x["user_q"] for x in eval_items])
-        clean_for_val: dict[str, list[dict[str, Any]]] = {}
-        for t in tool_names:
-            kept_t, drop_t = test_guard.filter_clean_records(rem_after_eval.get(t, []), lambda x: x["user_q"])
-            clean_for_val[t] = kept_t
-            dropped_val += drop_t
-        val_items, rem_after_val = _balanced_take_by_tool(clean_for_val, max(0, val_size), tool_names)
-        all_heldout_prompts = [x["user_q"] for x in eval_items] + [x["user_q"] for x in val_items]
-        guard = LeakageGuard(all_heldout_prompts)
-        clean_for_train: dict[str, list[dict[str, Any]]] = {}
-        for t in tool_names:
-            kept_t, drop_t = guard.filter_clean_records(rem_after_val.get(t, []), lambda x: x["user_q"])
-            clean_for_train[t] = kept_t
-            dropped_train += drop_t
-        train_items, _ = _balanced_take_by_tool(clean_for_train, train_size, tool_names)
-        raw_train_count = sum(len(rem_after_val.get(t, [])) for t in tool_names)
-        rng.shuffle(eval_items)
-        rng.shuffle(val_items)
-        rng.shuffle(train_items)
+        train_items, val_items, eval_items, split_stats = split_tool_clusters(
+            by_tool,
+            train_size=train_size,
+            val_size=max(0, val_size),
+            eval_size=eval_size,
+            rng=rng,
+            fuzzy_threshold=0.80,
+        )
+        dropped_val = int(split_stats["dropped_val"])
+        dropped_train = int(split_stats["dropped_train"])
+        raw_train_count = int(split_stats["raw_train_count"])
+        clusters_by_tool = dict(split_stats["clusters_by_tool"])
     else:
         rng.shuffle(unique)
         need = train_size + eval_size + max(0, val_size)
@@ -322,7 +475,9 @@ def prepare_tool_calling(
         "n_val": len(val_items),
         "n_val_dropped_leakage": dropped_val,
         "n_eval": len(eval_items),
+        "clusters_by_tool": dict(sorted(clusters_by_tool.items())),
         "per_tool_train_counts": dict(sorted(Counter(str(x["call"]["name"]) for x in train_items).items())),
+        "per_tool_val_counts": dict(sorted(Counter(str(x["call"]["name"]) for x in val_items).items())),
         "per_tool_eval_counts": dict(sorted(Counter(str(x["call"]["name"]) for x in eval_items).items())),
         "avg_full_sys_tokens": round(avg_full, 1),
         "avg_compact_sys_tokens": round(avg_cmp, 1),
@@ -346,10 +501,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare Glaive v2 function-calling benchmark")
     parser.add_argument("--out-dir", type=Path, default=Path("data/tool_calling"))
     parser.add_argument("--max-scan", type=int, default=113000)
-    parser.add_argument("--top-k", type=int, default=20)
-    parser.add_argument("--train-size", type=int, default=1000)
-    parser.add_argument("--val-size", type=int, default=200)
-    parser.add_argument("--eval-size", type=int, default=400)
+    parser.add_argument("--top-k", type=int, default=15)
+    parser.add_argument("--train-size", type=int, default=900)
+    parser.add_argument("--val-size", type=int, default=150)
+    parser.add_argument("--eval-size", type=int, default=300)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--hybrid-top-k",

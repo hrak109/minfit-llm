@@ -28,16 +28,16 @@ Give `minfit-llm` a dataset, optional verified reference tables, and hard SLA ta
 
 Anyone can reproduce these public, Apache-2.0, **100% deterministic** benchmarks locally or on Colab:
 
-- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** Built on `glaiveai/glaive-function-calling-v2` with **canonical single-schema filtering**, **synonym tool-name deduplication** (collapsing `search_recipe`/`search_recipes` and `get_news`/`get_news_headlines`), **balanced per-tool quotas** (`20` mutually exclusive tools, `1,000` train / `200` val / `400` locked test), pre-split `LeakageGuard`, and catalog-enforced Inquisitor validation.
+- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** Built on `glaiveai/glaive-function-calling-v2` with **canonical single-schema filtering**, **synonym tool-name deduplication** (collapsing `search_recipe`/`search_recipes`, `get_news`/`get_news_headlines`, and `calculate_discount`/`calculate_discounted_price`), **cluster-first balanced per-tool quotas** (`15` mutually exclusive tools, `900` train / `150` val / `300` locked test), pre-split `LeakageGuard`, and catalog-enforced Inquisitor validation.
 - **Math Reasoning ([`examples/gsm8k_benchmark/`](examples/gsm8k_benchmark/)):** Built on `openai/gsm8k` with a 3-way split (`train` / `val=200` / `test=250`) and exact numeric grading (`#### <num>`).
 
 | Audited Pilot (`glaive-v2`, `N=500`, `L4 24 GB`, `0/500` overlap, `591` post-guard train) | Closed-Book Compact (`36` sys tok, **`-80.5%`** vs. 1-tool) | Oracle 1-Tool Full Schema (`204–214` tok) | Key Takeaway |
 | :--- | :---: | :---: | :--- |
 | **`Qwen-2.5 1.5B`** (`0.92 GB`, `131 tok/s`) | `48.2%` → **`58.4%`** *(L1 DPO+Inq)* | `88.4%` *(0-shot oracle 1-tool)* | **`+10.2 pts`** DPO+Inq lift (`p<1e-6`); catalog ref prevents `18/19` off-catalog hallucinations |
-| **`Llama-3.2 1B`** (`0.90 GB`) | *preflight cold-spike pruned (fixed)* | `27.6%` *(0-shot oracle 1-tool)* | Clean Stage 1–2 adds **All-20 Open-Book** (`1B`, `1.5B`, `27B` Teacher) + **Closed-Book** mirror table |
+| **`Llama-3.2 1B`** (`0.90 GB`) | *preflight cold-spike pruned (fixed)* | `27.6%` *(0-shot oracle 1-tool)* | Clean Stage 1–2 adds **All-15 Open-Book** (`1B`, `1.5B`, `27B` Teacher) + **Closed-Book** mirror table |
 
 ```bash
-python examples/tool_calling_benchmark/prepare_tool_calling.py --out-dir data/tool_calling --top-k 20
+python examples/tool_calling_benchmark/prepare_tool_calling.py --out-dir data/tool_calling --top-k 15
 minfit run examples/tool_calling_benchmark/experiment_with_ref.yaml --resume
 ```
 
@@ -156,7 +156,7 @@ minfit inspect runs/<name> --status fail           # browse pass/fail eval outpu
 1. **Completed in `main`:** All audit fixes (`packing=False`, grouped 3-way locked splits, timestamp-stripped `LeakageGuard`, hardware-aware binary search, `--resume` DPO recovery, catalog-enforced Inquisitor validation, zero-circularity Gate-2 judge, synonym-deduped balanced `glaive-v2`, `gsm8k` 3-way split, 2-loop cap + `patience=1`).
 2. **Queued Staged GPU Verification (stop & verify after each stage):**
    - **Stage 0:** Setup + preflight audit tests (`packing=False`, 3-way split) + Ollama `qwen3.8:27b`
-   - **Stage 1:** Open-source `glaive-v2` (20 balanced canonical tools, `val=200/test=400`, **Open-Book** All-20 & Oracle 1-Tool + **Closed-Book** baselines for `llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher)
+   - **Stage 1:** Open-source `glaive-v2` (15 balanced cluster-split canonical tools, `val=150/test=300`, **Open-Book** All-15 & Oracle 1-Tool + **Closed-Book** baselines for `llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher)
    - **Stage 2:** Open-source `glaive-v2` (**Closed-Book** pure weights-only `qwen2.5-1.5b`: `with_ref`, `no_inquisitor` plain mined DPO control, `without_ref` + locked-test `L0 SFT` & Open-Book McNemar table)
    - **Stage 3:** Proprietary 10-role bilingual `multilingual` seed (`gemma4:31b` teacher, strict cross-family separation from `qwen3.8:27b` blind judge) + 3-model `2×2` baselines (`Base-E2B`, `Base-E4B`, `31B`, `--num-ctx 4096`)
    - **Stage 4–5:** `gemma4-e2b` → `gemma4-e4b` (max 2 DPO+Inq loops each, locked-test `L0 SFT` + best) + final Role × Lang × Tone blind judge + `human_audit_sheet.csv`
