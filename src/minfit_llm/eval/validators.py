@@ -108,6 +108,8 @@ def evaluate_two_gate(
     student_reply: str,
     judge_fn: Callable[[list[dict[str, str]]], str] | None = None,
     use_semantic_judge: bool = False,
+    *,
+    include_reference_answer: bool | None = None,
 ) -> GateVerdict:
     """Run Gate-1 deterministic validation, followed by optional Gate-2 LLM judge."""
     g1 = task.validate_deterministic(student_reply, sample)
@@ -125,7 +127,19 @@ def evaluate_two_gate(
 
     rubric = task.build_semantic_rubric(sample)
     ref_ctx = task.get_reference_context(sample)
-    msgs = build_gate2_messages(sample, student_reply, rubric, reference_context=ref_ctx)
+    if include_reference_answer is not None:
+        inc_ref = include_reference_answer
+    elif task.config.validation.include_reference_answer_in_judge is not None:
+        inc_ref = task.config.validation.include_reference_answer_in_judge
+    else:
+        inc_ref = not bool(ref_ctx.strip())
+    msgs = build_gate2_messages(
+        sample,
+        student_reply,
+        rubric,
+        reference_context=ref_ctx,
+        include_reference_answer=inc_ref,
+    )
     try:
         raw_judge = judge_fn(msgs)
         g2_ok, g2_meta = parse_judge_json(raw_judge)

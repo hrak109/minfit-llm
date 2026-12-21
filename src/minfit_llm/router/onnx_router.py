@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 
+from minfit_llm.eval.leakage import normalize_text
+
 
 @dataclass
 class RouterMetrics:
@@ -77,26 +79,75 @@ def sweep_routing_threshold(
     probs: np.ndarray,
     labels: np.ndarray,
     target_e2e_quality_pct: float = 98.0,
+    *,
+    cloud_quality_pct: float = 100.0,
 ) -> tuple[float, float, float]:
-    """Find lowest threshold maximizing local offload while meeting target E2E quality (assuming Cloud=100%)."""
+    """Find lowest threshold maximizing local offload while meeting target E2E quality."""
     probs = np.asarray(probs, dtype=np.float64)
     labels = np.asarray(labels, dtype=np.float64)
     n = len(labels)
     if n == 0:
-        return 0.5, 0.0, 100.0
+        return 0.5, 0.0, round(float(cloud_quality_pct), 2)
 
-    best_tau, best_offload, best_e2e = 0.99, 0.0, 100.0
+    cloud_rate = max(0.0, min(1.0, float(cloud_quality_pct) / 100.0))
+    best_tau, best_offload, best_e2e = 0.99, 0.0, round(100.0 * cloud_rate, 2)
     for tau in np.linspace(0.05, 0.99, 95):
         local_mask = probs >= tau
         local_correct = float(np.sum(labels[local_mask]))
         cloud_count = float(np.sum(~local_mask))
-        e2e_pct = 100.0 * (local_correct + cloud_count) / n
+        e2e_pct = 100.0 * (local_correct + cloud_count * cloud_rate) / n
         offload_pct = 100.0 * float(np.sum(local_mask)) / n
         if e2e_pct >= target_e2e_quality_pct and offload_pct >= best_offload:
             best_tau = round(float(tau), 3)
             best_offload = round(offload_pct, 2)
             best_e2e = round(e2e_pct, 2)
     return best_tau, best_offload, best_e2e
+
+
+def grouped_router_split(
+    prompts: list[str],
+    ys: np.ndarray,
+    seed: int = 42,
+    train_ratio: float = 0.8,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split router indices grouped by canonical prompt so duplicates never leak into calibration/val."""
+    rng = np.random.default_rng(seed)
+    groups: dict[str, list[int]] = {}
+    for idx, p in enumerate(prompts):
+        gk = normalize_text(p, strip_timestamps=True) or f"__empty_{idx}"
+        groups.setdefault(gk, []).append(idx)
+
+    group_keys = list(groups.keys())
+    if len(group_keys) >= 4:
+        pos_groups = [gk for gk in group_keys if float(np.mean(ys[groups[gk]])) >= 0.5]
+        neg_groups = [gk for gk in group_keys if float(np.mean(ys[groups[gk]])) < 0.5]
+        if len(pos_groups) >= 2 and len(neg_groups) >= 2:
+            rng.shuffle(pos_groups)
+            rng.shuffle(neg_groups)
+            p_cut = max(1, min(len(pos_groups) - 1, int(train_ratio * len(pos_groups))))
+            n_cut = max(1, min(len(neg_groups) - 1, int(train_ratio * len(neg_groups))))
+            tr_groups = pos_groups[:p_cut] + neg_groups[:n_cut]
+            va_groups = pos_groups[p_cut:] + neg_groups[n_cut:]
+        else:
+            rng.shuffle(group_keys)
+            cut = max(1, min(len(group_keys) - 1, int(train_ratio * len(group_keys))))
+            tr_groups = group_keys[:cut]
+            va_groups = group_keys[cut:]
+        tr_idx = np.array([i for gk in tr_groups for i in groups[gk]], dtype=np.int64)
+        va_idx = np.array([i for gk in va_groups for i in groups[gk]], dtype=np.int64)
+        return rng.permutation(tr_idx), rng.permutation(va_idx)
+
+    pos_idx = rng.permutation(np.flatnonzero(ys == 1))
+    neg_idx = rng.permutation(np.flatnonzero(ys == 0))
+    if len(pos_idx) >= 5 and len(neg_idx) >= 5:
+        p_split = max(1, min(len(pos_idx) - 1, int(train_ratio * len(pos_idx))))
+        n_split = max(1, min(len(neg_idx) - 1, int(train_ratio * len(neg_idx))))
+        tr_idx = rng.permutation(np.concatenate([pos_idx[:p_split], neg_idx[:n_split]]))
+        va_idx = rng.permutation(np.concatenate([pos_idx[p_split:], neg_idx[n_split:]]))
+        return tr_idx, va_idx
+    idx = rng.permutation(len(ys))
+    split = max(1, int(train_ratio * len(ys)))
+    return idx[:split], idx[split:] if split < len(idx) else idx[:split]
 
 
 def format_router_input(
@@ -120,10 +171,11 @@ def train_and_export_router(
     labels_jsonl: Path,
     out_dir: Path,
     encoder_name: str = "distilbert-base-multilingual-cased",
-    max_length: int = 64,
+    max_length: int = 128,
     target_e2e_quality_pct: float = 98.0,
     epochs: int = 6,
     seed: int = 42,
+    cloud_quality_pct: float = 100.0,
 ) -> RouterMetrics:
     """Train a binary encoder router, export INT8 ONNX, and calibrate on quantized logits."""
     import onnxruntime as ort
@@ -134,20 +186,10 @@ def train_and_export_router(
 
     rows = [json.loads(line) for line in labels_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     texts = [r.get("router_input") or format_router_input(r.get("category", "general"), r["prompt"]) for r in rows]
+    prompts = [str(r.get("prompt") or "") for r in rows]
     ys = np.array([int(r["label"]) for r in rows], dtype=np.int64)
 
-    rng = np.random.default_rng(seed)
-    pos_idx = rng.permutation(np.flatnonzero(ys == 1))
-    neg_idx = rng.permutation(np.flatnonzero(ys == 0))
-    if len(pos_idx) >= 5 and len(neg_idx) >= 5:
-        p_split = max(1, min(len(pos_idx) - 1, int(0.8 * len(pos_idx))))
-        n_split = max(1, min(len(neg_idx) - 1, int(0.8 * len(neg_idx))))
-        tr_idx = rng.permutation(np.concatenate([pos_idx[:p_split], neg_idx[:n_split]]))
-        va_idx = rng.permutation(np.concatenate([pos_idx[p_split:], neg_idx[n_split:]]))
-    else:
-        idx = rng.permutation(len(texts))
-        split = max(1, int(0.8 * len(texts)))
-        tr_idx, va_idx = idx[:split], idx[split:] if split < len(idx) else idx[:split]
+    tr_idx, va_idx = grouped_router_split(prompts, ys, seed=seed, train_ratio=0.8)
 
     if hasattr(torch, "manual_seed"):
         torch.manual_seed(seed)
@@ -272,7 +314,12 @@ def train_and_export_router(
     va_logits = np.concatenate(va_logits_list)
     temp, ece_before, ece_after, brier_after = calibrate_temperature(va_logits, va_labels)
     cal_probs = _sigmoid(va_logits / temp)
-    tau, offload_pct, e2e_pct = sweep_routing_threshold(cal_probs, va_labels, target_e2e_quality_pct)
+    tau, offload_pct, e2e_pct = sweep_routing_threshold(
+        cal_probs,
+        va_labels,
+        target_e2e_quality_pct,
+        cloud_quality_pct=cloud_quality_pct,
+    )
 
     # Benchmark CPU P95 latency
     lat_ms = []

@@ -113,6 +113,35 @@ def load_trainable_model(model_spec: ModelSpec, train_cfg: TrainingConfig, adapt
     return model, tokenizer, LoaderCls
 
 
+def build_sft_config_kwargs(
+    train_cfg: TrainingConfig,
+    output_dir: Path,
+    use_bf16: bool,
+) -> dict[str, Any]:
+    """Build SFTConfig kwargs with packing=False so final-turn masking never drops packed conversations."""
+    return {
+        "output_dir": str(output_dir),
+        "num_train_epochs": train_cfg.sft_epochs,
+        "per_device_train_batch_size": train_cfg.sft_batch_size,
+        "gradient_accumulation_steps": train_cfg.sft_grad_accum,
+        "learning_rate": train_cfg.sft_lr,
+        "lr_scheduler_type": "cosine",
+        "warmup_ratio": 0.05,
+        "bf16": use_bf16,
+        "fp16": not use_bf16,
+        "optim": "adamw_8bit",
+        "report_to": "none",
+        "logging_steps": 10,
+        "save_strategy": "epoch",
+        "seed": train_cfg.seed,
+        "dataset_text_field": "text",
+        "max_length": train_cfg.max_seq_length,
+        "packing": False,
+        "dataloader_num_workers": 0,
+        "dataloader_pin_memory": False,
+    }
+
+
 def run_sft_training(
     model_spec: ModelSpec,
     train_cfg: TrainingConfig,
@@ -179,29 +208,7 @@ def run_sft_training(
         trainer = SFTTrainer(
             model=model,
             train_dataset=ds,
-            args=_build_trl_config(
-                SFTConfig,
-                {
-                    "output_dir": str(output_dir),
-                    "num_train_epochs": train_cfg.sft_epochs,
-                    "per_device_train_batch_size": train_cfg.sft_batch_size,
-                    "gradient_accumulation_steps": train_cfg.sft_grad_accum,
-                    "learning_rate": train_cfg.sft_lr,
-                    "lr_scheduler_type": "cosine",
-                    "warmup_ratio": 0.05,
-                    "bf16": use_bf16,
-                    "fp16": not use_bf16,
-                    "optim": "adamw_8bit",
-                    "report_to": "none",
-                    "logging_steps": 10,
-                    "save_strategy": "epoch",
-                    "seed": train_cfg.seed,
-                    "dataset_text_field": "text",
-                    "max_length": train_cfg.max_seq_length,
-                    "dataloader_num_workers": 0,
-                    "dataloader_pin_memory": False,
-                },
-            ),
+            args=_build_trl_config(SFTConfig, build_sft_config_kwargs(train_cfg, output_dir, use_bf16)),
             **{tok_kw: txt_tok},
         )
         trainer = train_on_responses_only(
@@ -424,9 +431,14 @@ def export_to_gguf(
     gguf_files = sorted(out_dir.glob("*.gguf"))
     if not gguf_files:
         raise RuntimeError(f"GGUF export produced no .gguf files in {out_dir}")
+    mmproj_files = [f for f in gguf_files if "mmproj" in f.name.lower()]
+    text_gguf_files = [f for f in gguf_files if "mmproj" not in f.name.lower()] or gguf_files
+    export_warnings: list[str] = []
+    if model_spec.use_vision_model and not mmproj_files:
+        export_warnings.append("vision_projector_dropped_text_only_gguf")
     for q in quant_list:
-        match = [f for f in gguf_files if q in f.name.lower()]
-        chosen = match[0] if match else (gguf_files[0] if gguf_files else None)
+        match = [f for f in text_gguf_files if q in f.name.lower()]
+        chosen = match[0] if match else (text_gguf_files[0] if text_gguf_files else None)
         if chosen:
             exported[q] = str(chosen)
             if unsloth_modelfile_text:
@@ -452,7 +464,7 @@ def export_to_gguf(
 
     if exported and "f16" not in quant_list and "bf16" not in quant_list:
         for f in list(out_dir.glob("*.gguf")):
-            if "f16" in f.name.lower() or "bf16" in f.name.lower():
+            if "mmproj" not in f.name.lower() and ("f16" in f.name.lower() or "bf16" in f.name.lower()):
                 with contextlib.suppress(OSError):
                     f.unlink()
 
@@ -465,6 +477,8 @@ def export_to_gguf(
         "exported": exported,
         "primary_quant": primary_quant,
         "weights_gb": weights_gb,
+        "multimodal_projector_exported": bool(mmproj_files),
+        "export_warnings": export_warnings,
         "wall_sec": round(time.perf_counter() - t0, 2),
     }
 

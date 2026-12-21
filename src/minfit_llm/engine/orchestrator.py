@@ -16,14 +16,57 @@ from typing import Any, Protocol
 from minfit_llm.config import ExperimentConfig, expand_path
 from minfit_llm.data.dataset_builder import DatasetBundle, build_or_load_dataset
 from minfit_llm.engine.inquisitor import InquisitorProbe, generate_inquisitor_probes
+from minfit_llm.eval.leakage import LeakageGuard
 from minfit_llm.eval.validators import evaluate_two_gate
 from minfit_llm.llm.client import LLMClient
 from minfit_llm.models.registry import ModelSpec, order_students_by_size
 from minfit_llm.reporting.report import render_leaderboard_md, render_research_report_md
-from minfit_llm.reporting.stats import bootstrap_ci, latency_summary, mcnemar_test
+from minfit_llm.reporting.stats import (
+    bootstrap_ci,
+    latency_summary,
+    mcnemar_test,
+    paired_bootstrap_delta_ci,
+)
 from minfit_llm.router.onnx_router import format_router_input, train_and_export_router
 from minfit_llm.task import TaskSample, TaskSpec, load_task_spec
 from minfit_llm.train.qlora import run_in_subprocess
+
+
+def _select_stratified_mining_subset(
+    train_rows: list[dict],
+    limit: int,
+    loop_idx: int,
+) -> list[dict]:
+    """Select up to `limit` training rows via deterministic round-robin across categories."""
+    if limit <= 0:
+        return list(train_rows)
+    if len(train_rows) <= limit:
+        return list(train_rows[:limit])
+    buckets: dict[str, list[dict]] = defaultdict(list)
+    for r in train_rows:
+        cat = str((r.get("meta") or {}).get("category") or "general")
+        buckets[cat].append(r)
+    cat_keys = sorted(buckets.keys())
+    step = max(1, limit // max(1, len(cat_keys)))
+    rotated: list[list[dict]] = []
+    for k in cat_keys:
+        items = buckets[k]
+        off = ((max(1, loop_idx) - 1) * step) % len(items)
+        rotated.append(items[off:] + items[:off])
+    out: list[dict] = []
+    idx = 0
+    while len(out) < limit:
+        added = False
+        for items in rotated:
+            if idx < len(items):
+                out.append(items[idx])
+                added = True
+                if len(out) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return out
 
 
 @dataclass
@@ -41,6 +84,8 @@ class EvalOutput:
     sample_failures: list[dict[str, Any]]
     all_rows: list[dict[str, Any]] = field(default_factory=list)
     avg_tokens_per_sec: float = 0.0
+    avg_prompt_tokens: float = 0.0
+    avg_completion_tokens: float = 0.0
 
 
 @dataclass
@@ -78,6 +123,30 @@ class LoopRecord:
     error_breakdown: dict[str, int] = field(default_factory=dict)
     sample_failures: list[dict[str, Any]] = field(default_factory=list)
     artifact_dir: str = ""
+    avg_prompt_tokens: float = 0.0
+    avg_completion_tokens: float = 0.0
+    total_params_b: float | None = None
+    export_warnings: list[str] = field(default_factory=list)
+
+
+def _extract_sample_history(msgs: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Extract prior user/assistant turns preceding the final (user, assistant) pair."""
+    non_sys = [m for m in (msgs or []) if m.get("role") in ("user", "assistant")]
+    return non_sys[:-2] if len(non_sys) >= 3 else []
+
+
+def _extract_pair_user_prompt(pair: dict[str, Any]) -> str:
+    """Extract the final user prompt text from a DPO pair record (supports list or str prompt)."""
+    p_raw = pair.get("prompt")
+    if isinstance(p_raw, list):
+        for m in reversed(p_raw):
+            if isinstance(m, dict) and m.get("role") == "user":
+                return str(m.get("content") or "").strip()
+        if p_raw and isinstance(p_raw[-1], dict):
+            return str(p_raw[-1].get("content") or "").strip()
+    if isinstance(p_raw, str):
+        return p_raw.strip()
+    return str((pair.get("meta") or {}).get("prompt") or "").strip()
 
 
 class ModelBackend(Protocol):
@@ -110,6 +179,7 @@ class LocalQLoRABackend:
     def __init__(self, config: ExperimentConfig):
         self.config = config
         self.client = LLMClient(config.student_inference)
+        self._last_export_warnings: list[str] = []
 
     def warmup_model(self, tag: str) -> None:
         """Load model weights into GPU/RAM once untimed so cold-start load doesn't skew latency or tok/s."""
@@ -205,16 +275,42 @@ class LocalQLoRABackend:
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"ollama create '{tag}' failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+        self._last_export_warnings = list(res.get("export_warnings") or [])
         return tag, float(res["weights_gb"])
 
+    def _eval_seed(self) -> int | None:
+        return self.config.training.seed if self.config.validation.eval_temperature == 0.0 else None
+
     def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
-        res = self.client.chat(messages, model=served_tag, temperature=self.config.validation.eval_temperature)
+        res = self.client.chat(
+            messages,
+            model=served_tag,
+            temperature=self.config.validation.eval_temperature,
+            seed=self._eval_seed(),
+        )
         return res.text, res.latency_ms
 
     def generate_reply_detailed(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float, float | None]:
         """Return (reply_text, latency_ms, exact_tokens_per_sec) using engine telemetry when available."""
-        res = self.client.chat(messages, model=served_tag, temperature=self.config.validation.eval_temperature)
+        res = self.client.chat(
+            messages,
+            model=served_tag,
+            temperature=self.config.validation.eval_temperature,
+            seed=self._eval_seed(),
+        )
         return res.text, res.latency_ms, res.tokens_per_sec
+
+    def generate_reply_with_usage(
+        self, served_tag: str, messages: list[dict[str, str]]
+    ) -> tuple[str, float, float | None, int, int]:
+        """Return (reply_text, latency_ms, tok_s, prompt_tokens, completion_tokens)."""
+        res = self.client.chat(
+            messages,
+            model=served_tag,
+            temperature=self.config.validation.eval_temperature,
+            seed=self._eval_seed(),
+        )
+        return res.text, res.latency_ms, res.tokens_per_sec, int(res.prompt_tokens), int(res.completion_tokens)
 
     def cleanup_tag(self, tag: str) -> None:
         """Evict and delete a superseded temporary Ollama tag to save scratch disk space."""
@@ -332,20 +428,25 @@ class AdaptiveSizingEngine:
             self.backend.warmup_model(served_tag)
 
         # Phase 1: Generate all student replies while student stays hot in VRAM (zero model-swapping)
-        def _gen_one(idx: int, row: dict) -> tuple[int, str, float, float | None]:
-            if hasattr(self.backend, "generate_reply_detailed"):
+        def _gen_one(idx: int, row: dict) -> tuple[int, str, float, float | None, int, int]:
+            if hasattr(self.backend, "generate_reply_with_usage"):
+                reply, lat_ms, tps, p_tok, c_tok = self.backend.generate_reply_with_usage(
+                    served_tag, row["student_messages"]
+                )
+            elif hasattr(self.backend, "generate_reply_detailed"):
                 reply, lat_ms, tps = self.backend.generate_reply_detailed(served_tag, row["student_messages"])
+                p_tok, c_tok = 0, 0
             else:
                 reply, lat_ms = self.backend.generate_reply(served_tag, row["student_messages"])
-                tps = None
-            return idx, reply, lat_ms, tps
+                tps, p_tok, c_tok = None, 0, 0
+            return idx, reply, lat_ms, tps, p_tok, c_tok
 
-        replies_by_idx: dict[int, tuple[str, float, float | None]] = {}
+        replies_by_idx: dict[int, tuple[str, float, float | None, int, int]] = {}
         with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
             futs = [pool.submit(_gen_one, idx, r) for idx, r in enumerate(eval_rows)]
             for fut in as_completed(futs):
-                idx, reply, lat_ms, tps = fut.result()
-                replies_by_idx[idx] = (reply, lat_ms, tps)
+                idx, reply, lat_ms, tps, p_tok, c_tok = fut.result()
+                replies_by_idx[idx] = (reply, lat_ms, tps, p_tok, c_tok)
 
         # Free student VRAM and give Ollama a moment to reclaim GPU before loading Gate-2 judge
         if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
@@ -364,7 +465,7 @@ class AdaptiveSizingEngine:
                 metadata=row.get("metadata") or {},
                 system_prompt=sys_p,
             )
-            reply, lat_ms, tps = replies_by_idx[idx]
+            reply, lat_ms, tps, p_tok, c_tok = replies_by_idx[idx]
             verdict = evaluate_two_gate(
                 self.task,
                 sample,
@@ -379,6 +480,8 @@ class AdaptiveSizingEngine:
                 "reply": reply,
                 "latency_ms": lat_ms,
                 "tokens_per_sec": tps,
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
                 "passed": verdict.passed,
                 "gate1_ok": verdict.gate1_ok,
                 "gate2_ok": verdict.gate2_ok,
@@ -407,6 +510,10 @@ class AdaptiveSizingEngine:
             for r in ordered
         ]
         avg_tps = round(sum(tps_vals) / max(len(tps_vals), 1), 1)
+        p_tok_vals = [int(r.get("prompt_tokens") or 0) for r in ordered if int(r.get("prompt_tokens") or 0) > 0]
+        c_tok_vals = [int(r.get("completion_tokens") or 0) for r in ordered if int(r.get("completion_tokens") or 0) > 0]
+        avg_p_tok = round(sum(p_tok_vals) / len(p_tok_vals), 1) if p_tok_vals else 0.0
+        avg_c_tok = round(sum(c_tok_vals) / len(c_tok_vals), 1) if c_tok_vals else 0.0
 
         cat_map: dict[str, list[bool]] = defaultdict(list)
         err_counter: Counter[str] = Counter()
@@ -445,6 +552,8 @@ class AdaptiveSizingEngine:
             p95_latency_ms=lats["p95_ms"],
             avg_latency_ms=lats["avg_ms"],
             avg_tokens_per_sec=avg_tps,
+            avg_prompt_tokens=avg_p_tok,
+            avg_completion_tokens=avg_c_tok,
             outcomes=outcomes,
             by_category=by_cat,
             error_breakdown=dict(err_counter.most_common()),
@@ -460,13 +569,10 @@ class AdaptiveSizingEngine:
         max_prompts: int | None = None,
         inquisitor_probes: list[InquisitorProbe] | None = None,
         loop_idx: int = 1,
+        leakage_guard_rows: list[dict] | None = None,
     ) -> DpoMiningStats:
         limit = self.config.training.dpo_mine_max_prompts if max_prompts is None else max_prompts
-        if limit > 0 and len(train_rows) > limit:
-            offset = ((max(1, loop_idx) - 1) * limit) % len(train_rows)
-            subset = (train_rows[offset:] + train_rows[:offset])[:limit]
-        else:
-            subset = train_rows[:limit]
+        subset = _select_stratified_mining_subset(train_rows, limit, loop_idx)
         combined: list[tuple[dict, str]] = [(r, "train_mine") for r in subset]
         probe_list = list(inquisitor_probes or [])
         for probe in probe_list:
@@ -514,10 +620,13 @@ class AdaptiveSizingEngine:
             meta = dict(row.get("meta") or {})
             meta["source"] = source
             sys_p = msgs[0]["content"] if (msgs and msgs[0].get("role") == "system") else None
+            history = _extract_sample_history(msgs)
             sample = TaskSample(
                 prompt=meta.get("prompt", msgs[-2]["content"]),
                 answer=chosen,
                 category=meta.get("category", "general"),
+                history=history,
+                metadata=meta,
                 system_prompt=sys_p,
             )
             reply = replies_by_idx[idx]
@@ -573,6 +682,14 @@ class AdaptiveSizingEngine:
             ep = expand_path(extra_path)
             if ep.exists():
                 extra_rows = [json.loads(line) for line in ep.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if leakage_guard_rows:
+                    guard_prompts = [str(r.get("prompt") or "") for r in leakage_guard_rows if r.get("prompt")]
+                    guard = LeakageGuard(guard_prompts)
+                    extra_rows, dropped_extra = guard.filter_clean_records(extra_rows, _extract_pair_user_prompt)
+                    if dropped_extra > 0:
+                        self.progress(
+                            f"[LeakageGuard] Dropped {dropped_extra} overlapping row(s) from extra_dpo_path ({ep.name})."
+                        )
                 for _ in range(max(1, self.config.training.extra_dpo_repeat)):
                     pairs.extend(extra_rows)
                     extra_cnt += len(extra_rows)
@@ -589,6 +706,37 @@ class AdaptiveSizingEngine:
             extra_pairs=extra_cnt,
         )
 
+    def _build_fair_base_eval_rows(self, eval_rows: list[dict]) -> list[dict]:
+        """Use full system prompt for untuned Loop -1 base eval whenever available (no compact strawman)."""
+        fair_rows: list[dict] = []
+        has_compact_cfg = bool(
+            self.config.student_system_prompt
+            and self.config.student_system_prompt.strip() != self.config.system_prompt.strip()
+        )
+        for row in eval_rows:
+            meta = dict(row.get("metadata") or {})
+            full_sys = str(meta.get("full_system_prompt") or meta.get("teacher_system_prompt") or "").strip()
+            if full_sys:
+                new_msgs = [dict(m) for m in (row.get("student_messages") or [])]
+                if new_msgs and new_msgs[0].get("role") == "system":
+                    new_msgs[0]["content"] = full_sys
+                else:
+                    new_msgs.insert(0, {"role": "system", "content": full_sys})
+                fair_rows.append({**row, "student_messages": new_msgs})
+            elif has_compact_cfg:
+                sample = TaskSample(
+                    prompt=str(row.get("prompt") or ""),
+                    answer=row.get("answer"),
+                    category=str(row.get("category") or "general"),
+                    history=list(row.get("history") or []),
+                    metadata=meta,
+                    system_prompt=self.config.system_prompt,
+                )
+                fair_rows.append({**row, "student_messages": self.task.build_teacher_messages(sample)})
+            else:
+                fair_rows.append(row)
+        return fair_rows
+
     def _evaluate_student_candidate(
         self,
         spec: ModelSpec,
@@ -599,10 +747,12 @@ class AdaptiveSizingEngine:
         completed_map: dict[tuple[str, int], LoopRecord] | None = None,
         resume: bool = False,
         has_larger_candidate: bool = True,
+        leakage_guard_rows: list[dict] | None = None,
     ) -> tuple[bool, LoopRecord | None, str]:
         """Run SFT + iterative DPO loops for one student model. Returns (met_sla, best_record, best_tag)."""
         targets = self.config.targets
         completed = completed_map or {}
+        guard_rows = leakage_guard_rows if leakage_guard_rows is not None else eval_rows
 
         # Reuse cached records if resuming an interrupted run
         prior_for_model = sorted(
@@ -648,7 +798,8 @@ class AdaptiveSizingEngine:
             if base_ready:
                 self.progress(f"[{spec.key} | Base (0-shot)] Evaluating untuned '{spec.ollama_tag}' baseline...")
                 try:
-                    ev_base = self._evaluate_served_model(spec.ollama_tag, eval_rows)
+                    fair_base_rows = self._build_fair_base_eval_rows(eval_rows)
+                    ev_base = self._evaluate_served_model(spec.ollama_tag, fair_base_rows)
                     base_dir = model_root / "loop_-1"
                     base_dir.mkdir(parents=True, exist_ok=True)
                     with (base_dir / "eval_outputs.jsonl").open("w", encoding="utf-8") as bef:
@@ -684,6 +835,9 @@ class AdaptiveSizingEngine:
                         by_category=ev_base.by_category,
                         error_breakdown=ev_base.error_breakdown,
                         sample_failures=ev_base.sample_failures,
+                        avg_prompt_tokens=ev_base.avg_prompt_tokens,
+                        avg_completion_tokens=ev_base.avg_completion_tokens,
+                        total_params_b=spec.total_params_b,
                     )
                     history.append(base_rec)
                     self._persist_reports(bundle, history, base_rec if b_met else None, base_rec)
@@ -772,13 +926,31 @@ class AdaptiveSizingEngine:
                         if inq_path.exists()
                         else 0
                     )
-                    dpo_cnt = (
-                        sum(1 for ln in dpo_path.read_text(encoding="utf-8").splitlines() if ln.strip())
-                        if dpo_path.exists()
-                        else 0
+                    dpo_cnt = 0
+                    mined_cnt = 0
+                    inq_pair_cnt = 0
+                    if dpo_path.exists():
+                        for ln in dpo_path.read_text(encoding="utf-8").splitlines():
+                            if not ln.strip():
+                                continue
+                            dpo_cnt += 1
+                            try:
+                                src = str((json.loads(ln).get("meta") or {}).get("source") or "")
+                            except json.JSONDecodeError:
+                                src = ""
+                            if src == "inquisitor":
+                                inq_pair_cnt += 1
+                            elif src == "train_mine":
+                                mined_cnt += 1
+                    extra_cnt = max(0, dpo_cnt - inq_pair_cnt - mined_cnt)
+                    dpo_stats = DpoMiningStats(
+                        total_pairs=dpo_cnt,
+                        mined_pairs=mined_cnt,
+                        inquisitor_probes=inq_cnt,
+                        inquisitor_pairs=inq_pair_cnt,
+                        extra_pairs=extra_cnt,
                     )
-                    dpo_stats = DpoMiningStats(total_pairs=dpo_cnt, inquisitor_probes=inq_cnt)
-                    loop_type = "dpo+inquisitor" if inq_cnt > 0 else "dpo"
+                    loop_type = "dpo+inquisitor" if (inq_cnt > 0 or inq_pair_cnt > 0) else "dpo"
                 else:
                     inq_probes: list[InquisitorProbe] = []
                     if (
@@ -798,7 +970,7 @@ class AdaptiveSizingEngine:
                             error_breakdown=best_rec.error_breakdown,
                             sample_failures=best_rec.sample_failures,
                             train_rows=train_rows,
-                            eval_rows=eval_rows,
+                            eval_rows=guard_rows,
                             num_probes=self.config.training.inquisitor_probes_per_loop,
                             workers=self.config.workers,
                             seed=self.config.training.seed + loop_idx,
@@ -818,6 +990,7 @@ class AdaptiveSizingEngine:
                         dpo_path,
                         inquisitor_probes=inq_probes,
                         loop_idx=loop_idx,
+                        leakage_guard_rows=guard_rows,
                     )
                     loop_type = "dpo+inquisitor" if dpo_stats.inquisitor_probes > 0 else "dpo"
                     if dpo_stats.total_pairs == 0:
@@ -831,7 +1004,10 @@ class AdaptiveSizingEngine:
                     current_adapter = self.backend.train_dpo(spec, dpo_path, base_adapter, loop_dir / "dpo")
 
             self._free_ollama_vram(extra_tag=best_tag or None)
+            if hasattr(self.backend, "_last_export_warnings"):
+                self.backend._last_export_warnings = []
             served_tag, weights_gb = self.backend.export_student(spec, current_adapter, loop_dir / "gguf", tag)
+            export_warnings = list(getattr(self.backend, "_last_export_warnings", []) or [])
             ev = self._evaluate_served_model(served_tag, eval_rows)
 
             # Archive per-loop outputs so any (model, loop) checkpoint can be inspected later
@@ -901,6 +1077,10 @@ class AdaptiveSizingEngine:
                 error_breakdown=ev.error_breakdown,
                 sample_failures=ev.sample_failures,
                 artifact_dir=str(loop_dir / "gguf"),
+                avg_prompt_tokens=ev.avg_prompt_tokens,
+                avg_completion_tokens=ev.avg_completion_tokens,
+                total_params_b=spec.total_params_b,
+                export_warnings=export_warnings,
             )
             history.append(rec)
             loop_best = best_rec if (best_rec and best_rec.pass_rate_pct > rec.pass_rate_pct) else rec
@@ -962,7 +1142,8 @@ class AdaptiveSizingEngine:
                 },
             )
             is_pruned = h.decision.startswith("pruned:") or h.loop_type == "pruned"
-            if not is_pruned:
+            is_base = h.loop_type == "base_zero_shot" or h.loop < 0
+            if not is_pruned and not is_base:
                 if h.loop == 0:
                     entry["sft_loops"] += 1
                 else:
@@ -991,6 +1172,9 @@ class AdaptiveSizingEngine:
         winner: LoopRecord | None,
         selected: LoopRecord | None,
         router_metrics: dict[str, Any] | None = None,
+        locked_test_record: LoopRecord | None = None,
+        locked_test_loop0_record: LoopRecord | None = None,
+        locked_test_l0_vs_best: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         summary: dict[str, Any] = {
             "name": self.config.name,
@@ -999,12 +1183,17 @@ class AdaptiveSizingEngine:
             "targets": self.config.targets.model_dump(mode="json"),
             "dataset_sha256": bundle.dataset_sha256,
             "train_count": bundle.train_count,
+            "val_count": bundle.val_count,
             "eval_count": bundle.eval_count,
+            "has_locked_test": bundle.has_locked_test,
             "leakage": asdict(bundle.leakage),
             "winner_model": winner.model_key if winner else None,
             "winner_loop": winner.loop if winner else None,
             "loop_summary": self._build_loop_summary(history),
             "best_record": asdict(selected) if selected else None,
+            "locked_test_record": asdict(locked_test_record) if locked_test_record else None,
+            "locked_test_loop0_record": asdict(locked_test_loop0_record) if locked_test_loop0_record else None,
+            "locked_test_l0_vs_best": locked_test_l0_vs_best,
             "history": [asdict(h) for h in history],
             "router_metrics": router_metrics,
         }
@@ -1030,10 +1219,28 @@ class AdaptiveSizingEngine:
         finally:
             self._close_clients()
 
+    def _is_hardware_infeasible(self, rec: LoopRecord | None) -> bool:
+        """Return True if a candidate failed latency, throughput, or weight-size constraints (move smaller)."""
+        if rec is None or rec.decision.startswith("pruned:") or rec.loop_type == "pruned":
+            return True
+        targets = self.config.targets
+        if targets.max_p95_latency_ms is not None and rec.p95_latency_ms > targets.max_p95_latency_ms:
+            return True
+        if targets.min_tokens_per_sec is not None and rec.avg_tokens_per_sec < targets.min_tokens_per_sec:
+            return True
+        return bool(targets.max_weights_gb is not None and rec.weights_gb > targets.max_weights_gb)
+
     def _run_pipeline(self, resume: bool = False) -> dict[str, Any]:
         bundle = build_or_load_dataset(self.config, self.task, teacher_fn=self.teacher_fn, work_dir=self.run_dir)
         train_rows = [json.loads(line) for line in bundle.train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         eval_rows = [json.loads(line) for line in bundle.eval_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        val_rows = (
+            [json.loads(line) for line in bundle.val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if (bundle.has_locked_test and bundle.val_path and bundle.val_path.exists())
+            else []
+        )
+        selection_rows = val_rows if (bundle.has_locked_test and val_rows) else eval_rows
+        leakage_guard_rows = (val_rows + eval_rows) if (bundle.has_locked_test and val_rows) else eval_rows
 
         candidates = order_students_by_size(self.config.students, max_params_b=self.config.targets.max_params_b)
         if not candidates:
@@ -1082,11 +1289,12 @@ class AdaptiveSizingEngine:
                     candidates[mid],
                     bundle,
                     train_rows,
-                    eval_rows,
+                    selection_rows,
                     history,
                     completed_map=completed_map,
                     resume=resume,
                     has_larger_candidate=(mid < hi),
+                    leakage_guard_rows=leakage_guard_rows,
                 )
                 prev_overall = overall_best_tag
                 prev_winner = winner_tag
@@ -1094,6 +1302,9 @@ class AdaptiveSizingEngine:
                     overall_best, overall_best_tag = best_r, best_t
                 if met and best_r:
                     winner, winner_tag = best_r, best_t
+                    hi = mid - 1
+                elif self._is_hardware_infeasible(best_r):
+                    # Hardware SLA failed (too slow / too big) — search smaller models, not larger ones
                     hi = mid - 1
                 else:
                     lo = mid + 1
@@ -1107,11 +1318,12 @@ class AdaptiveSizingEngine:
                     spec,
                     bundle,
                     train_rows,
-                    eval_rows,
+                    selection_rows,
                     history,
                     completed_map=completed_map,
                     resume=resume,
                     has_larger_candidate=(idx + 1 < len(candidates)),
+                    leakage_guard_rows=leakage_guard_rows,
                 )
                 prev_overall = overall_best_tag
                 if best_r and (overall_best is None or best_r.pass_rate_pct > overall_best.pass_rate_pct):
@@ -1127,26 +1339,201 @@ class AdaptiveSizingEngine:
         selected = winner or overall_best
         selected_tag = winner_tag or overall_best_tag
 
+        locked_test_record: LoopRecord | None = None
+        locked_test_loop0_record: LoopRecord | None = None
+        locked_test_l0_vs_best: dict[str, Any] | None = None
+        if bundle.has_locked_test and val_rows and selected and selected_tag:
+            self.progress(
+                f"[Locked Test] Evaluating final selected checkpoint '{selected.model_key}' "
+                f"(loop {selected.loop}) ONCE on {len(eval_rows)} locked test rows..."
+            )
+            ev_test = self._evaluate_served_model(selected_tag, eval_rows)
+            locked_test_path = self.run_dir / "locked_test_eval_outputs.jsonl"
+            with locked_test_path.open("w", encoding="utf-8") as ltf:
+                for er in ev_test.all_rows:
+                    ltf.write(
+                        json.dumps(
+                            {
+                                "model_key": selected.model_key,
+                                "loop": selected.loop,
+                                "loop_type": "locked_test",
+                                **er,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            locked_test_record = LoopRecord(
+                model_key=selected.model_key,
+                params_b=selected.params_b,
+                quant=selected.quant,
+                loop=selected.loop,
+                pass_rate_pct=ev_test.pass_rate_pct,
+                ci_low_pct=ev_test.ci_low_pct,
+                ci_high_pct=ev_test.ci_high_pct,
+                gate1_pct=ev_test.gate1_pct,
+                gate2_pct=ev_test.gate2_pct,
+                p95_latency_ms=ev_test.p95_latency_ms,
+                avg_latency_ms=ev_test.avg_latency_ms,
+                avg_tokens_per_sec=ev_test.avg_tokens_per_sec,
+                weights_gb=selected.weights_gb,
+                decision=selected.decision,
+                loop_type="locked_test",
+                by_category=ev_test.by_category,
+                error_breakdown=ev_test.error_breakdown,
+                sample_failures=ev_test.sample_failures,
+                artifact_dir=selected.artifact_dir,
+                avg_prompt_tokens=ev_test.avg_prompt_tokens,
+                avg_completion_tokens=ev_test.avg_completion_tokens,
+                total_params_b=selected.total_params_b,
+                export_warnings=list(selected.export_warnings),
+            )
+            self.progress(
+                f"[Locked Test] {selected.model_key} L{selected.loop}: "
+                f"Pass={ev_test.pass_rate_pct}% [{ev_test.ci_low_pct}-{ev_test.ci_high_pct}%] "
+                f"| Gate-1={ev_test.gate1_pct}% | Gate-2={ev_test.gate2_pct}%"
+            )
+
+            # Post-hoc read-only Loop 0 SFT locked-test evaluation (strictly AFTER val selection finished)
+            if selected.loop > 0:
+                l0_hist = next(
+                    (
+                        h
+                        for h in history
+                        if h.model_key == selected.model_key and h.loop == 0 and h.loop_type == "sft"
+                    ),
+                    None,
+                )
+                l0_gguf = self.run_dir / "models" / selected.model_key / "loop_0" / "gguf"
+                l0_tag = f"{self.config.name}-{selected.model_key}-l0".lower().replace("_", "-")
+                can_eval_l0 = (l0_gguf / "Modelfile").exists() or (
+                    not isinstance(self.backend, LocalQLoRABackend) and l0_hist is not None
+                )
+                if can_eval_l0:
+                    try:
+                        if (l0_gguf / "Modelfile").exists() and hasattr(self.backend, "ensure_tag"):
+                            self.backend.ensure_tag(l0_tag, l0_gguf)
+                        self.progress(
+                            f"[Locked Test L0] Post-hoc read-only eval of '{selected.model_key}' "
+                            f"Loop 0 SFT on {len(eval_rows)} locked test rows..."
+                        )
+                        ev_l0_test = self._evaluate_served_model(l0_tag, eval_rows)
+                        l0_test_path = self.run_dir / "locked_test_loop0_eval_outputs.jsonl"
+                        with l0_test_path.open("w", encoding="utf-8") as l0f:
+                            for er in ev_l0_test.all_rows:
+                                l0f.write(
+                                    json.dumps(
+                                        {
+                                            "model_key": selected.model_key,
+                                            "loop": 0,
+                                            "loop_type": "locked_test_loop0",
+                                            **er,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n"
+                                )
+                        locked_test_loop0_record = LoopRecord(
+                            model_key=selected.model_key,
+                            params_b=selected.params_b,
+                            quant=selected.quant,
+                            loop=0,
+                            pass_rate_pct=ev_l0_test.pass_rate_pct,
+                            ci_low_pct=ev_l0_test.ci_low_pct,
+                            ci_high_pct=ev_l0_test.ci_high_pct,
+                            gate1_pct=ev_l0_test.gate1_pct,
+                            gate2_pct=ev_l0_test.gate2_pct,
+                            p95_latency_ms=ev_l0_test.p95_latency_ms,
+                            avg_latency_ms=ev_l0_test.avg_latency_ms,
+                            avg_tokens_per_sec=ev_l0_test.avg_tokens_per_sec,
+                            weights_gb=l0_hist.weights_gb if l0_hist else selected.weights_gb,
+                            decision="loop0_sft_reference",
+                            loop_type="locked_test_loop0",
+                            by_category=ev_l0_test.by_category,
+                            error_breakdown=ev_l0_test.error_breakdown,
+                            sample_failures=ev_l0_test.sample_failures,
+                            artifact_dir=l0_hist.artifact_dir if l0_hist else str(l0_gguf),
+                            avg_prompt_tokens=ev_l0_test.avg_prompt_tokens,
+                            avg_completion_tokens=ev_l0_test.avg_completion_tokens,
+                            total_params_b=selected.total_params_b,
+                            export_warnings=list(l0_hist.export_warnings) if l0_hist else [],
+                        )
+                        mc_l0 = mcnemar_test(ev_l0_test.outcomes, ev_test.outcomes)
+                        d_mean, d_lo, d_hi = paired_bootstrap_delta_ci(ev_test.outcomes, ev_l0_test.outcomes)
+                        locked_test_l0_vs_best = {
+                            "loop0_pass_rate_pct": ev_l0_test.pass_rate_pct,
+                            "best_loop": selected.loop,
+                            "best_pass_rate_pct": ev_test.pass_rate_pct,
+                            "delta_pct": d_mean,
+                            "delta_ci_low_pct": d_lo,
+                            "delta_ci_high_pct": d_hi,
+                            "mcnemar": mc_l0,
+                        }
+                        self.progress(
+                            f"[Locked Test L0 -> L{selected.loop}] "
+                            f"{ev_l0_test.pass_rate_pct}% -> {ev_test.pass_rate_pct}% "
+                            f"(delta={d_mean:+.2f}%, 95% CI [{d_lo:+.2f}, {d_hi:+.2f}], p={mc_l0['p_value']})"
+                        )
+                        if hasattr(self.backend, "cleanup_tag"):
+                            self.backend.cleanup_tag(l0_tag)
+                    except Exception as exc:
+                        self.progress(f"[Locked Test L0] Skipped ({exc})")
+
         router_metrics_dict = None
         if self.config.router.enabled and selected and selected_tag:
-            self.progress(f"[Router] Probing {selected.model_key} to train optional ONNX INT8 complexity router...")
-            probe_rows = train_rows[: self.config.router.max_probes]
+            use_val_probes = bool(bundle.has_locked_test and val_rows)
+            probe_source = "val_out_of_sample" if use_val_probes else "train_in_sample"
+            raw_probe_pool = val_rows if use_val_probes else train_rows
+            self.progress(
+                f"[Router] Probing {selected.model_key} ({probe_source}) to train optional ONNX INT8 complexity router..."
+            )
+            probe_rows = raw_probe_pool[: self.config.router.max_probes]
             labels_path = self.run_dir / "router" / "router_labels.jsonl"
             labels_path.parent.mkdir(parents=True, exist_ok=True)
-            already_probed: set[str] = set()
+            already_probed: set[tuple[str, str, str]] = set()
             if resume and labels_path.exists():
                 for line in labels_path.read_text(encoding="utf-8").splitlines():
                     if line.strip():
-                        already_probed.add(json.loads(line).get("prompt", ""))
-            pending_rows = [
-                row
-                for row in probe_rows
-                if (row.get("meta") or {}).get("prompt", row["messages"][-2]["content"]) not in already_probed
-            ]
+                        obj = json.loads(line)
+                        already_probed.add(
+                            (
+                                str(obj.get("category", "general")),
+                                str(obj.get("system_prompt_header", "")),
+                                str(obj.get("prompt", "")),
+                            )
+                        )
+
+            def _extract_probe_fields(row: dict) -> tuple[list[dict[str, str]], str, str, str, str, list[dict[str, str]], dict[str, Any]]:
+                if "student_messages" in row:
+                    p_msgs = list(row.get("student_messages") or [])
+                    meta_d = dict(row.get("metadata") or {})
+                    p_txt = str(row.get("prompt") or "")
+                    ans_txt = str(row.get("answer") or "")
+                    cat_txt = str(row.get("category") or meta_d.get("category") or "general")
+                    hist_l = list(row.get("history") or _extract_sample_history(p_msgs))
+                else:
+                    full_msgs = list(row.get("messages") or [])
+                    p_msgs = full_msgs[:-1]
+                    meta_d = dict(row.get("meta") or {})
+                    p_txt = str(meta_d.get("prompt") or (full_msgs[-2]["content"] if len(full_msgs) >= 2 else ""))
+                    ans_txt = str(full_msgs[-1]["content"] if full_msgs else "")
+                    cat_txt = str(meta_d.get("category") or "general")
+                    hist_l = _extract_sample_history(full_msgs)
+                sys_p = p_msgs[0]["content"] if (p_msgs and p_msgs[0].get("role") == "system") else None
+                sys_hdr = next((ln.strip() for ln in (sys_p or "").splitlines() if ln.strip()), "")[:120]
+                return p_msgs, p_txt, ans_txt, cat_txt, sys_hdr, hist_l, meta_d
+
+            pending_rows: list[dict] = []
+            for row in probe_rows:
+                _, p_txt, _, cat_txt, sys_hdr, _, _ = _extract_probe_fields(row)
+                if (cat_txt, sys_hdr, p_txt) not in already_probed:
+                    pending_rows.append(row)
+
             # Phase 1: Student replies (hot in VRAM)
             probe_replies: list[tuple[dict, str]] = []
             for row in pending_rows:
-                reply, _ = self.backend.generate_reply(selected_tag, row["messages"][:-1])
+                p_msgs, *_ = _extract_probe_fields(row)
+                reply, _ = self.backend.generate_reply(selected_tag, p_msgs)
                 probe_replies.append((row, reply))
             if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
                 self.backend.client.unload_model(selected_tag)
@@ -1155,16 +1542,15 @@ class AdaptiveSizingEngine:
             mode_open = "a" if (resume and labels_path.exists()) else "w"
             with labels_path.open(mode_open, encoding="utf-8") as f:
                 for row, reply in probe_replies:
-                    msgs = row["messages"]
-                    meta = row.get("meta") or {}
-                    p_txt = meta.get("prompt", msgs[-2]["content"])
-                    sys_p = msgs[0]["content"] if (msgs and msgs[0].get("role") == "system") else None
-                    sys_header = next((ln.strip() for ln in (sys_p or "").splitlines() if ln.strip()), "")[:120]
-                    num_turns = max(0, len([m for m in msgs if m.get("role") in ("user", "assistant")]) - 2)
+                    p_msgs, p_txt, ans_txt, cat_txt, sys_header, hist_l, meta_d = _extract_probe_fields(row)
+                    sys_p = p_msgs[0]["content"] if (p_msgs and p_msgs[0].get("role") == "system") else None
+                    num_turns = max(0, len([m for m in hist_l if m.get("role") in ("user", "assistant")]) // 2)
                     sample = TaskSample(
                         prompt=p_txt,
-                        answer=msgs[-1]["content"],
-                        category=meta.get("category", "general"),
+                        answer=ans_txt or None,
+                        category=cat_txt,
+                        history=hist_l,
+                        metadata=meta_d,
                         system_prompt=sys_p,
                     )
                     verdict = evaluate_two_gate(
@@ -1206,5 +1592,15 @@ class AdaptiveSizingEngine:
                 seed=self.config.training.seed,
             )
             router_metrics_dict = asdict(rm)
+            router_metrics_dict["probe_source"] = probe_source
 
-        return self._persist_reports(bundle, history, winner, selected, router_metrics=router_metrics_dict)
+        return self._persist_reports(
+            bundle,
+            history,
+            winner,
+            selected,
+            router_metrics=router_metrics_dict,
+            locked_test_record=locked_test_record,
+            locked_test_loop0_record=locked_test_loop0_record,
+            locked_test_l0_vs_best=locked_test_l0_vs_best,
+        )

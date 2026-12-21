@@ -20,6 +20,7 @@ students:
 data:
   mode: direct_dataset
   train_path: data/gsm8k/train.jsonl
+  val_path: data/gsm8k/val.jsonl
   eval_path: data/gsm8k/eval.jsonl
   has_per_sample_system: true
   seed: 42
@@ -33,6 +34,7 @@ validation:
   auto_json: false
   max_length_ratio: 6.0
   semantic_judge: false
+  eval_temperature: 0.0
 
 training:
   load_in_4bit: true
@@ -55,7 +57,7 @@ targets:
   search_strategy: ascending
   max_loops_per_model: 3
   min_marginal_gain_pct: 1.0
-  patience: 2
+  patience: 1
   early_escalate_gap_pct: 35.0
 
 router:

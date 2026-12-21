@@ -20,6 +20,7 @@ students:
 data:
   mode: direct_dataset
   train_path: data/tool_calling_hybrid3/train.jsonl
+  val_path: data/tool_calling_hybrid3/val.jsonl
   eval_path: data/tool_calling_hybrid3/eval.jsonl
   reference_knowledge_path: data/tool_calling_hybrid3/tool_catalog.json
   reference_knowledge_note: Verified JSON tool schema catalog for teacher and Inquisitor grounding
@@ -61,7 +62,7 @@ targets:
   search_strategy: ascending
   max_loops_per_model: 3
   min_marginal_gain_pct: 1.0
-  patience: 2
+  patience: 1
   early_escalate_gap_pct: 35.0
   eval_zero_shot_base: false
 

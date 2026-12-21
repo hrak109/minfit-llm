@@ -78,7 +78,7 @@ _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
-_SYS_LANG_RE = re.compile(r"\blang(?:uage)?\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_SYS_LANG_RE = re.compile(r"\b(?:user)?lang(?:uage)?\s*:\s*([A-Za-z]+)", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 _STOPWORDS = frozenset(
     {

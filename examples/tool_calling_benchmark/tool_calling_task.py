@@ -227,7 +227,31 @@ def _values_match(pred: Any, gold: Any) -> bool:
 
 
 class ToolCallingTask(TaskSpec):
-    """Deterministic Gate-1 exact-match verifier for JSON tool calls."""
+    """Deterministic Gate-1 exact-match & catalog-schema verifier for JSON tool calls."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._catalog: dict[str, dict[str, Any]] | None = None
+
+    def _get_catalog(self) -> dict[str, dict[str, Any]]:
+        if self._catalog is not None:
+            return self._catalog
+        self._catalog = {}
+        ref_path = self.config.data.reference_knowledge_path
+        if ref_path:
+            from pathlib import Path
+
+            from minfit_llm.config import expand_path
+
+            p = Path(expand_path(ref_path))
+            if p.exists() and p.suffix.lower() == ".json":
+                try:
+                    obj = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(obj, dict) and all(isinstance(v, dict) for v in obj.values()):
+                        self._catalog = obj
+                except Exception:
+                    self._catalog = {}
+        return self._catalog
 
     def validate_deterministic(self, reply: str, sample: TaskSample) -> ValidationResult:
         base = super().validate_deterministic(reply, sample)
@@ -237,6 +261,19 @@ class ToolCallingTask(TaskSpec):
             if "invalid_tool_call_json" not in errors:
                 errors.append("invalid_tool_call_json")
             return ValidationResult(ok=False, errors=errors, parsed_json=base.parsed_json)
+
+        # Enforce catalog membership & required schema params even when sample.answer is None
+        # (prevents Inquisitor from synthesizing off-catalog hallucinated tool calls!)
+        catalog = self._get_catalog()
+        if catalog:
+            schema = catalog.get(pred["name"])
+            if schema is None:
+                errors.append(f"unknown_tool_outside_catalog:{pred['name']}")
+            else:
+                req_args = (schema.get("parameters") or {}).get("required") or []
+                for req_k in req_args:
+                    if req_k not in pred["arguments"]:
+                        errors.append(f"missing_required_schema_arg:{req_k}")
 
         if sample.answer:
             gold = parse_glaive_function_call(sample.answer)

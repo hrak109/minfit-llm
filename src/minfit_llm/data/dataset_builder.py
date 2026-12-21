@@ -16,7 +16,7 @@ from minfit_llm.data.dataset_validator import (
     PROMPT_FIELD_ALIASES,
     resolve_dataset_input,
 )
-from minfit_llm.eval.leakage import LeakageGuard, LeakageReport
+from minfit_llm.eval.leakage import LeakageGuard, LeakageReport, normalize_text
 from minfit_llm.task import TaskSample, TaskSpec, extract_json_payload
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n?([\s\S]*?)```", re.IGNORECASE)
@@ -115,6 +115,9 @@ class DatasetBundle:
     eval_count: int
     leakage: LeakageReport
     dataset_sha256: str
+    val_path: Path | None = None
+    val_count: int = 0
+    has_locked_test: bool = False
 
 
 def _sha256_file(path: Path) -> str:
@@ -122,6 +125,18 @@ def _sha256_file(path: Path) -> str:
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _sha256_bundle(*paths: Path | None) -> str:
+    """Compute a deterministic hash across train/(val)/eval splits so swapping any split invalidates stale checkpoints."""
+    h = hashlib.sha256()
+    for p in paths:
+        if p is not None and p.exists():
+            h.update(f"::{p.name}::".encode())
+            with p.open("rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
     return h.hexdigest()[:16]
 
 
@@ -228,20 +243,84 @@ def _sample_to_eval_row(sample: TaskSample, task: TaskSpec) -> dict:
     }
 
 
+def _grouped_stratified_split(
+    samples: list[TaskSample],
+    n_eval: int,
+    rng: random.Random,
+    *,
+    stratified: bool = True,
+    group_by_prompt: bool = True,
+) -> tuple[list[TaskSample], list[TaskSample]]:
+    """Split keeping all variants of the same canonical prompt strictly on one side."""
+    if len(samples) < 2:
+        return list(samples), list(samples)
+    if not group_by_prompt:
+        if stratified:
+            return _stratified_train_eval_split(samples, n_eval, rng)
+        shuffled = list(samples)
+        rng.shuffle(shuffled)
+        k = min(max(1, n_eval), len(shuffled) - 1)
+        return shuffled[:k], shuffled[k:]
+
+    groups_map: dict[str, list[TaskSample]] = {}
+    for idx, s in enumerate(samples):
+        gkey = normalize_text(s.prompt, strip_timestamps=True) or f"__empty_{idx}"
+        groups_map.setdefault(gkey, []).append(s)
+
+    groups = list(groups_map.values())
+    if len(groups) < 2:
+        return list(samples), list(samples)
+
+    # Pick representative sample per group for category stratification
+    reps: list[TaskSample] = []
+    rep_to_group: dict[int, list[TaskSample]] = {}
+    for grp in groups:
+        # Majority category inside group (deterministic tie-break via first occurrence)
+        counts: dict[str, int] = {}
+        for item in grp:
+            c = item.category or "general"
+            counts[c] = counts.get(c, 0) + 1
+        cat = max(counts.items(), key=lambda kv: kv[1])[0]
+        rep = TaskSample(prompt=grp[0].prompt, answer=grp[0].answer, category=cat)
+        reps.append(rep)
+        rep_to_group[id(rep)] = grp
+
+    # Compute target group count approximating n_eval rows
+    avg_grp_size = len(samples) / len(groups)
+    target_groups = max(1, min(len(groups) - 1, round(n_eval / max(avg_grp_size, 1e-6))))
+    if stratified:
+        eval_reps, train_reps = _stratified_train_eval_split(reps, target_groups, rng)
+    else:
+        shuffled_reps = list(reps)
+        rng.shuffle(shuffled_reps)
+        eval_reps, train_reps = shuffled_reps[:target_groups], shuffled_reps[target_groups:]
+
+    eval_out: list[TaskSample] = []
+    train_out: list[TaskSample] = []
+    for r in eval_reps:
+        eval_out.extend(rep_to_group[id(r)])
+    for r in train_reps:
+        train_out.extend(rep_to_group[id(r)])
+    rng.shuffle(eval_out)
+    rng.shuffle(train_out)
+    return eval_out, train_out
+
+
 def _split_eval_train(
     samples: list[TaskSample],
     n_eval: int,
     stratified: bool,
     rng: random.Random,
+    *,
+    group_by_prompt: bool = True,
 ) -> tuple[list[TaskSample], list[TaskSample]]:
-    if stratified:
-        return _stratified_train_eval_split(samples, n_eval, rng)
-    shuffled = list(samples)
-    rng.shuffle(shuffled)
-    if len(shuffled) < 2:
-        return list(shuffled), list(shuffled)
-    k = min(max(1, n_eval), len(shuffled) - 1)
-    return shuffled[:k], shuffled[k:]
+    return _grouped_stratified_split(
+        samples,
+        n_eval,
+        rng,
+        stratified=stratified,
+        group_by_prompt=group_by_prompt,
+    )
 
 
 def _verify_eval_split_with_teacher(
@@ -287,10 +366,11 @@ def build_or_load_dataset(
     teacher_fn: Callable[[list[dict[str, str]]], str] | None = None,
     work_dir: Path | None = None,
 ) -> DatasetBundle:
-    """Load a pre-existing dataset (or autogen-datasets folder) and create leakage-free train/eval splits."""
+    """Load a pre-existing dataset (or autogen-datasets folder) and create leakage-free train/(val)/eval splits."""
     out_root = (work_dir or Path(config.output_dir)) / "data"
     out_root.mkdir(parents=True, exist_ok=True)
     train_path = out_root / "sft_train.jsonl"
+    val_path = out_root / "val_set.jsonl"
     eval_path = out_root / "eval_set.jsonl"
 
     dcfg = config.data
@@ -299,7 +379,14 @@ def build_or_load_dataset(
     if train_path.exists() and eval_path.exists():
         tr_lines = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
         ev_lines = [json.loads(line) for line in eval_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        guard = LeakageGuard([e["prompt"] for e in ev_lines])
+        has_val = val_path.exists()
+        val_lines = (
+            [json.loads(line) for line in val_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if has_val
+            else []
+        )
+        guard_prompts = [e["prompt"] for e in ev_lines] + [v["prompt"] for v in val_lines]
+        guard = LeakageGuard(guard_prompts)
         leak = guard.audit([t.get("meta", {}).get("prompt", "") for t in tr_lines])
         return DatasetBundle(
             train_path=train_path,
@@ -307,7 +394,9 @@ def build_or_load_dataset(
             train_count=len(tr_lines),
             eval_count=len(ev_lines),
             leakage=leak,
-            dataset_sha256=_sha256_file(train_path),
+            dataset_sha256=_sha256_bundle(train_path, val_path if (has_val and val_lines) else None, eval_path),
+            val_count=len(val_lines),
+            has_locked_test=bool(has_val and val_lines),
         )
 
     if dcfg.mode not in {"direct_dataset", "prompt_answer_pairs"}:
@@ -339,12 +428,45 @@ def build_or_load_dataset(
         raw_train = valid_samples
     else:
         n_eval = max(1, int(len(valid_samples) * dcfg.eval_split_ratio))
-        raw_eval, raw_train = _split_eval_train(valid_samples, n_eval, dcfg.balanced_quotas, rng)
+        raw_eval, raw_train = _split_eval_train(
+            valid_samples,
+            n_eval,
+            dcfg.balanced_quotas,
+            rng,
+            group_by_prompt=dcfg.group_split_by_prompt,
+        )
+
+    raw_val: list[TaskSample] = []
+    val_requested = bool(dcfg.val_path) or float(dcfg.val_split_ratio) > 0.0
+    if dcfg.val_path:
+        val_src, _ = resolve_dataset_input(expand_path(dcfg.val_path))
+        v_all = [_record_to_sample(r, config) for r in _load_records(val_src)]
+        raw_val = [s for s in v_all if s.prompt]
+    elif float(dcfg.val_split_ratio) > 0.0 and len(raw_train) >= 2:
+        n_val = max(1, int(len(valid_samples) * float(dcfg.val_split_ratio)))
+        n_val = min(n_val, len(raw_train) - 1)
+        raw_val, raw_train = _split_eval_train(
+            raw_train,
+            n_val,
+            dcfg.balanced_quotas,
+            rng,
+            group_by_prompt=dcfg.group_split_by_prompt,
+        )
 
     if dcfg.verify_eval_with_judge and teacher_fn is not None and raw_eval:
         raw_eval = _verify_eval_split_with_teacher(raw_eval, task, teacher_fn)
 
-    guard = LeakageGuard([s.prompt for s in raw_eval])
+    clean_val: list[TaskSample] = []
+    if raw_val:
+        test_guard = LeakageGuard([s.prompt for s in raw_eval])
+        clean_val = [s for s in raw_val if not test_guard.is_overlap(s.prompt)[0]]
+        if not clean_val and val_requested:
+            raise ValueError(
+                "0 valid validation examples remained after filtering & leakage check against the locked test set."
+            )
+
+    guard_prompts = [s.prompt for s in raw_eval] + [s.prompt for s in clean_val]
+    guard = LeakageGuard(guard_prompts)
     clean_train = [s for s in raw_train if not guard.is_overlap(s.prompt)[0]]
     if not clean_train:
         raise ValueError(
@@ -357,6 +479,12 @@ def build_or_load_dataset(
         for s in clean_train:
             f.write(json.dumps(_sample_to_sft_row(s, task), ensure_ascii=False) + "\n")
 
+    has_locked_test = bool(clean_val)
+    if has_locked_test:
+        with val_path.open("w", encoding="utf-8") as f:
+            for s in clean_val:
+                f.write(json.dumps(_sample_to_eval_row(s, task), ensure_ascii=False) + "\n")
+
     with eval_path.open("w", encoding="utf-8") as f:
         for s in raw_eval:
             f.write(json.dumps(_sample_to_eval_row(s, task), ensure_ascii=False) + "\n")
@@ -367,5 +495,8 @@ def build_or_load_dataset(
         train_count=len(clean_train),
         eval_count=len(raw_eval),
         leakage=leak_report,
-        dataset_sha256=_sha256_file(train_path),
+        dataset_sha256=_sha256_bundle(train_path, val_path if has_locked_test else None, eval_path),
+        val_path=val_path if has_locked_test else None,
+        val_count=len(clean_val),
+        has_locked_test=has_locked_test,
     )

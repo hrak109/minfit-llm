@@ -25,6 +25,7 @@ class EndpointConfig(BaseModel):
     max_tokens: int = 1024
     num_ctx: int = 8192
     temperature: float = 0.7
+    seed: int | None = None
 
 
 class DataConfig(BaseModel):
@@ -32,6 +33,7 @@ class DataConfig(BaseModel):
 
     mode: Literal["direct_dataset", "prompt_answer_pairs"] = "direct_dataset"
     train_path: str | None = None
+    val_path: str | None = None
     eval_path: str | None = None
     reference_knowledge_path: str | None = None
     reference_knowledge_note: str = ""
@@ -41,6 +43,8 @@ class DataConfig(BaseModel):
     answer_field: str = "answer"
     category_field: str = "category"
     eval_split_ratio: float = 0.15
+    val_split_ratio: float = 0.0
+    group_split_by_prompt: bool = True
     seed: int = 42
     balanced_quotas: bool = True
     idf_reference_retrieval: bool = True
@@ -76,6 +80,8 @@ class ValidationConfig(BaseModel):
     )
     # Evaluation decoding temperature (0.0 = greedy deterministic eval to avoid jitter across loops/quants)
     eval_temperature: float = 0.0
+    # None = auto (False when reference_context is non-empty to prevent teacher-answer circularity)
+    include_reference_answer_in_judge: bool | None = None
 
 
 class TrainingConfig(BaseModel):
@@ -132,7 +138,7 @@ class RouterConfig(BaseModel):
 
     enabled: bool = False
     encoder: str = "distilbert-base-multilingual-cased"
-    max_length: int = 64
+    max_length: int = 128
     max_probes: int = 600
     epochs: int = 6
     target_e2e_quality_pct: float = 98.0

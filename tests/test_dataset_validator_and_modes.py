@@ -103,6 +103,14 @@ def test_reference_knowledge_addon_context_distillation_and_gate2(tmp_path: Path
 
     verdict = evaluate_two_gate(task, sample, "105 kcal", judge_fn=fake_judge, use_semantic_judge=True)
     assert verdict.passed is True
+    # Zero-circularity default hides teacher Reference Answer whenever Grounded Domain Reference is present
+    assert any("Grounded Domain Reference:" in pr and "Reference Answer" not in pr for pr in seen_judge_prompts)
+    # Explicit override keeps both when requested
+    seen_judge_prompts.clear()
+    verdict_inc = evaluate_two_gate(
+        task, sample, "105 kcal", judge_fn=fake_judge, use_semantic_judge=True, include_reference_answer=True
+    )
+    assert verdict_inc.passed is True
     assert any("Reference Answer (benchmark" in pr and "Grounded Domain Reference:" in pr for pr in seen_judge_prompts)
 
 

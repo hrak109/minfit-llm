@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from minfit_llm.reporting.stats import format_p_value
+
 
 def _resolve_loop_summary(run_summary: dict[str, Any]) -> dict[str, Any]:
     """Read `loop_summary` or derive backward-compatible counts from `history`."""
@@ -133,10 +135,12 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
         if rec.get("mcnemar"):
             mc = rec["mcnemar"]
             sign = "+" if rec.get("delta_pct", 0.0) >= 0 else ""
-            delta_str = f"{sign}{rec.get('delta_pct', 0.0)}% (p={mc['p_value']})"
+            delta_str = f"{sign}{rec.get('delta_pct', 0.0)}% (p={format_p_value(mc['p_value'])})"
         tps = f"{rec.get('avg_tokens_per_sec', 0.0)} tok/s"
+        tp_b = rec.get("total_params_b")
+        params_str = f"{rec['params_b']}B ({tp_b}B)" if (tp_b and tp_b != rec["params_b"]) else f"{rec['params_b']}B"
         lines.append(
-            f"| `{rec['model_key']}` | {rec['params_b']}B | `{rec['quant']}` | {_format_loop_cell(rec)} | "
+            f"| `{rec['model_key']}` | {params_str} | `{rec['quant']}` | {_format_loop_cell(rec)} | "
             f"**{ci}** | {rec['gate1_pct']}% | {rec['gate2_pct']}% | {tps} | {rec['p95_latency_ms']} ms | "
             f"{rec['weights_gb']} GB | {delta_str} | `{rec['decision']}` |"
         )
@@ -154,6 +158,12 @@ def render_research_report_md(run_summary: dict[str, Any]) -> str:
     loop_traj_str = " | ".join(per_model_parts) if per_model_parts else (
         f"{lsum['sft_generator_loops']} SFT + {lsum['dpo_inquisitor_loops']} DPO/Inq"
     )
+    has_locked = bool(run_summary.get("has_locked_test"))
+    split_lbl = (
+        f"**3-Way Locked Test** ({run_summary.get('train_count', 0)} train / {run_summary.get('val_count', 0)} val / {run_summary.get('eval_count', 0)} locked test)"
+        if has_locked
+        else f"**2-Way Dev-Eval Only** ({run_summary.get('train_count', 0)} train / {run_summary.get('eval_count', 0)} eval; set `val_split_ratio > 0` or `val_path` for paper evaluation)"
+    )
     lines = [
         f"# Research Verification Report: `{run_summary['name']}`",
         "",
@@ -164,8 +174,9 @@ def render_research_report_md(run_summary: dict[str, Any]) -> str:
         f"| **Experiment** | `{run_summary['name']}` |",
         f"| **Teacher Model** | `{run_summary['teacher']}` |",
         f"| **Search Strategy** | `{run_summary['search_strategy']}` |",
-        f"| **Dataset Fingerprint (SHA-256)** | `{run_summary.get('dataset_sha256', 'n/a')}` ({run_summary.get('train_count', 0)} train / {run_summary.get('eval_count', 0)} frozen eval) |",
-        f"| **Contamination Audit** | **{'PASS (0.0% leakage)' if leak.get('passed', True) else 'FAIL'}** (exact={leak.get('exact_overlaps', 0)}, fuzzy={leak.get('fuzzy_overlaps', 0)}) |",
+        f"| **Split Protocol** | {split_lbl} |",
+        f"| **Dataset Fingerprint (SHA-256)** | `{run_summary.get('dataset_sha256', 'n/a')}` |",
+        f"| **Contamination Audit** | **{'PASS (0.0% stripped overlap)' if leak.get('passed', True) else 'FAIL'}** (exact={leak.get('exact_overlaps', 0)}, fuzzy={leak.get('fuzzy_overlaps', 0)}) |",
         f"| **Generator / Inquisitor Loops** | {loop_traj_str} |",
         f"| **Selected Winner** | `{run_summary.get('winner_model') or 'None'}` (loop {run_summary.get('winner_loop', '-')}) |",
         "",
@@ -174,6 +185,28 @@ def render_research_report_md(run_summary: dict[str, Any]) -> str:
         render_leaderboard_md(run_summary).split("\n\n", 2)[-1].strip(),
         "",
     ]
+
+    lt = run_summary.get("locked_test_record")
+    if lt:
+        lines.extend([
+            "## 2B. Final Locked Test Evaluation (Single-Shot, Unseen Split)",
+            "",
+            "| Model | Loop | Locked Test Pass Rate (95% CI) | Gate-1 % | Gate-2 % | Avg Prompt / Gen Tok | Speed | P95 Latency |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"| `{lt['model_key']}` | `{lt['loop']}` | **{lt['pass_rate_pct']}% [{lt['ci_low_pct']}–{lt['ci_high_pct']}%]** | "
+            f"{lt['gate1_pct']}% | {lt['gate2_pct']}% | {lt.get('avg_prompt_tokens', 0.0)} / {lt.get('avg_completion_tokens', 0.0)} | "
+            f"{lt.get('avg_tokens_per_sec', 0.0)} tok/s | {lt['p95_latency_ms']} ms |",
+            "",
+        ])
+
+    warnings = sorted({w for h in (run_summary.get("history") or []) for w in (h.get("export_warnings") or [])})
+    if warnings:
+        lines.extend([
+            "### Export Warnings",
+            "",
+            *[f"- `{w}`" for w in warnings],
+            "",
+        ])
 
     best = run_summary.get("best_record")
     if best:

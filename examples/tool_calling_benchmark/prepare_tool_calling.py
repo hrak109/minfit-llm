@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,8 @@ from tool_calling_task import (
     format_hybrid_tool_system_prompt,
     parse_glaive_tool_schemas,
 )
+
+from minfit_llm.eval.leakage import LeakageGuard, normalize_text
 
 
 def _approx_tokens(text: str) -> int:
@@ -37,17 +40,55 @@ def schema_prop_signature(schema: dict[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(str(k) for k in props))
 
 
+_GENERIC_TOOL_VERBS = frozenset({
+    "get", "fetch", "find", "search", "lookup", "retrieve", "check", "show",
+    "list", "calculate", "compute", "convert", "create", "generate", "make",
+})
+_TOOL_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith(("ches", "shes", "xes", "ses")):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us")):
+        return tok[:-1]
+    return tok
+
+
+def _tool_semantic_tokens(tool_name: str) -> tuple[frozenset[str], frozenset[str]]:
+    """Return (full_stemmed_tokens, core_noun_tokens) for synonym collision detection."""
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", (tool_name or "").replace("_", " "))
+    raw = [_stem_token(t) for t in _TOOL_TOKEN_RE.findall(spaced.lower()) if t]
+    full = frozenset(raw)
+    nouns = frozenset(t for t in raw if t not in _GENERIC_TOOL_VERBS)
+    return full, (nouns or full)
+
+
+def _are_synonym_tools(name_a: str, name_b: str) -> bool:
+    """True when two tool names collide semantically (e.g. search_recipe vs search_recipes, get_news vs get_news_headlines)."""
+    full_a, noun_a = _tool_semantic_tokens(name_a)
+    full_b, noun_b = _tool_semantic_tokens(name_b)
+    if not full_a or not full_b:
+        return False
+    if full_a == full_b:
+        return True
+    return bool(noun_a and noun_b and (noun_a <= noun_b or noun_b <= noun_a) and noun_a & noun_b)
+
+
 def select_canonical_candidates(
     candidates: list[dict[str, Any]],
     top_k: int,
     canonical_schema_only: bool = True,
+    dedupe_synonym_tools: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Deduplicate by user prompt, optionally enforce 1 canonical schema/tool, and keep top-K tools."""
+    """Deduplicate by canonical prompt, optionally enforce 1 schema/tool & drop synonym tool collisions."""
     seen: set[str] = set()
     unique: list[dict[str, Any]] = []
     for c in candidates:
-        key = " ".join(str(c["user_q"]).lower().split())
-        if key in seen:
+        key = normalize_text(str(c["user_q"]), strip_timestamps=True)
+        if not key or key in seen:
             continue
         seen.add(key)
         unique.append(c)
@@ -75,21 +116,61 @@ def select_canonical_candidates(
             schema_lookup.setdefault(str(c["call"]["name"]), c["schema"])
 
     counts = Counter(str(c["call"]["name"]) for c in pool)
-    top_tools = {name for name, _ in counts.most_common(top_k)}
+    selected_tools: list[str] = []
+    for name, _cnt in counts.most_common():
+        if len(selected_tools) >= top_k:
+            break
+        if dedupe_synonym_tools and any(_are_synonym_tools(name, prev) for prev in selected_tools):
+            continue
+        selected_tools.append(name)
+    top_tools = set(selected_tools)
     filtered = [c for c in pool if str(c["call"]["name"]) in top_tools]
     catalog = {name: schema_lookup[name] for name in sorted(top_tools) if name in schema_lookup}
     return filtered, catalog
 
 
+def _balanced_take_by_tool(
+    by_tool: dict[str, list[dict[str, Any]]],
+    target_total: int,
+    tools: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Take balanced per-tool quotas up to target_total, topping up round-robin from remaining pools."""
+    if target_total <= 0 or not tools:
+        return [], by_tool
+    per_tool = max(1, target_total // len(tools))
+    taken: list[dict[str, Any]] = []
+    leftover: dict[str, list[dict[str, Any]]] = {}
+    for t in tools:
+        items = list(by_tool.get(t) or [])
+        k = min(per_tool, len(items))
+        taken.extend(items[:k])
+        leftover[t] = items[k:]
+    # Round-robin top-up if target_total wasn't met cleanly
+    while len(taken) < target_total:
+        progressed = False
+        for t in tools:
+            if len(taken) >= target_total:
+                break
+            if leftover.get(t):
+                taken.append(leftover[t].pop(0))
+                progressed = True
+        if not progressed:
+            break
+    return taken[:target_total], leftover
+
+
 def prepare_tool_calling(
     out_dir: Path,
     max_scan: int = 113000,
-    top_k: int = 25,
-    train_size: int = 1200,
-    eval_size: int = 500,
+    top_k: int = 20,
+    train_size: int = 1000,
+    eval_size: int = 400,
+    val_size: int = 200,
     seed: int = 42,
     hybrid_top_k: int = 0,
     canonical_schema_only: bool = True,
+    balanced_per_tool: bool = True,
+    dedupe_synonym_tools: bool = True,
 ) -> tuple[Path, Path, Path]:
     from datasets import load_dataset
 
@@ -124,19 +205,65 @@ def prepare_tool_calling(
         candidates,
         top_k=top_k,
         canonical_schema_only=canonical_schema_only,
+        dedupe_synonym_tools=dedupe_synonym_tools,
     )
 
     rng = random.Random(seed)
-    rng.shuffle(unique)
-    need = train_size + eval_size
-    if len(unique) < need:
-        raise RuntimeError(
-            f"Only {len(unique)} unique rows found for top_k={top_k} "
-            f"(canonical_schema_only={canonical_schema_only}) in first {max_scan} rows; "
-            "increase --max-scan or --top-k."
-        )
-    eval_items = unique[:eval_size]
-    train_items = unique[eval_size:need]
+    tool_names = sorted(catalog)
+    dropped_val = 0
+    dropped_train = 0
+    if balanced_per_tool and tool_names:
+        by_tool: dict[str, list[dict[str, Any]]] = {t: [] for t in tool_names}
+        for item in unique:
+            by_tool[str(item["call"]["name"])].append(item)
+        for t in tool_names:
+            rng.shuffle(by_tool[t])
+        eval_items, rem_after_eval = _balanced_take_by_tool(by_tool, eval_size, tool_names)
+        test_guard = LeakageGuard([x["user_q"] for x in eval_items])
+        clean_for_val: dict[str, list[dict[str, Any]]] = {}
+        for t in tool_names:
+            kept_t, drop_t = test_guard.filter_clean_records(rem_after_eval.get(t, []), lambda x: x["user_q"])
+            clean_for_val[t] = kept_t
+            dropped_val += drop_t
+        val_items, rem_after_val = _balanced_take_by_tool(clean_for_val, max(0, val_size), tool_names)
+        all_heldout_prompts = [x["user_q"] for x in eval_items] + [x["user_q"] for x in val_items]
+        guard = LeakageGuard(all_heldout_prompts)
+        clean_for_train: dict[str, list[dict[str, Any]]] = {}
+        for t in tool_names:
+            kept_t, drop_t = guard.filter_clean_records(rem_after_val.get(t, []), lambda x: x["user_q"])
+            clean_for_train[t] = kept_t
+            dropped_train += drop_t
+        train_items, _ = _balanced_take_by_tool(clean_for_train, train_size, tool_names)
+        raw_train_count = sum(len(rem_after_val.get(t, [])) for t in tool_names)
+        rng.shuffle(eval_items)
+        rng.shuffle(val_items)
+        rng.shuffle(train_items)
+    else:
+        rng.shuffle(unique)
+        need = train_size + eval_size + max(0, val_size)
+        if len(unique) < eval_size + max(0, val_size) + 1:
+            raise RuntimeError(
+                f"Only {len(unique)} unique rows found for top_k={top_k} "
+                f"(canonical_schema_only={canonical_schema_only}) in first {max_scan} rows; "
+                "increase --max-scan or --top-k."
+            )
+        eval_items = unique[:eval_size]
+        val_items = unique[eval_size : eval_size + max(0, val_size)]
+        raw_train_items = unique[eval_size + max(0, val_size) : min(need, len(unique))]
+        raw_train_count = len(raw_train_items)
+
+        test_guard = LeakageGuard([x["user_q"] for x in eval_items])
+        val_items, dropped_val = test_guard.filter_clean_records(val_items, lambda x: x["user_q"])
+        all_heldout_prompts = [x["user_q"] for x in eval_items] + [x["user_q"] for x in val_items]
+        guard = LeakageGuard(all_heldout_prompts)
+        train_items, dropped_train = guard.filter_clean_records(raw_train_items, lambda x: x["user_q"])
+        if not train_items:
+            extra_pool = unique[min(need, len(unique)) :]
+            extra_clean, extra_drop = guard.filter_clean_records(extra_pool, lambda x: x["user_q"])
+            train_items.extend(extra_clean[:train_size])
+            dropped_train += extra_drop
+    if not train_items:
+        raise RuntimeError("0 clean training rows remained after LeakageGuard filtering.")
 
     catalog_path = out_dir / "tool_catalog.json"
     catalog_path.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -153,7 +280,7 @@ def prepare_tool_calling(
             "category": item["call"]["name"],
             "split": split_name,
         }
-        if split_name == "eval":
+        if split_name in {"eval", "val"}:
             meta["full_system_prompt"] = item["full_sys"]
         return {
             "messages": [
@@ -166,6 +293,7 @@ def prepare_tool_calling(
 
     train_path = out_dir / "train.jsonl"
     eval_path = out_dir / "eval.jsonl"
+    val_path = out_dir / "val.jsonl"
 
     with train_path.open("w", encoding="utf-8") as f:
         for item in train_items:
@@ -173,6 +301,10 @@ def prepare_tool_calling(
     with eval_path.open("w", encoding="utf-8") as f:
         for item in eval_items:
             f.write(json.dumps(_row(item, "eval"), ensure_ascii=False) + "\n")
+    if val_items:
+        with val_path.open("w", encoding="utf-8") as f:
+            for item in val_items:
+                f.write(json.dumps(_row(item, "val"), ensure_ascii=False) + "\n")
 
     avg_full = sum(x["full_sys_tokens"] for x in eval_items) / len(eval_items)
     avg_cmp = sum(_approx_tokens(_student_sys(x)) for x in eval_items) / len(eval_items)
@@ -181,9 +313,17 @@ def prepare_tool_calling(
         "dataset": "glaiveai/glaive-function-calling-v2",
         "top_k": len(catalog),
         "canonical_schema_only": bool(canonical_schema_only),
+        "dedupe_synonym_tools": bool(dedupe_synonym_tools),
+        "balanced_per_tool": bool(balanced_per_tool),
         "hybrid_top_k": int(hybrid_top_k),
         "n_train": len(train_items),
+        "n_train_raw": raw_train_count,
+        "n_train_dropped_leakage": dropped_train,
+        "n_val": len(val_items),
+        "n_val_dropped_leakage": dropped_val,
         "n_eval": len(eval_items),
+        "per_tool_train_counts": dict(sorted(Counter(str(x["call"]["name"]) for x in train_items).items())),
+        "per_tool_eval_counts": dict(sorted(Counter(str(x["call"]["name"]) for x in eval_items).items())),
         "avg_full_sys_tokens": round(avg_full, 1),
         "avg_compact_sys_tokens": round(avg_cmp, 1),
         "token_reduction_pct": round(red_pct, 1),
@@ -194,7 +334,10 @@ def prepare_tool_calling(
     stats_path.write_text(json.dumps(stats_payload, indent=2) + "\n", encoding="utf-8")
     mode_lbl = "canonical single-schema" if canonical_schema_only else "all raw schemas"
     print(f"Selected top {len(catalog)} tools ({mode_lbl}) -> {catalog_path}")
-    print(f"Wrote {len(train_items)} train -> {train_path} | {len(eval_items)} eval -> {eval_path}")
+    print(
+        f"Wrote {len(train_items)} train (dropped {dropped_train} overlaps) | "
+        f"{len(val_items)} val | {len(eval_items)} eval -> {out_dir}"
+    )
     print(f"Avg system tokens: full={avg_full:.1f} vs compact={avg_cmp:.1f} ({red_pct:.1f}% reduction)")
     return train_path, eval_path, catalog_path
 
@@ -203,9 +346,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare Glaive v2 function-calling benchmark")
     parser.add_argument("--out-dir", type=Path, default=Path("data/tool_calling"))
     parser.add_argument("--max-scan", type=int, default=113000)
-    parser.add_argument("--top-k", type=int, default=25)
-    parser.add_argument("--train-size", type=int, default=1200)
-    parser.add_argument("--eval-size", type=int, default=500)
+    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--train-size", type=int, default=1000)
+    parser.add_argument("--val-size", type=int, default=200)
+    parser.add_argument("--eval-size", type=int, default=400)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--hybrid-top-k",
@@ -218,16 +362,29 @@ def main() -> None:
         action="store_true",
         help="Disable canonical single-schema filtering and keep conflicting schemas per tool name.",
     )
+    parser.add_argument(
+        "--allow-synonym-tools",
+        action="store_true",
+        help="Disable synonym tool-name deduplication (e.g. search_recipe vs search_recipes).",
+    )
+    parser.add_argument(
+        "--unbalanced",
+        action="store_true",
+        help="Disable balanced per-tool quotas across train/val/eval.",
+    )
     args = parser.parse_args()
     prepare_tool_calling(
         args.out_dir,
         max_scan=args.max_scan,
         top_k=args.top_k,
         train_size=args.train_size,
+        val_size=args.val_size,
         eval_size=args.eval_size,
         seed=args.seed,
         hybrid_top_k=args.hybrid_top_k,
         canonical_schema_only=not args.allow_mutated_schemas,
+        balanced_per_tool=not args.unbalanced,
+        dedupe_synonym_tools=not args.allow_synonym_tools,
     )
 
 

@@ -116,25 +116,30 @@ class LLMClient:
         max_tokens: int | None = None,
         disable_thinking: bool = True,
         retries: int = 2,
+        seed: int | None = None,
     ) -> ChatResult:
         target_model = model or self.config.model
         temp = self.config.temperature if temperature is None else temperature
         max_tok = self.config.max_tokens if max_tokens is None else max_tokens
+        eff_seed = self.config.seed if seed is None else seed
 
         last_exc: Exception | None = None
         for attempt in range(max(1, retries + 1)):
             t0 = time.perf_counter()
             try:
                 if self._is_native_ollama():
+                    opts: dict[str, Any] = {
+                        "temperature": temp,
+                        "num_predict": max_tok,
+                        "num_ctx": self.config.num_ctx,
+                    }
+                    if eff_seed is not None:
+                        opts["seed"] = int(eff_seed)
                     payload: dict[str, Any] = {
                         "model": target_model,
                         "messages": messages,
                         "stream": False,
-                        "options": {
-                            "temperature": temp,
-                            "num_predict": max_tok,
-                            "num_ctx": self.config.num_ctx,
-                        },
+                        "options": opts,
                     }
                     if disable_thinking and target_model not in self._no_think_models:
                         payload["think"] = False
@@ -173,6 +178,8 @@ class LLMClient:
                     "temperature": temp,
                     "max_tokens": max_tok,
                 }
+                if eff_seed is not None:
+                    payload["seed"] = int(eff_seed)
                 resp = self._client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()

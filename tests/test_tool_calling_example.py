@@ -149,3 +149,42 @@ def test_select_canonical_candidates_drops_mutated_schemas():
 
     kept_all, _ = p_mod.select_canonical_candidates(candidates, top_k=5, canonical_schema_only=False)
     assert len(kept_all) == 4
+
+
+def test_synonym_tool_deduplication():
+    import sys
+
+    bench_dir = str(_TASK_FILE.parent)
+    if bench_dir not in sys.path:
+        sys.path.insert(0, bench_dir)
+    prep_file = _TASK_FILE.parent / "prepare_tool_calling.py"
+    p_spec = importlib.util.spec_from_file_location("prepare_tool_calling_syn_mod", prep_file)
+    assert p_spec and p_spec.loader
+    p_mod = importlib.util.module_from_spec(p_spec)
+    p_spec.loader.exec_module(p_mod)
+
+    assert p_mod._are_synonym_tools("search_recipe", "search_recipes") is True
+    assert p_mod._are_synonym_tools("get_news", "get_news_headlines") is True
+    assert p_mod._are_synonym_tools("get_weather", "convert_currency") is False
+    assert p_mod._are_synonym_tools("calculate_discount", "calculate_tip") is False
+
+    sc = {"parameters": {"type": "object", "properties": {}}}
+    candidates = [
+        {"user_q": f"Recipe query {i}", "call": {"name": "search_recipes", "arguments": {}}, "schema": {"name": "search_recipes", **sc}}
+        for i in range(4)
+    ] + [
+        {"user_q": f"Single recipe query {i}", "call": {"name": "search_recipe", "arguments": {}}, "schema": {"name": "search_recipe", **sc}}
+        for i in range(3)
+    ] + [
+        {"user_q": f"News headline query {i}", "call": {"name": "get_news_headlines", "arguments": {}}, "schema": {"name": "get_news_headlines", **sc}}
+        for i in range(3)
+    ] + [
+        {"user_q": f"News query {i}", "call": {"name": "get_news", "arguments": {}}, "schema": {"name": "get_news", **sc}}
+        for i in range(2)
+    ] + [
+        {"user_q": f"Weather query {i}", "call": {"name": "get_weather", "arguments": {}}, "schema": {"name": "get_weather", **sc}}
+        for i in range(2)
+    ]
+    kept, cat = p_mod.select_canonical_candidates(candidates, top_k=3, dedupe_synonym_tools=True)
+    assert set(cat.keys()) == {"search_recipes", "get_news_headlines", "get_weather"}
+    assert len(kept) == 9

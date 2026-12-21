@@ -50,6 +50,58 @@ def paired_bootstrap_delta_ci(
     return delta_pct, lo, hi
 
 
+def format_p_value(p: float) -> str:
+    """Format a p-value without ever printing statistically invalid '0.0'."""
+    val = float(p)
+    if val < 1e-6:
+        return "<1e-6"
+    return f"{val:.4g}"
+
+
+def cluster_bootstrap_ci(
+    outcomes: list[bool],
+    cluster_ids: list[str],
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    """Return (mean_pct, ci_low_pct, ci_high_pct) resampling whole prompt clusters with replacement."""
+    n = min(len(outcomes), len(cluster_ids))
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    arr = np.asarray(outcomes[:n], dtype=np.float64)
+    mean_pct = round(100.0 * float(np.mean(arr)), 2)
+    buckets: dict[str, list[float]] = {}
+    for cid, val in zip(cluster_ids[:n], arr, strict=True):
+        buckets.setdefault(str(cid), []).append(float(val))
+    clusters = list(buckets.values())
+    if len(clusters) <= 1:
+        return mean_pct, mean_pct, mean_pct
+    sums = np.array([sum(c) for c in clusters], dtype=np.float64)
+    cnts = np.array([len(c) for c in clusters], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(clusters), size=(n_resamples, len(clusters)))
+    means = 100.0 * (np.sum(sums[idx], axis=1) / np.maximum(np.sum(cnts[idx], axis=1), 1.0))
+    lo = round(float(np.percentile(means, 100.0 * (alpha / 2.0))), 2)
+    hi = round(float(np.percentile(means, 100.0 * (1.0 - alpha / 2.0))), 2)
+    return mean_pct, lo, hi
+
+
+def holm_bonferroni(p_values: dict[str, float]) -> dict[str, float]:
+    """Apply step-down Holm-Bonferroni family-wise error adjustment to a dict of p-values."""
+    if not p_values:
+        return {}
+    m = len(p_values)
+    ordered = sorted(p_values.items(), key=lambda kv: float(kv[1]))
+    adjusted: dict[str, float] = {}
+    running_max = 0.0
+    for rank, (key, raw_p) in enumerate(ordered):
+        adj = min(1.0, float(raw_p) * (m - rank))
+        running_max = max(running_max, adj)
+        adjusted[key] = float(running_max)
+    return {k: adjusted[k] for k in p_values}
+
+
 def mcnemar_test(prev_outcomes: list[bool], curr_outcomes: list[bool]) -> dict[str, float | int]:
     """Exact two-sided McNemar's test (with continuity-corrected chi2 fallback) on paired eval outcomes."""
     n = min(len(prev_outcomes), len(curr_outcomes))
@@ -68,10 +120,11 @@ def mcnemar_test(prev_outcomes: list[bool], curr_outcomes: list[bool]) -> dict[s
         chi2 = ((abs(b - c) - 1.0) ** 2) / discordant
         p_val = math.erfc(math.sqrt(chi2 / 2.0))
 
+    p_out = float(p_val) if p_val < 1e-6 else round(float(p_val), 8)
     return {
         "improved": c,
         "regressed": b,
-        "p_value": round(float(p_val), 4),
+        "p_value": p_out,
         "significant_05": int(p_val < 0.05),
     }
 

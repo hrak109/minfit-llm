@@ -18,6 +18,7 @@ class ModelSpec:
     est_train_vram_gb: float = 12.0
     est_q4_size_gb: float = 2.0
     recommended_role: str = "student"  # "student", "teacher", or "both"
+    total_params_b: float | None = None  # Total footprint including Per-Layer Embeddings (when > params_b)
 
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
@@ -59,6 +60,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_repo="unsloth/gemma-4-E2B-it",
         ollama_tag="gemma4:e2b",
         params_b=2.3,
+        total_params_b=5.15,
         family="gemma4",
         instruction_part="<|turn>user\n",
         response_part="<|turn>model\n",
@@ -120,6 +122,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         hf_repo="unsloth/gemma-4-E4B-it",
         ollama_tag="gemma4:e4b",
         params_b=4.5,
+        total_params_b=8.0,
         family="gemma4",
         instruction_part="<|turn>user\n",
         response_part="<|turn>model\n",
