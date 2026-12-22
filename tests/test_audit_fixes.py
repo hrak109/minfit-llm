@@ -35,7 +35,7 @@ from minfit_llm.reporting.stats import (
 )
 from minfit_llm.router.onnx_router import grouped_router_split, sweep_routing_threshold
 from minfit_llm.task import TaskSample, TaskSpec
-from minfit_llm.train.qlora import build_sft_config_kwargs
+from minfit_llm.train.qlora import build_sft_config_kwargs, make_text_only_dpo_trainer_cls
 
 
 def test_strip_volatile_prefixes_and_timestamp_hardened_leakage_guard():
@@ -642,3 +642,30 @@ def test_resume_completed_model_calls_ensure_tag_before_locked_test(tmp_path: Pa
     s2 = engine.run(resume=True)
     assert s2["locked_test_record"]["pass_rate_pct"] == 100.0
     assert backend.gen_calls == first_gen_calls
+
+
+def test_text_only_dpo_trainer_disables_vision_mode_without_images():
+    class _FakeDataset:
+        def __init__(self, cols: list[str]):
+            self.column_names = cols
+
+    class _FakeDPO:
+        def __init__(self, train_dataset):
+            self.is_vision_model = True
+            self.prepared = self._prepare_dataset(train_dataset, object(), None, "train")
+
+        def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
+            if self.is_vision_model:
+                raise AttributeError("GemmaTokenizer has no attribute tokenizer")
+            return "text_ok"
+
+    wrapped_cls = make_text_only_dpo_trainer_cls(_FakeDPO)
+    t_text = wrapped_cls(_FakeDataset(["prompt", "chosen", "rejected"]))
+    assert t_text.is_vision_model is False
+    assert t_text.prepared == "text_ok"
+
+    try:
+        wrapped_cls(_FakeDataset(["prompt", "chosen", "rejected", "images"]))
+        raise AssertionError("Expected vision path when 'images' column is present")
+    except AttributeError as exc:
+        assert "tokenizer" in str(exc)

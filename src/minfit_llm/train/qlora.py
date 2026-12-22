@@ -243,6 +243,19 @@ def run_sft_training(
         _release_torch_vram(trainer, model, tokenizer)
 
 
+def make_text_only_dpo_trainer_cls(base_cls: type) -> type:
+    """Wrap DPOTrainer so vision-capable models (e.g., Gemma-4) use text-only tokenization when no images are present."""
+
+    class _TextOnlyDPOTrainer(base_cls):  # type: ignore[valid-type, misc]
+        def _prepare_dataset(self, dataset, processing_class, args, dataset_name):
+            cols = getattr(dataset, "column_names", ()) or ()
+            if "images" not in cols and "image" not in cols:
+                self.is_vision_model = False
+            return super()._prepare_dataset(dataset, processing_class, args, dataset_name)
+
+    return _TextOnlyDPOTrainer
+
+
 def apply_rpo_regularization(
     dpo_cfg_kwargs: dict[str, Any],
     cfg_cls: Any,
@@ -356,13 +369,15 @@ def run_dpo_training(
             float(getattr(train_cfg, "dpo_rpo_alpha", 0.0)),
         )
 
-        trainer = DPOTrainer(
+        trainer_cls = make_text_only_dpo_trainer_cls(DPOTrainer)
+        trainer = trainer_cls(
             model=model,
             ref_model=None,
             train_dataset=ds,
             args=_build_trl_config(DPOConfig, dpo_cfg_kwargs),
             **{tok_kw: txt_tok},
         )
+        trainer.is_vision_model = False
         trainer.train()
 
         final_dir = output_dir / "final"
