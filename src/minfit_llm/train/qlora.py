@@ -261,16 +261,22 @@ def apply_rpo_regularization(
     cfg_cls: Any,
     rpo_alpha: float,
 ) -> dict[str, Any]:
-    """Enable NLL/RPO regularization cleanly across both legacy and newer TRL DPOConfig APIs."""
+    """Enable NLL/RPO regularization cleanly across both legacy and newer TRL DPOConfig APIs.
+
+    TRL 5.x (especially under Unsloth patches) may still accept `rpo_alpha` in `DPOConfig.__init__`
+    while silently ignoring it at runtime unless `'sft'` is added to `loss_type` with `loss_weights`.
+    Prefer `loss_type=["sigmoid", "sft"]` + `loss_weights` whenever both parameters exist.
+    """
     out = dict(dpo_cfg_kwargs)
     if float(rpo_alpha) <= 0.0:
         return out
     params = inspect.signature(cfg_cls.__init__).parameters
-    if "rpo_alpha" in params:
-        out["rpo_alpha"] = float(rpo_alpha)
-    elif "loss_type" in params and "loss_weights" in params:
+    if "loss_type" in params and "loss_weights" in params:
+        out.pop("rpo_alpha", None)
         out["loss_type"] = ["sigmoid", "sft"]
         out["loss_weights"] = [1.0, float(rpo_alpha)]
+    elif "rpo_alpha" in params:
+        out["rpo_alpha"] = float(rpo_alpha)
     return out
 
 
@@ -359,10 +365,11 @@ def run_dpo_training(
             "save_strategy": "epoch",
             "seed": train_cfg.seed,
             "max_length": train_cfg.max_seq_length,
-            "max_prompt_length": train_cfg.max_seq_length // 2,
             "dataloader_num_workers": 0,
             "dataloader_pin_memory": False,
         }
+        if "loss_weights" not in inspect.signature(DPOConfig.__init__).parameters:
+            dpo_cfg_kwargs["max_prompt_length"] = train_cfg.max_seq_length // 2
         dpo_cfg_kwargs = apply_rpo_regularization(
             dpo_cfg_kwargs,
             DPOConfig,

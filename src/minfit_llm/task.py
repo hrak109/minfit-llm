@@ -85,6 +85,16 @@ class TaskSpec:
         self.config = config
         self._ref_chunks: list[dict[str, str]] | None = None
 
+    def verify_numeric_facts(self, reply: str, sample: TaskSample) -> tuple[bool, bool, str]:
+        """Optional deterministic numeric verifier against reference tables.
+
+        Returns `(checked, passed, detail)`. When `checked=True`:
+          - `passed=False` short-circuits Gate-2 as a deterministic factual failure (`detail` = errors).
+          - `passed=True` appends a verified-arithmetic note (`detail`) to the Gate-2 rubric so the
+            semantic judge focuses on tone, language, persona, and ungrounded items without math errors.
+        """
+        return False, True, ""
+
     def get_reference_context(self, sample: TaskSample) -> str:
         """Optional grounding context injected ONLY into the teacher prompt (context distillation)."""
         ref_path = self.config.data.reference_knowledge_path

@@ -35,7 +35,11 @@ from minfit_llm.reporting.stats import (
 )
 from minfit_llm.router.onnx_router import grouped_router_split, sweep_routing_threshold
 from minfit_llm.task import TaskSample, TaskSpec
-from minfit_llm.train.qlora import build_sft_config_kwargs, make_text_only_dpo_trainer_cls
+from minfit_llm.train.qlora import (
+    apply_rpo_regularization,
+    build_sft_config_kwargs,
+    make_text_only_dpo_trainer_cls,
+)
 
 
 def test_strip_volatile_prefixes_and_timestamp_hardened_leakage_guard():
@@ -669,3 +673,53 @@ def test_text_only_dpo_trainer_disables_vision_mode_without_images():
         raise AssertionError("Expected vision path when 'images' column is present")
     except AttributeError as exc:
         assert "tokenizer" in str(exc)
+
+
+def test_apply_rpo_regularization_prefers_trl5_loss_type_and_weights():
+    class _TRL5Config:
+        def __init__(self, rpo_alpha=None, loss_type="sigmoid", loss_weights=None):
+            self.rpo_alpha = rpo_alpha
+            self.loss_type = loss_type
+            self.loss_weights = loss_weights
+
+    class _LegacyTRLConfig:
+        def __init__(self, rpo_alpha=None):
+            self.rpo_alpha = rpo_alpha
+
+    out5 = apply_rpo_regularization({"beta": 0.25, "rpo_alpha": 0.2}, _TRL5Config, 0.5)
+    assert out5["loss_type"] == ["sigmoid", "sft"]
+    assert out5["loss_weights"] == [1.0, 0.5]
+    assert "rpo_alpha" not in out5
+
+    out_legacy = apply_rpo_regularization({"beta": 0.25}, _LegacyTRLConfig, 0.5)
+    assert out_legacy["rpo_alpha"] == 0.5
+    assert "loss_type" not in out_legacy
+
+
+def test_evaluate_two_gate_verify_numeric_facts_hook():
+    class _NumericTask(TaskSpec):
+        def verify_numeric_facts(self, reply: str, sample: TaskSample) -> tuple[bool, bool, str]:
+            if "BAD_MATH" in reply:
+                return True, False, "out_of_tolerance:600_vs_300"
+            if "GOOD_MATH" in reply:
+                return True, True, "Verified within +-20%"
+            return False, True, ""
+
+    cfg = ExperimentConfig(name="num-hook", validation=ValidationConfig(semantic_judge=True))
+    task = _NumericTask(cfg)
+    calls: list[str] = []
+
+    def _judge(msgs):
+        calls.append(msgs[0]["content"])
+        return '{"pass": true, "factual_ok": true, "instruction_ok": true, "reason": "ok"}'
+
+    s = TaskSample(prompt="check", answer=None, category="math")
+    v_bad = evaluate_two_gate(task, s, "BAD_MATH", judge_fn=_judge, use_semantic_judge=True)
+    assert v_bad.passed is False and v_bad.gate1_ok is True and v_bad.gate2_ok is False
+    assert "deterministic_numeric_fail" in v_bad.gate2_reason
+    assert len(calls) == 0
+
+    v_good = evaluate_two_gate(task, s, "GOOD_MATH", judge_fn=_judge, use_semantic_judge=True)
+    assert v_good.passed is True
+    assert len(calls) == 1
+    assert "DETERMINISTIC PYTHON ARITHMETIC VERIFIED" in calls[0]

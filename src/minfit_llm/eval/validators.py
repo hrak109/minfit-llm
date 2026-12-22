@@ -126,6 +126,26 @@ def evaluate_two_gate(
         return GateVerdict(passed=True, gate1_ok=True, gate2_ok=True, gate2_reason="gate2_disabled")
 
     rubric = task.build_semantic_rubric(sample)
+    num_checked, num_passed, num_detail = task.verify_numeric_facts(student_reply, sample)
+    if num_checked and not num_passed:
+        return GateVerdict(
+            passed=False,
+            gate1_ok=True,
+            gate2_ok=False,
+            gate2_reason=f"deterministic_numeric_fail: {num_detail}",
+            gate2_details={
+                "pass": False,
+                "factual_ok": False,
+                "instruction_ok": True,
+                "reason": num_detail,
+            },
+        )
+    if num_checked and num_passed and num_detail:
+        rubric = (
+            f"{rubric}\n\n[DETERMINISTIC PYTHON ARITHMETIC VERIFIED: {num_detail}. "
+            "Do NOT fail on numeric arithmetic; evaluate tone, language, persona, schema compliance, "
+            "and ungrounded items.]"
+        )
     ref_ctx = task.get_reference_context(sample)
     if include_reference_answer is not None:
         inc_ref = include_reference_answer
