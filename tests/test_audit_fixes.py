@@ -723,3 +723,14 @@ def test_evaluate_two_gate_verify_numeric_facts_hook():
     assert v_good.passed is True
     assert len(calls) == 1
     assert "DETERMINISTIC PYTHON ARITHMETIC VERIFIED" in calls[0]
+
+
+def test_effective_judge_workers_fallback_and_override():
+    cfg_default = ExperimentConfig(name="jw-default", workers=2)
+    assert cfg_default.effective_judge_workers() == 2
+
+    cfg_override = ExperimentConfig(name="jw-override", workers=1, judge_workers=4)
+    assert cfg_override.effective_judge_workers() == 4
+
+    cfg_floor = ExperimentConfig(name="jw-floor", workers=1, judge_workers=0)
+    assert cfg_floor.effective_judge_workers() == 1

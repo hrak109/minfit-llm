@@ -39,7 +39,10 @@ class LLMClient:
 
     def __init__(self, config: EndpointConfig):
         self.config = config
-        self._client = httpx.Client(timeout=config.timeout_sec)
+        self._client = httpx.Client(
+            timeout=config.timeout_sec,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
         self._no_think_models: set[str] = set()
 
     def close(self) -> None:

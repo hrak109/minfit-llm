@@ -170,6 +170,10 @@ class ExperimentConfig(BaseModel):
     router: RouterConfig = Field(default_factory=RouterConfig)
     task_plugin: str | None = None  # Optional path to custom Python TaskSpec file (e.g. "my_task.py:MyTask")
     workers: int = 4
+    judge_workers: int | None = None
+
+    def effective_judge_workers(self) -> int:
+        return max(1, self.judge_workers if self.judge_workers is not None else self.workers)
 
     def effective_student_prompt(self) -> str:
         return self.student_system_prompt or self.system_prompt

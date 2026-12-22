@@ -489,7 +489,7 @@ class AdaptiveSizingEngine:
             }
 
         results_by_idx: dict[int, dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
+        with ThreadPoolExecutor(max_workers=self.config.effective_judge_workers()) as pool:
             futs = [pool.submit(_grade_one, idx, r) for idx, r in enumerate(eval_rows)]
             for fut in as_completed(futs):
                 idx, res = fut.result()
@@ -602,7 +602,7 @@ class AdaptiveSizingEngine:
             return idx, reply
 
         replies_by_idx: dict[int, str] = {}
-        with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
+        with ThreadPoolExecutor(max_workers=self.config.effective_judge_workers()) as pool:
             futs = [pool.submit(_gen_one, idx, r) for idx, (r, _) in enumerate(combined)]
             for fut in as_completed(futs):
                 idx, reply = fut.result()
@@ -658,7 +658,7 @@ class AdaptiveSizingEngine:
             )
 
         graded_by_idx: dict[int, tuple[dict | None, str]] = {}
-        with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
+        with ThreadPoolExecutor(max_workers=self.config.effective_judge_workers()) as pool:
             futs = [pool.submit(_grade_one, idx, r, src) for idx, (r, src) in enumerate(combined)]
             for fut in as_completed(futs):
                 idx, pair, src = fut.result()
@@ -974,7 +974,7 @@ class AdaptiveSizingEngine:
                             train_rows=train_rows,
                             eval_rows=guard_rows,
                             num_probes=self.config.training.inquisitor_probes_per_loop,
-                            workers=self.config.workers,
+                            workers=self.config.effective_judge_workers(),
                             seed=self.config.training.seed + loop_idx,
                         )
                         if inq_probes:
