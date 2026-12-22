@@ -17,71 +17,106 @@ Give `minfit-llm` a dataset, optional verified reference tables, and hard SLA ta
 
 *(Inspired by Wong et al.'s [Generative Synthesis](https://arxiv.org/abs/1809.05904) framework — iterative generator–inquisitor synthesis under operational constraints.)*
 
-> **Experimental Setup:** Demonstration runs used **`gemma4:31b`** as the teacher, **`qwen3.8:27b`** as an independent cross-family judge, and student models spanning `1.2B–4.5B` effective parameters (`Llama-3.2 1B`, `Qwen-2.5 1.5B`, `Gemma-4 E2B` `[2.3B eff. / 5.15B total]`, `Gemma-4 E4B` `[4.5B eff. / 8.0B total]`). `minfit-llm` itself is model-agnostic.
+> **Experimental Setup:** All headline numbers below come from our clean, locked-test, greedy (`temperature=0.0`) evaluation suite using **`gemma4:31b`** as the teacher, **`qwen3.8:27b`** as an independent cross-family judge (zero shared family with teacher or students), and student models spanning `1.2B–4.5B` effective parameters (`Llama-3.2 1B`, `Qwen-2.5 1.5B`, `Gemma-4 E2B` `[2.3B eff. / 5.15B total]`, `Gemma-4 E4B` `[4.5B eff. / 8.0B total]`). **Zero runtime lookup:** deployed students run pure learned weights. `minfit-llm` itself is model-agnostic.
 
-> [!WARNING]
-> **Methodological Transparency Notice:** A forensic self-audit of our archived v1 pilot runs uncovered five flaws — (1) leading timestamps masked multi-tone train↔eval overlap on the private pilot split, (2) duplicated prompts inside that eval set (`144` unique / `225` rows), (3) Unsloth default `packing=True` interacting with final-turn masking, (4) a `--resume` logging bug that recorded `0/20` instead of `19/20` Inquisitor pairs on ungrounded `glaive-v2` Loop 2 (where `18/19` Loop 1 probes invented off-catalog tool names), and (5) missing 3-way `train / val / locked test` splits. **All five bugs are now fixed in `main` and covered by unit tests.** Clean staged re-runs (max 2 Inquisitor-DPO loops per model) are queued next; full disclosures live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+---
+
+## Headline Results at a Glance
+
+| Finding | Result *(Locked Unseen Test, Greedy `temp=0.0`)* |
+| :--- | :--- |
+| **Matches `31B` Open-Book Teacher** | Closed-book `Gemma-4 E4B` `Q8_0` hits **`86.0%`** vs. `31B-OpenBook` **`86.5%`** (`Δ = -0.5%`, exact **`p = 1.0`**) using **`-66.9%` prompt tokens** (`444 → 147 tok`) and zero runtime DB. |
+| **Beats `31B` Closed-Book Teacher** | `E4B-Q8_0` beats `31B-ClosedBook` (`75.5%`) by **`+10.5 pts`** (**`p = 0.0031`**) and achieves **`13×` higher In-KB numeric recall** (`54.2%` vs. `4.2%`). |
+| **Public Tool Calling (`glaive-v2`, 12 tools)** | `0.92 GB` closed-book `Qwen-2.5 1.5B` hits **`85.1%–86.2%`** (`73 tok`, **`-92.0%`** input tokens) — matching 18× larger 0-shot `Teacher-27B` (`83.0%`, `934 tok`, `1,656 ms` P95) and same-size `Base-Qwen1.5B-OB` (`83.0%`). |
+| **Quantization-Selective Forgetting** | Compressing identical distilled `E4B` weights `Q8_0 → Q4_K_M` (`-33%` size, `1.46×` faster) preserves **`98.6%` of behavioral quality** (`89.4% → 88.1%`) while cutting memorized In-KB numeric recall **in half** (`54.2% → 25.0%`). |
+| **Gemma-4 PLE 3-Bit Paradox** | `Q4_0` (`4.83 GB`) → `Q3_K_M` (`4.85 GB`) saves **zero disk/VRAM** (PLE/head tensors stay high-precision) yet drops **`-34.0 pts`** (`78.0% → 44.0%`, **`p < 1e-6`**) with runner instability. |
+| **Consumer Edge GPU (`GTX 1060 6 GB`)** | `E4B Q4_K_M` runs at **`100%` GPU offload** (`2.96 GB` active VRAM, **`27.6 tok/s`**), **`2.34×` faster mean TTFT** (`2.90×` P95) via compact prompts. `31B` teacher OOMs on `6 GB`. |
 
 ---
 
 ## Track 1 — Reproducible Open-Source Benchmarks *(1-Command Repro, Zero LLM Judge)*
 
-Anyone can reproduce these public, Apache-2.0, **100% deterministic** benchmarks locally or on Colab:
+Public, Apache-2.0, **100% deterministic** benchmarks anyone can reproduce:
 
-- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** Built on `glaiveai/glaive-function-calling-v2` with **canonical single-schema filtering**, **synonym tool-name deduplication** (collapsing `search_recipe`/`search_recipes`, `search_movie`/`search_movies`, `get_news`/`get_news_headlines`, and `calculate_discount`/`calculate_discounted_price`), **greedy-leader cluster-first balanced per-tool quotas** (`12` mutually exclusive tools, `720` train / `60` val / `120` locked test), pre-split `LeakageGuard`, and catalog-enforced Inquisitor validation.
-- **Math Reasoning ([`examples/gsm8k_benchmark/`](examples/gsm8k_benchmark/)):** Built on `openai/gsm8k` with a 3-way split (`train` / `val=200` / `test=250`) and exact numeric grading (`#### <num>`).
+- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** `glaiveai/glaive-function-calling-v2` with canonical single-schema filtering, synonym tool-name deduplication, greedy-leader cluster-first balanced quotas (**12 mutually exclusive tools**, `467` train / `47` val / **`94` locked test**, `0` leakage), and catalog-enforced Inquisitor validation.
+- **Math Reasoning ([`examples/gsm8k_benchmark/`](examples/gsm8k_benchmark/)):** `openai/gsm8k` 3-way split (`train` / `val=200` / `test=250`) with exact numeric grading (`#### <num>`).
 
-| Audited Pilot (`glaive-v2`, `N=500`, `L4 24 GB`, `0/500` overlap, `591` post-guard train) | Closed-Book Compact (`36` sys tok, **`-80.5%`** vs. 1-tool) | Oracle 1-Tool Full Schema (`204–214` tok) | Key Takeaway |
-| :--- | :---: | :---: | :--- |
-| **`Qwen-2.5 1.5B`** (`0.92 GB`, `131 tok/s`) | `48.2%` → **`58.4%`** *(L1 DPO+Inq)* | `88.4%` *(0-shot oracle 1-tool)* | **`+10.2 pts`** DPO+Inq lift (`p<1e-6`); catalog ref prevents `18/19` off-catalog hallucinations |
-| **`Llama-3.2 1B`** (`0.90 GB`) | *preflight cold-spike pruned (fixed)* | `27.6%` *(0-shot oracle 1-tool)* | Clean Stage 1–2 adds **All-12 Open-Book** (`1B`, `1.5B`, `27B` Teacher) + **Closed-Book** mirror table |
+| Model (`glaive-v2`, Locked Test `N=94`, `L4 24 GB`, Greedy) | Regime | Avg Input Tok | Exact Match % (95% CI) | Speed / P95 |
+| :--- | :--- | :---: | :---: | :---: |
+| **`Teacher-27B`** (`qwen3.8:27b`, 0-shot) | Open-Book All-12 | `934.3` | `82.98%` `[74.47–90.43%]` | `44.9 tok/s` / `1,656 ms` |
+| **`Base-Qwen1.5B`** (0-shot) | Open-Book All-12 | `917.3` | `82.98%` `[75.53–90.43%]` | `178.0 tok/s` / `207 ms` |
+| **`Base-Qwen1.5B`** (0-shot, gold schema*) | Oracle 1-Tool* | `230.8` | `89.36%` `[82.98–95.74%]` | `179.4 tok/s` / `183 ms` |
+| **`Base-Qwen1.5B`** (0-shot) | Closed-Book | `73.3` | `5.32%` `[1.06–10.64%]` | `180.9 tok/s` / `195 ms` |
+| **`Base-Llama1B`** (0-shot) | Open-Book / Oracle* / CB | `926.5` / `241.0` / `83.5` | `0.00%` / `43.62%` / `7.45%` | `155–161 tok/s` |
+| **`minfit Qwen-2.5 1.5B` (`with_ref`, `0.92 GB`)** | **Closed-Book (0 lookup)** | **`73.3 (-92.0%)`** | **`85.11%`** `[77.66–91.49%]` | `128.1 tok/s` / `242 ms` |
+| **`minfit Qwen-2.5 1.5B` (`no_inquisitor`, `0.92 GB`)** | **Closed-Book (0 lookup)** | **`73.3 (-92.0%)`** | **`86.17%`** `[78.72–92.55%]` | `128.3 tok/s` / `231 ms` |
+| **`minfit Qwen-2.5 1.5B` (`without_ref`, `0.92 GB`)** | Closed-Book (ungrounded) | `73.3 (-92.0%)` | `82.98%` `[75.53–90.43%]` | `127.4 tok/s` / `242 ms` |
+
+*\*Oracle 1-Tool is handed the single gold tool schema per query (upper-bound reference). `with_ref` vs. `Base-Qwen1.5B-ClosedBook`: **`+79.79 pts` (`+75/-0`, `p = 1.29e-17`)**; vs. `Teacher-27B-OpenBook`: **`+2.13 pts` (`p = 0.7266`)**.*
 
 ```bash
 python examples/tool_calling_benchmark/prepare_tool_calling.py --out-dir data/tool_calling --top-k 12
 minfit run examples/tool_calling_benchmark/experiment_with_ref.yaml --resume
 ```
 
+![Track 1 Public glaive-v2 Benchmark and Val vs Locked-Test Overfitting Audit](docs/figures/fig2_inquisitor_ablation.png)
+
 ---
 
 ## Track 2 — Proprietary Production Benchmark *(Masked Bilingual 10-Role Edge Assistant)*
 
-> **Privacy & IP Masking:** To validate `minfit-llm` on real production complexity, Track 2 evaluates a **proprietary in-production bilingual assistant dataset** with sensitive prompts, user entities, and internal product details masked. It spans **10 distinct roles** (7 structured single-line JSON event roles + 3 non-JSON conversational/language-coaching roles), **2 languages (`English` + `Korean`)**, **7 tones**, single-turn + multi-turn + history-poisoning turns, and optional verified numeric lookup tables. Refinement is capped at **max 2 Inquisitor-Generator DPO loops** (`L0 SFT + max L1–L2`, `patience=1`) to control GPU budget.
+> **Privacy & Scope:** Evaluates a proprietary in-production bilingual assistant dataset with sensitive user strings and product details masked: **10 distinct roles** (7 single-line JSON + 3 prose/language-tutor roles), **English + Korean**, **7 tones**, single-turn + clean multi-turn + adversarial history-poisoning turns.
+> **Clean Split & Judge Separation:** `2,533` train / `60` val / **`200` locked unseen test** (`10 EN + 10 KO` per role, **`exact=0, fuzzy=0` stripped-timestamp overlap**). `gemma4:31b` teacher → `gemma4-e2b`/`e4b` students → model-blind **`qwen3.8:27b`** judge (`--no-reference-answer`, zero teacher-circularity). Refinement capped at **2 DPO+Inquisitor loops** (`patience=1`).
 
-### Role-by-Role Performance *(Archived Pilot, Blind Cross-Family `qwen3.8:27b`, `N=225`, `L40S 48 GB`)*
+### Headline Comparison *(Unseen Locked Test `N=200`, Blind `qwen3.8:27b`, Pure Learned Weights)*
 
-Reporting roles **separately** makes it immediately clear which roles fit comfortably on a small `2.3B–4.5B eff.` edge student vs. which roles need table lookup or cloud routing:
+| Model *(Eff. / Total Params)* | Size | Prompt Tok | Gate-1 % | **Gate-2 % (95% CI)** | EN / KO | In-KB (`n=24`) | Out-of-KB (`n=16`) | Behavioral (`n=160`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`31B` Teacher — Open-Book** | `~19 GB` | `444` | `93.0%` | **`86.50%`** `[81.5–91.0%]` | `85%` / `88%` | **`91.7%`** | `100.0%` | `84.4%` |
+| **`31B` Teacher — Closed-Book** | `~19 GB` | `426` | `93.5%` | **`75.50%`** `[69.0–81.0%]` | `76%` / `75%` | `4.2%` | `100.0%` | `83.8%` |
+| **`Base-E4B` — Open-Book** | `4.97 GB` | `440` | `84.5%` | `62.50%` `[56.0–69.0%]` | `62%` / `63%` | `62.5%` | `87.5%` | `60.0%` |
+| **`Base-E4B` — Closed-Book** | `4.97 GB` | `422` | `87.5%` | `58.00%` `[51.0–65.0%]` | `57%` / `59%` | `4.2%` | `81.3%` | `63.8%` |
+| **`Base-E2B` — Closed-Book / Open-Book** | `3.19 GB` | `422 / 440` | `58.5% / 54.5%` | `35.5% / 33.5%` | `39/32%` | `0.0% / 12.5%` | `37.5% / 31.3%` | `40.6% / 36.9%` |
+| **`Distilled E2B` `Q4_K_M` (`L0` / `L2`)** | `3.19 GB` | **`147 (-66.9%)`** | `96.0% / 96.5%` | **`74.00%`** / `69.00%` | `76/72%` | `33.3% / 29.2%` | `81.3% / 87.5%` | `79.4% / 73.1%` |
+| **`Distilled E4B` `Q4_K_M` (`L0` / `L2`)** | `4.97 GB` | **`147 (-66.9%)`** | **`98.5%`** / `96.5%` | **`81.50%`** / `79.50%` | `83/80%` | `29.2% / 25.0%` | `93.8% / 87.5%` | **`88.1%`** / `86.9%` |
+| **`Distilled E4B` `Q8_0` (`L2`)** | **`7.46 GB`** | **`147 (-66.9%)`** | **`98.5%`** | **`86.00%`** `[81.0–90.5%]` | **`90%` / `82%`** | **`54.2%`** | **`100.0%`** | **`89.4%`** |
 
-| Role *(Output Type)* | N *(EN / KO)* | `31B` Teacher *(Full, Open-Book)* | Base `E4B` *(Full, Open-Book)* | `E4B` *(4.5B / 8.0B, Weights-Only)* | `E2B` *(2.3B / 5.15B, Weights-Only)* | Edge Fit Verdict |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`casual`** *(prose)* | `19` (`13/6`) | `100.0%` | `89.5%` | **`100.0%`** | **`100.0%`** | On-device ready |
-| **`assistant`** *(JSON: cal/task)* | `24` (`14/10`) | `91.7%` | `54.2%` | **`95.8%`** | **`100.0%`** | On-device ready |
-| **`notes`** *(JSON)* | `16` (`8/8`) | `93.8%` | `68.8%` | **`93.8%`** | **`100.0%`** | On-device ready |
-| **`romantic`** *(JSON: diary)* | `23` (`8/15`) | `100.0%` | `47.8%` | **`91.3%`** | **`100.0%`** | On-device ready |
-| **`secrets`** *(JSON: masked vault)* | `14` (`7/7`) | `92.9%` | `35.7%` | **`85.7%`** | `78.6%` | Strong on `4.5B eff.` |
-| **`christian`** *(prose + quotes)* | `23` (`11/12`) | `100.0%` | `95.7%` | `78.3%` | `87.0%` | Quote typos in KO |
-| **`travel`** *(JSON + coords)* | `3` (`2/1`) | `0.0%` | `66.7%` | `66.7%` | `33.3%` | Underpowered (`N=3`; `N=20` next) |
-| **`cal_tracker`** *(JSON + macros)* | `61` (`31/30`) | **`95.1%`** | `44.3%` | `34.4%` | `19.7%` | Dense table → lookup / cloud |
-| **`workout`** *(JSON + MET)* | `42` (`18/24`) | **`85.7%`** | `40.5%` | `26.2%` | `38.1%` | Dense table → lookup / cloud |
-| **`multilingual`** *(2-section tutor)* | *queued* | *Stage 3* | *Stage 3* | *Stage 5* | *Stage 4* | Added to unseen `N=200` test |
-| **Overall** *(155 tok vs. 533 tok)* | `225` (`112/113`) | `92.9%` | `55.6%` | `63.1%` *(EN `68.8%` / KO `57.5%`)* | `63.1%` *(EN `65.2%` / KO `61.1%`)* | **`-71.0%` input tokens** |
+![Pure Learned-Weights Distillation vs 2x2 Open/Closed Baselines on Track 2](docs/figures/fig1_pareto_frontier.png)
 
-### Key Systems & Methodological Findings
+### Stage 5B: Quantization-Selective Forgetting & The Gemma-4 PLE 3-Bit Paradox
 
-1. **Self-judge blindness is real (`κ = 0.245`):** Original `gemma4:31b` self-judging inflated `E4B-L1` from **`63.1%` → `90.2%`**, missing numeric and factual hallucinations caught by blind `qwen3.8:27b`.
-2. **`Q4_K_M` is the clear 4-bit quantization sweet spot:** Shrinks `Q8_0` by **33%** (`7.46 → 4.97 GB`) and speeds decode **1.46×** (`42.3 → 61.8 tok/s`) with minimal loss (`88.4% → 86.6%`). Uniform `Q4_0` silently loses **`-8.9 pts`** on semantic checks despite healthy Gate-1 scores, and `Q3_K_M` collapses to `40.2%` with worse P95 latency.
-3. **Consumer edge GPU fit (`GTX 1060 6 GB`):** `Gemma-4 E4B` `Q4_K_M` runs at **`100%` GPU offload** (`2.96 GB` active VRAM, `28.3 tok/s`, **`2.90×` lower P95 TTFT** from compact prompts), matching L40S quality while the `31B` teacher OOMs.
-4. **Simple routing beats heavy neural routers at low scale:** Deterministic `0 MB` Gate-1 fallback (`<0.2 ms`) or `0.5 MB` Meta+TF-IDF LR (`0.93 ms` P95) remain preferable until clean out-of-sample router probing runs complete.
+Quantizing the **exact same distilled `E4B` weights** reveals that low-bit quantization erases **dense parametric facts long before behavioral/formatting skills**, and that `Q3_K_M` offers **zero size savings** over `Q4_0` on Gemma-4's PLE architecture:
 
-![Blind Cross-Family Judge and Learned-Weights Memorization Boundary](docs/figures/fig1_pareto_frontier.png)
-*(Archived v1 Pilot Figure — will be regenerated after Stages 1–5B)*
+| Quantization | Size (vs. `Q8_0`) | Speed (`L4`) | Gate-1 | **Gate-2 (95% CI)** | Behavioral (`n=160`) | `cal_tracker` (`n=20`) | In-KB Numeric (`n=24`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Q8_0`** | `7.456 GB` (`—`) | `42.4 tok/s` | `98.5%` | **`86.00%`** `[81.0–90.5%]` | **`89.4%`** | **`90.0%`** | **`54.2%`** |
+| **`Q4_K_M`** *(default)* | `4.965 GB` (`-33.4%`) | **`62.0 tok/s` (`1.46×`)** | `96.5%` | **`80.50%`** `[75.0–86.0%]` | **`88.1%`** (`-1.3`) | `55.0%` (`-35.0`) | **`25.0%`** (`-29.2`) |
+| **`Q4_0`** | `4.830 GB` (`-35.2%`) | `66.5 tok/s` | `96.0%` | `78.00%` `[72.0–84.0%]` | `85.0%` | `50.0%` | `20.8%` |
+| **`Q3_K_M`**\* | `4.854 GB` (`-34.9%`) | `70.6 tok/s` | `79.0%` | **`44.00%`** `[37.0–51.0%]` | `48.8%` | `5.0%` | `4.2%` |
 
-![Controlled Inquisitor Ablation and Public glaive-v2 Benchmark](docs/figures/fig2_inquisitor_ablation.png)
-*(Archived v1 Pilot Figure — will be regenerated after Stages 1–5B)*
+*\*`Q3_K_M` also hit 1 Ollama runner HTTP-500 crash during the 200-row sweep.*
 
-![4-Quantization Pareto Cliff and Metadata Router Ablation](docs/figures/fig3_quant_cliff_and_router.png)
-*(Archived v1 Pilot Figure — will be regenerated after Stages 1–5B)*
+![4-Quantization Pareto Frontier and Quantization-Selective Forgetting](docs/figures/fig3_quant_cliff_and_router.png)
 
-**→ Full tables (all 10 roles, EN/KO matrix, all 7 tones), exact McNemar + Holm-Bonferroni, GTX 1060 profiling (`fig4`), and 6-stage re-run plan: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
+### Consumer Edge GPU (`GTX 1060 6 GB`) & All-10-Role Breakdown
+
+On a 6 GB consumer GPU (where the `31B` teacher OOMs), compact prompts cut input tokens by **`70.3%`** (`478.2 → 142.1`), delivering **`2.34×` faster mean TTFT** (`2.90×` P95: `936.7 → 323.0 ms`) at **`100%` GPU offload** (`2.96 GB` active VRAM via `/api/ps`, `27.6 tok/s` decode P50). Across all 10 roles individually, `E4B-Q8_0` scores **`85–100%` on 8 of 10 roles** (including `100%` `assistant`, `95%` `secrets`/`notes`, `90%` `romantic`/`travel`/`cal_tracker`).
+
+![Consumer Edge GPU Profiling on GTX 1060 6 GB and 10-Role Accuracy Heatmap](docs/figures/fig4_edge_gtx1060.png)
+
+**→ Complete tables (all 10 roles, EN/KO matrix, all 7 tones, exact McNemar + Holm-Bonferroni, deterministic judge-arithmetic audit, and historical v1 self-audit appendix): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
+
+---
+
+## Methodological Rigor
+
+Every clean run above enforces five safeguards verified by automated unit tests (`pytest -q`):
+
+1. **Zero-Overlap 3-Way Locked Splits:** `LeakageGuard` strips leading timestamps, ISO dates, and request IDs before exact + Jaccard matching; near-duplicate variants stay grouped in the same split; `val` drives Inquisitor probes, rollback, and selection; **`test` is evaluated once**.
+2. **Explicit `packing=False` SFT:** Eliminates silent final-turn loss masking across packed conversations.
+3. **Strict Cross-Family Zero-Circularity Judging:** Track 2 uses `gemma4:31b` teacher → `gemma4` students → model-blind `qwen3.8:27b` judge (`--no-reference-answer`). A deterministic arithmetic audit of judge failure logs documents conservative false-negatives transparently **without modifying raw judge scores**.
+4. **Greedy Determinism:** `eval_temperature: 0.0` + fixed `seed` across every baseline, student, and quantization sweep.
+5. **Capped Budget & Rollback Hygiene:** Max 2 Inquisitor-Generator DPO loops (`patience=1`), isolated training/export subprocesses, automatic Ollama VRAM eviction, `best_adapter` rollback, and SHA-256 preemption-safe `--resume`.
 
 ---
 
@@ -92,16 +127,13 @@ flowchart LR
     D["Dataset + Opt. Ref DB<br/>(CSV / JSON / JSONL / PDF)"] --> L["Grouped 3-Way Split<br/>(train / val / locked test)"]
     L --> S["Student Ladder<br/>(0.5B -> 72B)"]
     S --> T["Loop 0: QLoRA SFT (packing=False)<br/>Loop 1..2: Inquisitor + DPO on val"]
-    T --> G["GGUF Export<br/>(Q4_K_M + Modelfile)"]
+    T --> G["GGUF Export<br/>(Q8_0 / Q4_K_M + Modelfile)"]
     G --> V["Two-Gate Eval on val<br/>(Gate 1 + Zero-Circ. Gate 2)"]
     V -->|"SLA Met"| F["Single-Shot Eval on<br/>Locked test + Report"]
     V -->|"Escalate / Plateau"| S
 ```
 
-- **3-Way Locked Splits & Hardened Leakage Audit:** `LeakageGuard` strips leading timestamps, ISO dates, and request IDs before exact + Jaccard matching; auto-splits group variants of the same canonical prompt together; `val` drives Inquisitor feedback, rollback, and selection; `test` is evaluated **once** at the end; and `extra_dpo_path` is audited for zero overlap.
-- **Closed-Book Learned-Weights Distillation (Zero Runtime Lookup):** Verified reference tables (`reference_knowledge_path`) are injected **only** into the teacher, Inquisitor, and judge during training/evaluation. Deployed students run pure learned weights with zero runtime retrieval or lookup, mirroring a unified **Closed-Book Student vs. Open-Book Full-Context Baseline** evaluation across both tracks.
-- **Adaptive DPO (Max 2 Loops) & GPU Hygiene:** Explicit **`packing=False`**, isolated training/export subprocesses, automatic Ollama eviction, adaptive `dpo_min_steps` scheduling with TRL-version-safe RPO/NLL regularization, hardware-aware binary search, **`best_adapter` rollback**, and SHA-256 preemption-safe `--resume`.
-- **Unified Two-Gate Verification:** Deterministic Gate-1 checks (JSON schema, repetition, garbled text, echo, length bounds, or custom Python `TaskSpec`) paired with a model-blind Gate-2 judge (`eval_temperature: 0.0`, automatic zero-circularity hiding of teacher answers whenever reference tables exist), emitting Bootstrap/Cluster-Bootstrap 95% CIs, exact McNemar `p`-values with Holm-Bonferroni adjustment, and token-usage telemetry.
+- **Pure Learned-Weights Distillation:** Verified reference tables (`reference_knowledge_path`) are injected **only** into the teacher, Inquisitor, and judge during training/verification. Deployed students run pure learned weights with zero runtime lookup.
 - **Clean Repo Split:** Create or expand synthetic datasets in companion repo [`autogen-datasets`](https://github.com/hrak109/autogen-datasets); `minfit-llm` auto-detects its output folders (`dataset_manifest.json`).
 
 ---
@@ -148,19 +180,6 @@ minfit doctor experiment.yaml                      # preflight config, GPU & end
 minfit run experiment.yaml --resume                # adaptive sizing loop (safe to preempt/resume)
 minfit inspect runs/<name> --status fail           # browse pass/fail eval outputs
 ```
-
----
-
-## Staged Experiment Roadmap (Credit-Saving Flow)
-
-1. **Completed in `main`:** All audit fixes (`packing=False`, grouped 3-way locked splits, timestamp-stripped `LeakageGuard`, hardware-aware binary search, `--resume` DPO recovery, catalog-enforced Inquisitor validation, zero-circularity Gate-2 judge, synonym-deduped balanced `glaive-v2`, `gsm8k` 3-way split, 2-loop cap + `patience=1`).
-2. **Queued Staged GPU Verification (stop & verify after each stage):**
-   - **Stage 0:** Setup + preflight audit tests (`packing=False`, 3-way split) + Ollama `qwen3.8:27b`
-   - **Stage 1:** Open-source `glaive-v2` (12 balanced cluster-split canonical tools, `val=60/test=120`, **Open-Book** All-12 & Oracle 1-Tool + **Closed-Book** baselines for `llama3.2:1b`, `qwen2.5:1.5b`, `qwen3.8:27b` Teacher)
-   - **Stage 2:** Open-source `glaive-v2` (**Closed-Book** pure weights-only `qwen2.5-1.5b`: `with_ref`, `no_inquisitor` plain mined DPO control, `without_ref` + locked-test `L0 SFT` & Open-Book McNemar table)
-   - **Stage 3:** Proprietary 10-role bilingual `multilingual` seed (`gemma4:31b` teacher, strict cross-family separation from `qwen3.8:27b` blind judge) + 3-model `2×2` baselines (`Base-E2B`, `Base-E4B`, `31B`, `--num-ctx 4096`)
-   - **Stage 4–5:** `gemma4-e2b` → `gemma4-e4b` (max 2 DPO+Inq loops each, locked-test `L0 SFT` + best) + final Role × Lang × Tone blind judge + `human_audit_sheet.csv`
-   - **Stage 5B:** Greedy (`temp=0.0`) 4-quantization sweep (`Q8_0 / Q4_K_M / Q4_0 / Q3_K_M`) on locked `N=200` + download bundle
 
 ---
 
