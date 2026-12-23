@@ -106,6 +106,11 @@ class TrainingConfig(BaseModel):
     dpo_batch_size: int = 2
     dpo_grad_accum: int = 4
     quants: list[str] = Field(default_factory=lambda: ["q4_k_m"])
+    imatrix_enabled: bool = False
+    imatrix_calibration_path: str | None = None
+    imatrix_chunks: int = Field(default=48, ge=1)
+    imatrix_ctx: int = Field(default=512, ge=128)
+    imatrix_max_rows: int = Field(default=300, ge=1)
     skip_merged_save: bool = True
     train_final_turn_only: bool = True
     inquisitor_enabled: bool = True

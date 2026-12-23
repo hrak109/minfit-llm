@@ -399,18 +399,171 @@ def run_dpo_training(
         _release_torch_vram(trainer, model, tokenizer)
 
 
+def find_llama_binary(name: str) -> str | None:
+    """Locate llama.cpp binaries (e.g., llama-quantize, llama-imatrix) on PATH or common install dirs."""
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    search_roots = (
+        Path.home() / ".unsloth" / "llama.cpp",
+        Path("/content/llama.cpp"),
+        Path("/usr/local/bin"),
+    )
+    for root in search_roots:
+        if not root.exists():
+            continue
+        direct = root / name
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return str(direct)
+        for cand in root.rglob(name):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+def build_imatrix_calibration_text(source_path: Path, out_txt: Path, max_rows: int = 300) -> Path:
+    """Create a plain-text calibration corpus for llama-imatrix from .txt or .jsonl training data."""
+    out_txt.parent.mkdir(parents=True, exist_ok=True)
+    limit = max(1, int(max_rows))
+    if source_path.suffix.lower() == ".txt":
+        chunks = [p.strip() for p in source_path.read_text(encoding="utf-8", errors="replace").split("\n\n") if p.strip()]
+        out_txt.write_text("\n\n".join(chunks[:limit]), encoding="utf-8")
+        return out_txt
+
+    snippets: list[str] = []
+    for line in source_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        obj = json.loads(s)
+        if not isinstance(obj, dict):
+            continue
+        msgs = obj.get("messages")
+        if isinstance(msgs, list) and msgs:
+            text = "\n".join(str(m.get("content") or "").strip() for m in msgs if isinstance(m, dict) and str(m.get("content") or "").strip())
+        else:
+            p = str(obj.get("prompt") or "").strip()
+            a = str(obj.get("answer") or "").strip()
+            text = "\n".join(part for part in (p, a) if part)
+        if text:
+            snippets.append(text)
+        if len(snippets) >= limit:
+            break
+    out_txt.write_text("\n\n".join(snippets), encoding="utf-8")
+    return out_txt
+
+
+def apply_imatrix_quantization(
+    f16_gguf: Path,
+    out_dir: Path,
+    quants: list[str],
+    calib_txt: Path,
+    *,
+    chunks: int = 48,
+    ctx: int = 512,
+    llama_quant_bin: str | None = None,
+    llama_imat_bin: str | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Quantize an F16 GGUF using Q8_0-calibrated llama-imatrix importance weights.
+
+    Calibrating on Q8_0 avoids F16 activation/weight OOM on 24 GB GPUs while producing
+    importance matrices used to protect high-activation weights during 4-bit rounding.
+    """
+    q_bin = llama_quant_bin or find_llama_binary("llama-quantize")
+    i_bin = llama_imat_bin or find_llama_binary("llama-imatrix")
+    if not q_bin or not i_bin:
+        return {}, ["imatrix_binaries_not_found_fallback_standard"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    q8_calib = out_dir / "_imatrix_calib_q8_0.gguf"
+    imat_dat = out_dir / "_imatrix_calib.dat"
+    exported: dict[str, str] = {}
+    warnings: list[str] = []
+    try:
+        rc_q8 = subprocess.run([q_bin, str(f16_gguf), str(q8_calib), "Q8_0"], check=False).returncode
+        if rc_q8 != 0 or not q8_calib.exists():
+            return {}, ["imatrix_q8_prep_failed_fallback_standard"]
+
+        rc_im = subprocess.run(
+            [
+                i_bin,
+                "-m",
+                str(q8_calib),
+                "-f",
+                str(calib_txt),
+                "-o",
+                str(imat_dat),
+                "-ngl",
+                "99",
+                "-c",
+                str(int(ctx)),
+                "--chunks",
+                str(int(chunks)),
+            ],
+            check=False,
+        ).returncode
+        if rc_im != 0 or not imat_dat.exists():
+            return {}, ["imatrix_calibration_failed_fallback_standard"]
+
+        stem = f16_gguf.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
+        for raw_q in quants:
+            q = raw_q.strip().lower()
+            if not q:
+                continue
+            if q in {"f16", "bf16"}:
+                exported[q] = str(f16_gguf)
+            elif q == "q8_0":
+                dest_q8 = out_dir / f"{stem}-q8_0.gguf"
+                if q8_calib.exists():
+                    shutil.copy2(q8_calib, dest_q8)
+                exported[q] = str(dest_q8)
+            else:
+                dest = out_dir / f"{stem}-imatrix-{q}.gguf"
+                rc = subprocess.run(
+                    [q_bin, "--imatrix", str(imat_dat), str(f16_gguf), str(dest), q.upper()],
+                    check=False,
+                ).returncode
+                if rc == 0 and dest.exists():
+                    exported[q] = str(dest)
+                else:
+                    warnings.append(f"imatrix_quant_failed:{q}")
+        return exported, warnings
+    finally:
+        for tmp_p in (q8_calib, imat_dat):
+            with contextlib.suppress(OSError):
+                if tmp_p.exists():
+                    tmp_p.unlink()
+
+
 def export_to_gguf(
     model_spec: ModelSpec,
     train_cfg: TrainingConfig,
     adapter_dir: Path,
     out_dir: Path,
     quants: list[str] | None = None,
+    calib_path: Path | None = None,
 ) -> dict[str, Any]:
     """Merge LoRA adapter and export quantized GGUF + Ollama Modelfile(s)."""
     t0 = time.perf_counter()
     quant_list = [q.strip().lower() for q in (quants or train_cfg.quants) if q.strip()]
     primary_quant = quant_list[0] if quant_list else "q4_k_m"
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    needs_imatrix = bool(train_cfg.imatrix_enabled) and any(q not in {"f16", "bf16", "q8_0"} for q in quant_list)
+    calib_src: Path | None = None
+    export_warnings: list[str] = []
+    if needs_imatrix:
+        raw_cal = train_cfg.imatrix_calibration_path
+        cand = Path(raw_cal).expanduser() if raw_cal else calib_path
+        if cand is not None and cand.exists():
+            if find_llama_binary("llama-quantize") and find_llama_binary("llama-imatrix"):
+                calib_src = cand
+            else:
+                export_warnings.append("imatrix_binaries_not_found_fallback_standard")
+        else:
+            export_warnings.append("imatrix_calibration_source_missing_fallback_standard")
+
+    export_quant_arg: list[str] | str = "f16" if calib_src is not None else (quant_list if len(quant_list) > 1 else primary_quant)
 
     model = tokenizer = None
     exported: dict[str, str] = {}
@@ -431,7 +584,7 @@ def export_to_gguf(
                 model.save_pretrained_gguf(
                     "export",
                     txt_tok,
-                    quantization_method=quant_list if len(quant_list) > 1 else primary_quant,
+                    quantization_method=export_quant_arg,
                 )
             finally:
                 os.chdir(orig_cwd)
@@ -455,12 +608,51 @@ def export_to_gguf(
         raise RuntimeError(f"GGUF export produced no .gguf files in {out_dir}")
     mmproj_files = [f for f in gguf_files if "mmproj" in f.name.lower()]
     text_gguf_files = [f for f in gguf_files if "mmproj" not in f.name.lower()] or gguf_files
-    export_warnings: list[str] = []
     if model_spec.use_vision_model and not mmproj_files:
         export_warnings.append("vision_projector_dropped_text_only_gguf")
+
+    imatrix_used = False
+    if calib_src is not None:
+        f16_match = [f for f in text_gguf_files if "f16" in f.name.lower() or "bf16" in f.name.lower()]
+        f16_src = f16_match[0] if f16_match else text_gguf_files[0]
+        cal_txt = out_dir / "_imatrix_calib.txt"
+        try:
+            build_imatrix_calibration_text(calib_src, cal_txt, max_rows=train_cfg.imatrix_max_rows)
+            im_exported, im_warns = apply_imatrix_quantization(
+                f16_src,
+                out_dir,
+                quant_list,
+                cal_txt,
+                chunks=train_cfg.imatrix_chunks,
+                ctx=train_cfg.imatrix_ctx,
+            )
+            export_warnings.extend(im_warns)
+            if im_exported:
+                exported.update(im_exported)
+                imatrix_used = True
+        finally:
+            with contextlib.suppress(OSError):
+                if cal_txt.exists():
+                    cal_txt.unlink()
+        if not imatrix_used:
+            # Fallback: quantize directly from F16 without imatrix
+            q_bin = find_llama_binary("llama-quantize")
+            if q_bin:
+                stem = f16_src.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
+                for q in quant_list:
+                    if q in {"f16", "bf16"}:
+                        exported[q] = str(f16_src)
+                    else:
+                        dest = out_dir / f"{stem}-{q}.gguf"
+                        rc = subprocess.run([q_bin, str(f16_src), str(dest), q.upper()], check=False).returncode
+                        if rc == 0 and dest.exists():
+                            exported[q] = str(dest)
+
     for q in quant_list:
-        match = [f for f in text_gguf_files if q in f.name.lower()]
-        chosen = match[0] if match else (text_gguf_files[0] if text_gguf_files else None)
+        chosen: Path | None = Path(exported[q]) if q in exported else None
+        if chosen is None:
+            match = [f for f in text_gguf_files if q in f.name.lower()]
+            chosen = match[0] if match else (text_gguf_files[0] if text_gguf_files else None)
         if chosen:
             exported[q] = str(chosen)
             if unsloth_modelfile_text:
@@ -499,6 +691,7 @@ def export_to_gguf(
         "exported": exported,
         "primary_quant": primary_quant,
         "weights_gb": weights_gb,
+        "imatrix_used": imatrix_used,
         "multimodal_projector_exported": bool(mmproj_files),
         "export_warnings": export_warnings,
         "wall_sec": round(time.perf_counter() - t0, 2),
@@ -545,6 +738,7 @@ def _cli_worker_main() -> None:
             Path(payload["adapter_dir"]),
             Path(payload["out_dir"]),
             quants=payload.get("quants"),
+            calib_path=Path(payload["calib_path"]) if payload.get("calib_path") else None,
         )
     else:
         raise ValueError(f"Unknown worker action: {action}")

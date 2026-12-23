@@ -777,3 +777,72 @@ def test_strict_tie_break_keeps_loop0_when_dpo_ties(tmp_path: Path):
     summary = engine.run()
     assert summary["history"][-1]["decision"] == "marginal_stop"
     assert summary["best_record"]["loop"] == 0
+
+
+def test_imatrix_calibration_text_and_quantization(tmp_path: Path, monkeypatch):
+    from minfit_llm.train import qlora as qlora_mod
+
+    # Defaults on TrainingConfig
+    tcfg = TrainingConfig()
+    assert tcfg.imatrix_enabled is False
+    assert tcfg.imatrix_chunks == 48
+    assert tcfg.imatrix_ctx == 512
+
+    # Build calibration text from JSONL and TXT
+    jl = tmp_path / "train.jsonl"
+    jl.write_text(
+        "\n".join([
+            json.dumps({"messages": [{"role": "user", "content": "Ate apple"}, {"role": "assistant", "content": "95 kcal"}]}),
+            json.dumps({"prompt": "Ran 30m", "answer": "300 kcal"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    out_txt = tmp_path / "calib.txt"
+    qlora_mod.build_imatrix_calibration_text(jl, out_txt, max_rows=10)
+    txt = out_txt.read_text(encoding="utf-8")
+    assert "Ate apple" in txt and "95 kcal" in txt and "Ran 30m" in txt
+
+    # Missing binaries cleanly fall back with warning
+    monkeypatch.setattr(qlora_mod, "find_llama_binary", lambda _name: None)
+    exp_miss, warn_miss = qlora_mod.apply_imatrix_quantization(
+        tmp_path / "model-f16.gguf", tmp_path / "out", ["q4_k_m"], out_txt
+    )
+    assert exp_miss == {} and "imatrix_binaries_not_found_fallback_standard" in warn_miss
+
+    # Mocked llama-quantize / llama-imatrix invocations wire --imatrix cleanly
+    f16 = tmp_path / "model-f16.gguf"
+    f16.write_bytes(b"GGUF")
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, check=False):
+        calls.append(list(cmd))
+        # Create expected output file for each step
+        if cmd[0] == "mock-q" and len(cmd) == 4:
+            Path(cmd[2]).write_bytes(b"Q8")
+        elif cmd[0] == "mock-i" and "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"IMAT")
+        elif cmd[0] == "mock-q" and "--imatrix" in cmd:
+            Path(cmd[4]).write_bytes(b"Q4IMAT")
+
+        class _Proc:
+            returncode = 0
+
+        return _Proc()
+
+    monkeypatch.setattr(qlora_mod.subprocess, "run", _fake_run)
+    exported, warns = qlora_mod.apply_imatrix_quantization(
+        f16,
+        tmp_path / "out_ok",
+        ["q4_k_m", "q8_0"],
+        out_txt,
+        chunks=24,
+        ctx=256,
+        llama_quant_bin="mock-q",
+        llama_imat_bin="mock-i",
+    )
+    assert warns == []
+    assert "q4_k_m" in exported and "q8_0" in exported
+    assert Path(exported["q4_k_m"]).exists() and "imatrix-q4_k_m" in exported["q4_k_m"]
+    assert Path(exported["q8_0"]).exists()
+    assert any("--imatrix" in c for c in calls)
+    assert any(c[0] == "mock-i" and "--chunks" in c and "24" in c for c in calls)

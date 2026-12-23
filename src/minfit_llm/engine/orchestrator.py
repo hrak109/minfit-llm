@@ -247,16 +247,23 @@ class LocalQLoRABackend:
         )
         return Path(res["adapter_dir"])
 
-    def export_student(self, spec: ModelSpec, adapter_dir: Path, out_dir: Path, tag: str) -> tuple[str, float]:
-        res = run_in_subprocess(
-            "export",
-            {
-                "model_spec": asdict(spec),
-                "train_cfg": self.config.training.model_dump(mode="json"),
-                "adapter_dir": str(adapter_dir),
-                "out_dir": str(out_dir),
-            },
-        )
+    def export_student(
+        self,
+        spec: ModelSpec,
+        adapter_dir: Path,
+        out_dir: Path,
+        tag: str,
+        calib_path: Path | None = None,
+    ) -> tuple[str, float]:
+        payload: dict[str, Any] = {
+            "model_spec": asdict(spec),
+            "train_cfg": self.config.training.model_dump(mode="json"),
+            "adapter_dir": str(adapter_dir),
+            "out_dir": str(out_dir),
+        }
+        if calib_path is not None:
+            payload["calib_path"] = str(calib_path)
+        res = run_in_subprocess("export", payload)
         if self.config.student_inference.provider == "ollama":
             scratch_bin = Path(os.environ.get("SCRATCH", str(Path.home() / "scratch"))) / "ollama" / "bin" / "ollama"
             local_bin = Path.home() / ".local" / "ollama" / "bin" / "ollama"
@@ -1008,7 +1015,12 @@ class AdaptiveSizingEngine:
             self._free_ollama_vram(extra_tag=best_tag or None)
             if hasattr(self.backend, "_last_export_warnings"):
                 self.backend._last_export_warnings = []
-            served_tag, weights_gb = self.backend.export_student(spec, current_adapter, loop_dir / "gguf", tag)
+            if isinstance(self.backend, LocalQLoRABackend):
+                served_tag, weights_gb = self.backend.export_student(
+                    spec, current_adapter, loop_dir / "gguf", tag, calib_path=bundle.train_path
+                )
+            else:
+                served_tag, weights_gb = self.backend.export_student(spec, current_adapter, loop_dir / "gguf", tag)
             export_warnings = list(getattr(self.backend, "_last_export_warnings", []) or [])
             ev = self._evaluate_served_model(served_tag, eval_rows)
 
