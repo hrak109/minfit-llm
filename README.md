@@ -20,24 +20,24 @@ Give `minfit-llm` a dataset, optional verified reference knowledge (data), and h
 ### Quick Definitions (How We Measure Everything)
 
 - **Open-Book vs. Closed-Book:**
-  - **Open-Book:** Task prompt **plus** injected reference knowledge (data) at inference time (`415–934` input tokens).
-  - **Closed-Book:** **No runtime reference knowledge (data) lookup** — the model relies purely on its learned weights. Untuned `Base` and `Teacher` closed-book baselines receive the full task instructions (`~400` tokens) without reference knowledge, while `MinFit` closed-book students run on a compact prompt (`73–148` tokens).
+  - **Open-Book:** Task prompt **plus** injected reference knowledge (data) at inference time (`~415–419` input tokens in our benchmark below).
+  - **Closed-Book:** **No runtime reference knowledge (data) lookup** — the model relies purely on its learned weights. Untuned `Base` and `Teacher` closed-book baselines receive the full task instructions (`~400` tokens) without reference knowledge, while `MinFit` closed-book students run on a compact prompt (`~148` tokens).
 - **Two-Gate Evaluation (every model is graded identically, greedy `temperature=0.0`):**
-  - **Gate 1 (Deterministic, 0 ms):** Automated code checks — valid JSON syntax & required keys, no repetition/garbled output/prompt echo, exact tool-call or math match, and optional reference knowledge numerical value tolerance verification (`validation.numeric_tolerance_pct`, default `±20%`).
+  - **Gate 1 (Deterministic, 0 ms):** Automated code checks — valid JSON syntax & required keys, no repetition/garbled output/prompt echo, custom deterministic rules, and optional reference knowledge numerical value tolerance verification (`validation.numeric_tolerance_pct`, default `±20%`).
   - **Gate 2 (Semantic Judge, optional):** An independent LLM (recommended from a different model family than your teacher and students to prevent self-judge bias) that uses your reference knowledge (data) (when provided, without seeing any teacher reference answer) to grade factual accuracy, tone, language, and completeness on responses that clear Gate 1.
 - **Model Naming:** **`Base`** = untuned off-the-shelf model · **`Teacher`** = larger reference model · **`MinFit`** = student model fine-tuned with `minfit-llm`. All default exports are **4-bit `Q4_K_M` GGUF**.
 
-### Experimental Setup (Models, Reference DB & Settings Used Below)
+### Experimental Setup (Models, Reference Knowledge & Settings Used Below)
 
-`minfit-llm` is **model-agnostic** (works with any Ollama, vLLM, or OpenAI-compatible model). The benchmark results below use the specific experimental setup in the table; additional experiments on more open, reproducible datasets will be added in future updates.
+`minfit-llm` is **model-agnostic** (works with any Ollama, vLLM, or OpenAI-compatible model). The benchmark results below use the specific experimental setup in the table; **full end-to-end reproducible benchmarks on open, public datasets are actively in progress and will be added in upcoming updates.**
 
-| Component | Production Assistant Benchmark *(Main)* | Public Benchmarks *(Reproducible)* |
-| :--- | :--- | :--- |
-| **Teacher Model** | `gemma4:31b` | `qwen3.8:27b` |
-| **Student Models** | `Gemma-4 E2B` (`2.3B` active / `5.15B` total), `Gemma-4 E4B` (`4.5B` active / `8.0B` total) | `Qwen-2.5 1.5B` (`1.5B`) |
-| **Gate-2 Judge** | Cross-family `qwen3.8:27b` *(zero shared family with `gemma4`)* | *None* (100% deterministic Gate 1) |
-| **Reference Knowledge (data)** *(train/eval only)* | Verified USDA/MFDS nutrition & MET exercise reference knowledge (data) (`±20%` Python verifier) | 12-tool canonical JSON schema catalog |
-| **Decoding & Hardware** | Greedy `temperature=0.0`, `seed=42` · `A100 40 GB` | Greedy `temperature=0.0`, `seed=42` · `L4 24 GB` |
+| Component | Production Assistant Benchmark *(Main)* |
+| :--- | :--- |
+| **Teacher Model** | `gemma4:31b` |
+| **Student Models** | `Gemma-4 E2B` (`2.3B` active / `5.15B` total), `Gemma-4 E4B` (`4.5B` active / `8.0B` total) |
+| **Gate-2 Judge** | Cross-family `qwen3.8:27b` *(zero shared family with `gemma4`)* |
+| **Reference Knowledge (data)** *(train/eval only)* | Verified USDA/MFDS nutrition & MET exercise reference knowledge (data) (`±20%` Python verifier) |
+| **Decoding & Hardware** | Greedy `temperature=0.0`, `seed=42` · `A100 40 GB` |
 
 ---
 
@@ -48,7 +48,6 @@ Give `minfit-llm` a dataset, optional verified reference knowledge (data), and h
 | **4-Bit Edge Flagship (`MinFit Gemma-4 E4B`)** | **`84.5%`** with built-in `llama-imatrix` (`81.0%` standard `Q4_K_M`, **`4.97 GiB`**) — **+20.5 pts** over untuned `Base Gemma-4 E4B` Open-Book (`64.0%`), matching `Teacher Gemma-4 31B` Closed-Book (`85.5%`) while cutting Open-Book prompt length by **65%** (`419 → 148` tokens; `-63%` vs. Closed-Book `401` tokens). |
 | **Ultra-Compact Edge (`MinFit Gemma-4 E2B`)** | **`77.5%`** (`Q4_K_M`, **`3.19 GiB`**, `2.3B` active) — beats a **2× larger untuned `Base Gemma-4 E4B` Open-Book** (`64.0%`) by **+13.5 pts**. |
 | **High-Precision Option (`MinFit Gemma-4 E4B Q8_0`)** | **`88.5%`** (`Q8_0`, **`7.46 GiB`**) — **+3.0 pts** above `Teacher Gemma-4 31B` Closed-Book (`85.5%`) with **2.8× higher Ref-Knowledge Recall** (`70.8%` vs. `25.0%`), and within **3.5 pts** of `Teacher Gemma-4 31B` Open-Book (`92.0%`). |
-| **Public Tool Calling (`MinFit Qwen-2.5 1.5B`)** | **`85.1%`** (`Q4_K_M`, **`0.92 GiB`**) Closed-Book using **92% fewer input tokens** (`934 → 73`) — matching/exceeding 18× larger `Teacher Qwen-3.8 27B` Open-Book (`83.0%`). |
 
 *Full 95% bootstrap confidence intervals, exact McNemar `p`-values, per-role/per-tone tables, and ablations are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).*
 
@@ -107,29 +106,14 @@ To isolate quantization effects cleanly, all 6 rows below quantize the **exact s
 
 ---
 
-## Public Reproducible Benchmarks *(1-Command Repro, Gate 1 Only)*
+## Open Reproducible Benchmarks *(In Progress)*
 
-Anyone can reproduce these using public Apache-2.0 datasets with **zero LLM judge**:
+> **More experiments on open, reproducible datasets are on the way.**
+> Full end-to-end benchmarks using public datasets are actively underway and will be added here in upcoming updates. Rather than reporting simplified schema-only fine-tuning, the upcoming open suite is designed to exercise the complete `minfit-llm` stack end-to-end: genuine **teacher-to-student distillation**, non-trivial **reference knowledge (data) grounding**, and **Two-Gate verification** (deterministic Gate 1 + cross-family semantic Gate 2).
 
-- **Function Calling ([`examples/tool_calling_benchmark/`](examples/tool_calling_benchmark/)):** Built from `glaiveai/glaive-function-calling-v2` — everyday user requests (e.g., currency conversion, loan/BMI/tip calculators, movie/restaurant search) that must output the exact JSON tool name and arguments across **12 distinct tools**. Deduplicated and template-clustered before splitting: **`467` train / `47` val / `94` unseen test** (`0` overlap).
-- **Math Reasoning ([`examples/gsm8k_benchmark/`](examples/gsm8k_benchmark/)):** Multi-step grade-school word problems from `openai/gsm8k` ending with exact answer `#### <number>` (`1,000` train / `200` val / `250` unseen test). *(Untuned baselines: `40.0%` `Llama-3.2 1B`, `39.2%` `Qwen-2.5 1.5B`; full training script included.)*
+In the meantime, you can verify the pipeline end-to-end in 2 seconds with zero GPU using the included demo (`python examples/receipt_extractor/run_demo.py`), or explore starter task templates in [`examples/`](examples/).
 
-| Model | Params | Quant / Size | Prompt Mode | Avg Input Tok | **Exact Match** | Speed / P95 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Teacher Qwen-3.8 27B`** | `27B` | `Q4_K_M` | Open-Book | `934` | `83.0%` | `44.9 tok/s` / `1,656 ms` |
-| **`Base Qwen-2.5 1.5B`** | `1.5B` | `Q4_K_M` | Open-Book | `917` | `83.0%` | `178.0 tok/s` / `207 ms` |
-| **`MinFit Qwen-2.5 1.5B`** | **`1.5B`** | **`Q4_K_M · 0.92 GiB`** | **Closed-Book** | **`73 (-92%)`** | **`85.1%`** | `128.1 tok/s` / `242 ms` |
-
-*Upper-bound Oracle reference (handed only the single gold tool schema per query): `Base Qwen-2.5 1.5B` = `89.4%` (`231 tok`, `183 ms` P95). Untuned closed-book `Base Qwen-2.5 1.5B` (`5.3%`) is omitted from the table because without the 12 tool names/keys in its prompt an untuned model can only guess exact API names; see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#part-a--reproducible-open-source-benchmarks-apache-20-deterministic-zero-llm-judge) for all raw baselines and the 3-arm ablation (`83.0%–86.2%`).*
-
-```bash
-python examples/tool_calling_benchmark/prepare_tool_calling.py --out-dir data/tool_calling --top-k 12
-minfit run examples/tool_calling_benchmark/experiment_with_ref.yaml --resume
-```
-
-![Public glaive-v2 Benchmark and Val vs Locked-Test Selection Audit](docs/figures/fig2_inquisitor_ablation.png)
-
-**→ Complete tables (95% CIs, exact McNemar `p`-values, all 10 roles, EN/KO matrix, all 7 tones, verifier-vs-judge audit, and forensic appendix): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
+**→ Complete Production Assistant tables (95% CIs, exact McNemar `p`-values, all 10 roles, EN/KO matrix, all 7 tones, verifier-vs-judge audit, and forensic appendix): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
 
 ---
 
