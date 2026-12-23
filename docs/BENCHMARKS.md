@@ -1,6 +1,6 @@
 # Empirical Benchmarks & Methodological Audit
 
-Complete locked-test evaluation results organized into **two clearly separated tracks** — (A) **Reproducible Open-Source Benchmarks** and (B) **Proprietary Production Benchmark (Masked Bilingual 10-Role Edge Assistant, `v2.4`)** — alongside exact statistical tests, 6-quantization + `imatrix` sweep, consumer edge GPU profiling, deterministic verifier vs. LLM-judge audit, and a collapsed historical v1 self-audit appendix ([back to README](../README.md)).
+Complete locked-test evaluation results organized into **two clearly separated tracks** — (A) **Reproducible Open-Source Benchmarks** and (B) **Proprietary Production Benchmark (Masked Bilingual 10-Role Edge Assistant, `v2.4`)** — alongside exact statistical tests, 6-quantization + `imatrix` sweep, deterministic verifier vs. LLM-judge audit, and a collapsed historical v1 self-audit appendix ([back to README](../README.md)).
 
 > [!NOTE]
 > **Experimental Setup:** All headline numbers below come from our clean, greedy (`temperature=0.0`), 3-way locked-test suite with **`gemma4:31b`** as the teacher, **`qwen3.8:27b`** as the independent cross-family judge (`--no-reference-answer`, paired with the deterministic Python `±20%` `In-KB` verifier), and student models spanning `1.2B–4.5B` effective parameters (`Llama-3.2 1B`, `Qwen-2.5 1.5B`, `Gemma-4 E2B` `[2.3B eff. / 5.15B total]`, `Gemma-4 E4B` `[4.5B eff. / 8.0B total]`). **Zero runtime lookup:** deployed students run pure learned weights. `minfit-llm` itself is model-agnostic.
@@ -175,18 +175,7 @@ minfit run examples/gsm8k_benchmark/experiment.yaml --resume
 
 ![6-Quantization + imatrix Pareto Frontier and Selective Forgetting](figures/fig3_quant_cliff_and_router.png)
 
-### B.7 Consumer Edge GPU Profiling (`GTX 1060 6 GB`)
-
-Profiled a `4.965 GiB` `Gemma-4 E4B` `Q4_K_M` text-only GGUF checkpoint (from an earlier `v2.1` run sharing the identical `4.965 GiB` Gemma-4 E4B `Q4_K_M` architecture; `31B` teacher OOMs on `6 GB`) on `N=25` stratified prompts from the unseen 10-role test set (`num_ctx=2048`). Because Gemma-4's runtime places `~2.3 GB` of Per-Layer Embedding (PLE) lookup tables in host RAM, **`100.0%` of active transformer layers (`2.957 GB` via `/api/ps`, `4,969 MiB` peak `nvidia-smi`)** offload cleanly onto the 6 GB GPU:
-
-| Prompt Regime (`N=25`, GTX 1060 6 GB) | Avg Tokens | Prefill P50 / P95 | TTFT P50 / P95 (Mean) | Decode P50 | E2E P50 / P95 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Compact Student Prompt** | **`142.1 (-70.3%)`** | **`207.6 / 289.9 ms`** | **`252.0 / 323.0 ms`** (`250.6 ms`) | **`27.6 tok/s`** | **`4.37 / 13.47 s`** |
-| **Full Teacher + Ref Prompt** | `478.2` | `489.9 / 908.1 ms` | `509.5 / 936.7 ms` (`587.4 ms`) | `27.0 tok/s` | `5.19 / 11.03 s` |
-
-![Consumer Edge GPU Profiling on GTX 1060 6 GB and v2.4 10-Role Accuracy Heatmap](figures/fig4_edge_gtx1060.png)
-
-### B.8 Deterministic Verifier vs. LLM-Judge Audit & Human Audit Protocol
+### B.7 Deterministic Verifier vs. LLM-Judge Audit & Human Audit Protocol
 
 All reported Gate-2 scores above use raw, **unmodified** `qwen3.8:27b` verdicts. In `v2.4`, **100% of `In-KB` numeric rows (`py_unchecked = 0` across all 10 models)** passed through the deterministic Python `±20%` verifier before the LLM judge. Still, on `1–5` rows per model where Python **passed** the math and injected `[DETERMINISTIC PYTHON ARITHMETIC VERIFIED]`, `qwen3.8:27b` overrode the instruction — catching real non-arithmetic issues (e.g., `2 min` vs. `1.5 min` plank duration) alongside occasional false-negative math hallucinations (e.g., `"769 vs 766 exceeds ±20%"`):
 
@@ -205,7 +194,7 @@ All reported Gate-2 scores above use raw, **unmodified** `qwen3.8:27b` verdicts.
 
 *(Judge parse noise disclosure: exactly `1/200` (`0.5%`) row — `row_idx=33`, Korean `workout` — returned `judge_json_decode_error` / `judge_unparseable_output` on `v2.4-E4B-L0-Locked`, `v2.4-E4B-Locked`, and `E4B-Q4_K_M`; all other 13 evaluated runs including `E4B-L0 Q8_0`, `Q8_0`, `Q5_K_M`, `imatrix-Q4_K_M`, `Q4_0`, and all baselines had `0/200` judge parse errors. A 40-row model-blind `v2.4` human audit sheet `human_audit_sheet.csv` is archived alongside a deterministic scorer for human-vs-judge agreement and Cohen's κ calibration; **no synthetic/LLM labels are substituted** for human ratings — status: `0/40` human-scored.)*
 
-### B.9 Limitations & Open Notes
+### B.8 Limitations & Open Notes
 
 - **Quantization noise can mask DPO checkpoint ranking:** On `v2.4`, naive `Q4_K_M` degraded `E4B` by `-11.0 pts` vs. `L0 Q8_0` — larger than the `SFT → DPO` delta itself. Evaluating loop selection at `Q8_0` or `imatrix-Q4_K_M` avoids premature loop discard.
 - **Single-seed training & finite eval sample size:** Fine-tuning used a single fixed seed (`seed=42`) on a single GPU; Track 1 (`N=94`) and Track 2 (`N=200`) report exact McNemar tests and 2,000-resample bootstrap 95% CIs to reflect finite-sample uncertainty.
