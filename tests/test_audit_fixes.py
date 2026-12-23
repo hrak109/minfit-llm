@@ -734,3 +734,46 @@ def test_effective_judge_workers_fallback_and_override():
 
     cfg_floor = ExperimentConfig(name="jw-floor", workers=1, judge_workers=0)
     assert cfg_floor.effective_judge_workers() == 1
+
+
+def test_validation_config_numeric_tolerance_pct():
+    cfg_default = ValidationConfig()
+    assert cfg_default.numeric_tolerance_pct == 20.0
+
+    cfg_custom = ValidationConfig(numeric_tolerance_pct=10.0)
+    assert cfg_custom.numeric_tolerance_pct == 10.0
+
+
+def test_strict_tie_break_keeps_loop0_when_dpo_ties(tmp_path: Path):
+    tr_p = tmp_path / "train.jsonl"
+    ev_p = tmp_path / "eval.jsonl"
+    tr_p.write_text(json.dumps({"prompt": "alpha train item", "answer": "OK"}) + "\n", encoding="utf-8")
+    ev_p.write_text(
+        "\n".join(json.dumps({"prompt": f"eval item {i}", "answer": "OK"}) for i in range(2)) + "\n",
+        encoding="utf-8",
+    )
+
+    class _FlatBackend(_ThreeWayFakeBackend):
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            # Both Loop 0 and Loop 1 score identically (50% = 1/2), so Loop 1 must NOT overwrite Loop 0
+            last_u = messages[-1]["content"]
+            return ("OK" if "item 0" in last_u else "NO"), 50.0
+
+    cfg = ExperimentConfig(
+        name="tie-break-l0",
+        output_dir=str(tmp_path / "run"),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(tr_p), eval_path=str(ev_p)),
+        validation=ValidationConfig(required_patterns=["^OK$"], semantic_judge=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=5000.0,
+            max_loops_per_model=3,
+            min_marginal_gain_pct=1.0,
+            patience=1,
+        ),
+    )
+    engine = AdaptiveSizingEngine(cfg, backend=_FlatBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None)
+    summary = engine.run()
+    assert summary["history"][-1]["decision"] == "marginal_stop"
+    assert summary["best_record"]["loop"] == 0

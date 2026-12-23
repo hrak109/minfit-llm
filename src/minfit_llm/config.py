@@ -82,6 +82,8 @@ class ValidationConfig(BaseModel):
     eval_temperature: float = 0.0
     # None = auto (False when reference_context is non-empty to prevent teacher-answer circularity)
     include_reference_answer_in_judge: bool | None = None
+    # Optional tolerance (%) passed to TaskSpec.verify_numeric_facts() domain plugins
+    numeric_tolerance_pct: float = Field(default=20.0, ge=0.0, le=100.0)
 
 
 class TrainingConfig(BaseModel):

@@ -1085,14 +1085,18 @@ class AdaptiveSizingEngine:
                 export_warnings=export_warnings,
             )
             history.append(rec)
-            loop_best = best_rec if (best_rec and best_rec.pass_rate_pct > rec.pass_rate_pct) else rec
+            loop_best = (
+                best_rec
+                if (best_rec and best_rec.loop >= 0 and best_rec.pass_rate_pct >= rec.pass_rate_pct and decision != "SLA_MET")
+                else rec
+            )
             self._persist_reports(bundle, history, rec if decision == "SLA_MET" else None, loop_best)
             self.progress(
                 f"[{spec.key} | Loop {loop_idx} ({loop_type})] Pass={ev.pass_rate_pct}% [{ev.ci_low_pct}-{ev.ci_high_pct}%] "
                 f"| Speed={ev.avg_tokens_per_sec} tok/s | P95={ev.p95_latency_ms}ms | Size={weights_gb}GB -> {decision}"
             )
 
-            if best_rec is None or best_rec.loop < 0 or ev.pass_rate_pct >= best_rec.pass_rate_pct:
+            if best_rec is None or best_rec.loop < 0 or ev.pass_rate_pct > best_rec.pass_rate_pct or decision == "SLA_MET":
                 prev_best_tag = best_tag
                 best_rec = rec
                 best_tag = served_tag
@@ -1103,7 +1107,7 @@ class AdaptiveSizingEngine:
             elif served_tag != best_tag and hasattr(self.backend, "cleanup_tag"):
                 self.backend.cleanup_tag(served_tag)
 
-            if ev.pass_rate_pct >= self._overall_best_pass_rate:
+            if ev.pass_rate_pct > self._overall_best_pass_rate or decision == "SLA_MET":
                 self._overall_best_pass_rate = ev.pass_rate_pct
                 shutil.copyfile(loop_eval_path, self.run_dir / "eval_outputs.jsonl")
 
