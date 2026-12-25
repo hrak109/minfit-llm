@@ -882,7 +882,7 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     assert kw["ref_adapter_name"] == "ref" and kw["model_adapter_name"] == "default"
     assert m.active == "default" and m._p.requires_grad is False
 
-    # 1b. TRL 1.20.0+ path (no ref_adapter_name in DPOConfig; DPOTrainer uses adapter_name="ref" from peft_config)
+    # 1b. TRL 1.20.0+ path (DPOTrainer.__init__ auto-clones active "default" adapter -> "ref")
     class _CfgTRL1:
         def __init__(self, beta=0.1):
             pass
@@ -895,10 +895,8 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     kw_trl1, mode_trl1 = attach_frozen_sft_ref_adapter(
         m_trl1, tmp_path / "sft", {}, _CfgTRL1, trainer_cls=_TrainerTRL1
     )
-    assert mode_trl1 == "frozen_sft_adapter"
-    assert m_trl1.loaded == [(str(tmp_path / "sft"), "ref", False)]
-    assert m_trl1._p.requires_grad is False
-    assert m_trl1.active == "default"
+    assert mode_trl1 == "trl_native_ref_pending"
+    assert m_trl1.loaded == []  # Must NOT pre-load "ref" and collide with DPOTrainer.__init__
     assert "ref_adapter_name" not in kw_trl1
 
     # 2. Config without ref_adapter_name honestly warns (precompute_ref_log_probs still uses disable_adapter() on PEFT)
@@ -1453,3 +1451,53 @@ def test_inquisitor_runs_all_teacher_calls_before_any_judge_call():
     )
     assert len(probes) == 3
     assert events == ["teacher_solve", "teacher_solve", "teacher_solve", "judge_verify", "judge_verify", "judge_verify"]
+
+
+def test_export_to_gguf_keeps_f16_and_imatrix_scratch_in_tmpdir(tmp_path: Path, monkeypatch):
+    from minfit_llm.train import qlora
+
+    out_dir = tmp_path / "drive_out"
+    scratch_dir = tmp_path / "local_nvme_scratch"
+    calib_jsonl = tmp_path / "train.jsonl"
+    calib_jsonl.write_text(
+        json.dumps({"prompt": "sample food", "answer": "200 kcal", "category": "cal_tracker"}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MINFIT_GGUF_TMPDIR", str(scratch_dir))
+
+    seen_imat_out_dirs: list[Path] = []
+
+    class _FakeModel:
+        def save_pretrained_gguf(self, name, tok, quantization_method=None):
+            Path(f"{name}_gguf").mkdir(exist_ok=True)
+            (Path(f"{name}_gguf") / "gemma-4-E2B-it.F16.gguf").write_bytes(b"f16data")
+            (Path(f"{name}_gguf") / "Modelfile").write_text("FROM ./gemma-4-E2B-it.F16.gguf\n", encoding="utf-8")
+
+    monkeypatch.setattr(qlora, "load_trainable_model", lambda *_a, **_kw: (_FakeModel(), object(), None))
+    monkeypatch.setattr(qlora, "find_llama_binary", lambda n: f"/fake/{n}")
+
+    def _fake_imatrix(f16_gguf, stage_dir, quants, calib_txt, **_kw):
+        seen_imat_out_dirs.append(Path(stage_dir))
+        dest = Path(stage_dir) / "gemma-4-E2B-it-imatrix-q4_k_m.gguf"
+        dest.write_bytes(b"q4imat")
+        return {"q4_k_m": str(dest)}, []
+
+    monkeypatch.setattr(qlora, "apply_imatrix_quantization", _fake_imatrix)
+
+    res = qlora.export_to_gguf(
+        MODEL_REGISTRY["gemma4-e2b"],
+        TrainingConfig(quants=["q4_k_m"], imatrix_enabled=True),
+        tmp_path / "adapter",
+        out_dir,
+        quants=["q4_k_m"],
+        calib_path=calib_jsonl,
+    )
+    assert res["imatrix_used"] is True
+    assert seen_imat_out_dirs and str(seen_imat_out_dirs[0]).startswith(str(scratch_dir.resolve()))
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "Modelfile",
+        "Modelfile.q4_k_m",
+        "gemma-4-E2B-it-imatrix-q4_k_m.gguf",
+    ]
+    assert list(scratch_dir.iterdir()) == []
+    assert "FROM ./gemma-4-E2B-it-imatrix-q4_k_m.gguf" in (out_dir / "Modelfile").read_text(encoding="utf-8")

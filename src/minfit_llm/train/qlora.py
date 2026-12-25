@@ -326,7 +326,12 @@ def attach_frozen_sft_ref_adapter(
     params = inspect.signature(cfg_cls.__init__).parameters
     has_cfg_ref_param = "ref_adapter_name" in params
     has_trl_native_ref = _trainer_supports_named_ref_adapter(trainer_cls)
-    if hasattr(model, "load_adapter") and (has_cfg_ref_param or has_trl_native_ref):
+    # TRL 1.20.0+ / Unsloth automatically clones the active "default" adapter into "ref" inside
+    # DPOTrainer.__init__ and runs `_unsloth_complete_reference_adapter(model)`. Pre-loading "ref"
+    # raises ValueError("Adapter with name 'ref' already exists."), so defer creation to DPOTrainer.
+    if not has_cfg_ref_param and has_trl_native_ref and hasattr(model, "load_adapter"):
+        return out, "trl_native_ref_pending"
+    if hasattr(model, "load_adapter") and has_cfg_ref_param:
         raw_active = getattr(model, "active_adapter", "default")
         if isinstance(raw_active, (list, tuple)):
             active = str(raw_active[0]) if raw_active else "default"
@@ -465,9 +470,8 @@ def run_dpo_training(
         dpo_cfg_kwargs, ref_mode = attach_frozen_sft_ref_adapter(
             model, sft_adapter_dir, dpo_cfg_kwargs, DPOConfig, trainer_cls=DPOTrainer
         )
-        peft_ref_loaded = REF_ADAPTER_NAME in (getattr(model, "peft_config", None) or {})
         print(
-            f"[DPO] ref_mode={ref_mode} | peft_ref_loaded={peft_ref_loaded} | "
+            f"[DPO] pre_init_ref_mode={ref_mode} | "
             f"epochs={eff_epochs} | grad_accum={eff_grad_accum} | pairs={len(ds)}",
             flush=True,
         )
@@ -481,12 +485,19 @@ def run_dpo_training(
             **{tok_kw: txt_tok},
         )
         trainer.is_vision_model = False
+        t_model = getattr(trainer, "model", None)
+        m_keys = sorted((getattr(model, "peft_config", None) or {}).keys())
+        tm_keys = sorted((getattr(t_model, "peft_config", None) or {}).keys()) if t_model is not None else []
+        peft_ref_loaded = (REF_ADAPTER_NAME in m_keys) or (REF_ADAPTER_NAME in tm_keys)
+        if ref_mode == "trl_native_ref_pending":
+            ref_mode = "frozen_sft_adapter" if peft_ref_loaded else "peft_base_fallback_warning"
         trainer_ref_name = getattr(trainer, "ref_adapter_name", None) or (
             REF_ADAPTER_NAME if (ref_mode == "frozen_sft_adapter" and peft_ref_loaded) else None
         )
         print(
-            f"[DPO] trainer.ref_adapter_name={trainer_ref_name} | "
-            f"peft_ref_loaded={peft_ref_loaded} | "
+            f"[DPO] ref_mode={ref_mode} | peft_ref_loaded={peft_ref_loaded} | "
+            f"peft_keys={m_keys} | trainer_peft_keys={tm_keys} | "
+            f"trainer.ref_adapter_name={trainer_ref_name} | "
             f"trainer.model_adapter_name={getattr(trainer, 'model_adapter_name', None)} | "
             f"trainer.ref_model_is_none={getattr(trainer, 'ref_model', None) is None}",
             flush=True,
@@ -499,7 +510,7 @@ def run_dpo_training(
         trainer.train()
 
         # Remove frozen reference adapter before saving so final_dir holds only the trained adapter
-        if ref_mode == "frozen_sft_adapter" and hasattr(model, "delete_adapter"):
+        if (peft_ref_loaded or ref_mode == "frozen_sft_adapter") and hasattr(model, "delete_adapter"):
             with contextlib.suppress(Exception):
                 model.delete_adapter(REF_ADAPTER_NAME)
         if hasattr(model, "set_adapter"):
@@ -722,16 +733,25 @@ def export_to_gguf(
     model = tokenizer = None
     exported: dict[str, str] = {}
     unsloth_modelfile_text: str | None = None
-    try:
-        model, tokenizer, _ = load_trainable_model(model_spec, train_cfg, adapter_dir=str(adapter_dir))
-        txt_tok = getattr(tokenizer, "tokenizer", tokenizer)
-        tmp_parent = os.environ.get("MINFIT_GGUF_TMPDIR", "").strip()
-        if tmp_parent:
-            Path(tmp_parent).mkdir(parents=True, exist_ok=True)
-            gguf_tmp_dir = str(Path(tmp_parent).resolve())
-        else:
-            gguf_tmp_dir = str(out_dir.resolve())
-        with tempfile.TemporaryDirectory(prefix="minfit_gguf_", dir=gguf_tmp_dir) as tmp_s:
+    tmp_parent = os.environ.get("MINFIT_GGUF_TMPDIR", "").strip()
+    if tmp_parent:
+        Path(tmp_parent).mkdir(parents=True, exist_ok=True)
+        gguf_tmp_dir = str(Path(tmp_parent).resolve())
+    else:
+        gguf_tmp_dir = str(out_dir.resolve())
+
+    imatrix_used = False
+    keep_f16 = ("f16" in quant_list) or ("bf16" in quant_list)
+    mmproj_files: list[Path] = []
+    # Keep ALL merge / F16 / Q8 / imatrix scratch inside gguf_tmp_dir (local NVMe when MINFIT_GGUF_TMPDIR is set)
+    # so large intermediate GGUFs never thrash or exhaust remote filesystems (e.g., Google Drive FUSE).
+    with tempfile.TemporaryDirectory(prefix="minfit_gguf_", dir=gguf_tmp_dir) as tmp_s:
+        tmp_root = Path(tmp_s)
+        stage_dir = tmp_root / "_stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            model, tokenizer, _ = load_trainable_model(model_spec, train_cfg, adapter_dir=str(adapter_dir))
+            txt_tok = getattr(tokenizer, "tokenizer", tokenizer)
             orig_cwd = os.getcwd()
             try:
                 os.chdir(tmp_s)
@@ -742,36 +762,36 @@ def export_to_gguf(
                 )
             finally:
                 os.chdir(orig_cwd)
-            # Recursively collect any .gguf files and Unsloth's Modelfile (which carries the chat TEMPLATE)
-            for candidate_dir in (Path(tmp_s), out_dir.parent / f"{out_dir.name}_gguf"):
-                if candidate_dir.exists() and candidate_dir.is_dir():
-                    for gf in candidate_dir.rglob("*.gguf"):
-                        dest = out_dir / gf.name
-                        if not dest.exists():
-                            shutil.move(str(gf), str(dest))
-                    if unsloth_modelfile_text is None:
-                        for mf_src in candidate_dir.rglob("Modelfile"):
-                            if mf_src.is_file():
-                                unsloth_modelfile_text = mf_src.read_text(encoding="utf-8", errors="replace")
-                                break
-    finally:
-        _release_torch_vram(model, tokenizer)
+        finally:
+            _release_torch_vram(model, tokenizer)
 
-    gguf_files = sorted(out_dir.glob("*.gguf"))
-    if not gguf_files:
-        raise RuntimeError(f"GGUF export produced no .gguf files in {out_dir}")
-    mmproj_files = [f for f in gguf_files if "mmproj" in f.name.lower()]
-    text_gguf_files = [f for f in gguf_files if "mmproj" not in f.name.lower()] or gguf_files
-    if model_spec.use_vision_model and not mmproj_files:
-        export_warnings.append("vision_projector_dropped_text_only_gguf")
+        # Collect any .gguf files & Unsloth's Modelfile into local stage_dir (never onto out_dir yet)
+        for candidate_dir in (tmp_root, out_dir.parent / f"{out_dir.name}_gguf"):
+            if candidate_dir.exists() and candidate_dir.is_dir():
+                for gf in candidate_dir.rglob("*.gguf"):
+                    if gf.parent.resolve() == stage_dir.resolve():
+                        continue
+                    dest = stage_dir / gf.name
+                    if not dest.exists():
+                        shutil.move(str(gf), str(dest))
+                if unsloth_modelfile_text is None:
+                    for mf_src in candidate_dir.rglob("Modelfile"):
+                        if mf_src.is_file():
+                            unsloth_modelfile_text = mf_src.read_text(encoding="utf-8", errors="replace")
+                            break
 
-    imatrix_used = False
-    keep_f16 = ("f16" in quant_list) or ("bf16" in quant_list)
-    try:
+        gguf_files = sorted(stage_dir.glob("*.gguf"))
+        if not gguf_files:
+            raise RuntimeError(f"GGUF export produced no .gguf files in {stage_dir}")
+        mmproj_files = [f for f in gguf_files if "mmproj" in f.name.lower()]
+        text_gguf_files = [f for f in gguf_files if "mmproj" not in f.name.lower()] or gguf_files
+        if model_spec.use_vision_model and not mmproj_files:
+            export_warnings.append("vision_projector_dropped_text_only_gguf")
+
         if calib_src is not None:
             f16_match = [f for f in text_gguf_files if "f16" in f.name.lower() or "bf16" in f.name.lower()]
             f16_src = f16_match[0] if f16_match else text_gguf_files[0]
-            cal_txt = out_dir / "_imatrix_calib.txt"
+            cal_txt = stage_dir / "_imatrix_calib.txt"
             try:
                 build_imatrix_calibration_text(
                     calib_src,
@@ -781,7 +801,7 @@ def export_to_gguf(
                 )
                 im_exported, im_warns = apply_imatrix_quantization(
                     f16_src,
-                    out_dir,
+                    stage_dir,
                     quant_list,
                     cal_txt,
                     chunks=train_cfg.imatrix_chunks,
@@ -805,50 +825,56 @@ def export_to_gguf(
                         if q in {"f16", "bf16"}:
                             exported[q] = str(f16_src)
                         else:
-                            dest = out_dir / f"{stem}-{q}.gguf"
+                            dest = stage_dir / f"{stem}-{q}.gguf"
                             rc = subprocess.run([q_bin, str(f16_src), str(dest), q.upper()], check=False).returncode
                             if rc == 0 and dest.exists():
                                 exported[q] = str(dest)
 
+        # Move ONLY final selected GGUF(s) + mmproj from local stage_dir into out_dir
+        for mp in mmproj_files:
+            mp_dest = out_dir / mp.name
+            if mp_dest.exists():
+                mp_dest.unlink()
+            shutil.move(str(mp), str(mp_dest))
+
+        moved_map: dict[Path, Path] = {}
         for q in quant_list:
             chosen: Path | None = Path(exported[q]) if q in exported else None
             if chosen is None:
                 match = [f for f in text_gguf_files if q in f.name.lower()]
                 chosen = match[0] if match else (text_gguf_files[0] if text_gguf_files else None)
             if chosen:
-                exported[q] = str(chosen)
+                chosen_res = chosen.resolve()
+                if chosen_res in moved_map:
+                    final_dest = moved_map[chosen_res]
+                else:
+                    final_dest = out_dir / chosen.name
+                    if chosen_res != final_dest.resolve():
+                        if final_dest.exists():
+                            final_dest.unlink()
+                        shutil.move(str(chosen), str(final_dest))
+                    moved_map[chosen_res] = final_dest
+                exported[q] = str(final_dest)
                 if unsloth_modelfile_text:
                     # Preserve Unsloth's model-specific TEMPLATE & stop tokens, pointing FROM at the rescued GGUF
                     mf_lines = []
                     replaced_from = False
                     for line in unsloth_modelfile_text.splitlines():
                         if line.strip().upper().startswith("FROM "):
-                            mf_lines.append(f"FROM ./{chosen.name}")
+                            mf_lines.append(f"FROM ./{final_dest.name}")
                             replaced_from = True
                         else:
                             mf_lines.append(line)
                     if not replaced_from:
-                        mf_lines.insert(0, f"FROM ./{chosen.name}")
+                        mf_lines.insert(0, f"FROM ./{final_dest.name}")
                     if not any("num_ctx" in ln.lower() for ln in mf_lines):
                         mf_lines.append("PARAMETER num_ctx 8192")
                     mf = "\n".join(mf_lines) + "\n"
                 else:
-                    mf = f"FROM ./{chosen.name}\nPARAMETER temperature 0.7\nPARAMETER num_ctx 8192\n"
+                    mf = f"FROM ./{final_dest.name}\nPARAMETER temperature 0.7\nPARAMETER num_ctx 8192\n"
                 (out_dir / f"Modelfile.{q}").write_text(mf, encoding="utf-8")
                 if q == primary_quant:
                     (out_dir / "Modelfile").write_text(mf, encoding="utf-8")
-    finally:
-        # Always reclaim temporary F16/BF16 master GGUFs unless explicitly requested (never delete exported quants)
-        if not keep_f16 and calib_src is not None:
-            exported_resolved = {Path(p).resolve() for p in exported.values()}
-            for f in list(out_dir.glob("*.gguf")):
-                if (
-                    f.resolve() not in exported_resolved
-                    and "mmproj" not in f.name.lower()
-                    and _F16_GGUF_RE.search(f.name)
-                ):
-                    with contextlib.suppress(OSError):
-                        f.unlink()
 
     if exported and not keep_f16:
         exported_resolved = {Path(p).resolve() for p in exported.values()}
