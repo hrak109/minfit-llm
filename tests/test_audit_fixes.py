@@ -871,7 +871,7 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
             self.loaded.append((path, adapter_name, is_trainable))
 
         def named_parameters(self):
-            yield ("layer.lora_A.sft_ref.weight", self._p)
+            yield ("layer.lora_A.ref.weight", self._p)
 
         def set_adapter(self, name):
             self.active = name
@@ -879,8 +879,27 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     m = _FakePeft()
     kw, mode = attach_frozen_sft_ref_adapter(m, tmp_path / "sft", {}, _CfgWithRefAdapter)
     assert mode == "frozen_sft_adapter"
-    assert kw["ref_adapter_name"] == "sft_ref" and kw["model_adapter_name"] == "default"
+    assert kw["ref_adapter_name"] == "ref" and kw["model_adapter_name"] == "default"
     assert m.active == "default" and m._p.requires_grad is False
+
+    # 1b. TRL 1.20.0+ path (no ref_adapter_name in DPOConfig; DPOTrainer uses adapter_name="ref" from peft_config)
+    class _CfgTRL1:
+        def __init__(self, beta=0.1):
+            pass
+
+    class _TrainerTRL1:
+        def compute_ref_log_probs(self, model, inputs):
+            return "ref" if "ref" in model.peft_config else None
+
+    m_trl1 = _FakePeft()
+    kw_trl1, mode_trl1 = attach_frozen_sft_ref_adapter(
+        m_trl1, tmp_path / "sft", {}, _CfgTRL1, trainer_cls=_TrainerTRL1
+    )
+    assert mode_trl1 == "frozen_sft_adapter"
+    assert m_trl1.loaded == [(str(tmp_path / "sft"), "ref", False)]
+    assert m_trl1._p.requires_grad is False
+    assert m_trl1.active == "default"
+    assert "ref_adapter_name" not in kw_trl1
 
     # 2. Config without ref_adapter_name honestly warns (precompute_ref_log_probs still uses disable_adapter() on PEFT)
     class _CfgPrecompute:
@@ -1336,3 +1355,101 @@ def test_resume_reloads_best_outcomes_for_mcnemar_and_promotion(tmp_path: Path):
     assert s1["history"][1]["mcnemar"]["improved"] == 1
     # Because require_significant_promotion=True and p=1.0, resumed Loop 1 must NOT replace Loop 0!
     assert s1["best_record"]["loop"] == 0
+
+
+def test_strip_f16_suffix_and_imatrix_dot_f16_filename(tmp_path: Path, monkeypatch):
+    from minfit_llm.train import qlora
+
+    assert qlora._strip_f16_suffix("gemma-4-E2B-it.F16") == "gemma-4-E2B-it"
+    assert qlora._strip_f16_suffix("gemma-4-E2B-it-f16") == "gemma-4-E2B-it"
+    assert qlora._strip_f16_suffix("gemma-4-E2B-it_BF16") == "gemma-4-E2B-it"
+    assert qlora._F16_GGUF_RE.search("gemma-4-E2B-it.F16.gguf")
+    assert not qlora._F16_GGUF_RE.search("gemma-4-E2B-it-imatrix-q4_k_m.gguf")
+    assert not qlora._F16_GGUF_RE.search("gemma-4-E2B-it.F16-imatrix-q4_k_m.gguf")
+
+    f16_gguf = tmp_path / "gemma-4-E2B-it.F16.gguf"
+    f16_gguf.write_bytes(b"gguf")
+    calib_txt = tmp_path / "calib.txt"
+    calib_txt.write_text("hello\n", encoding="utf-8")
+
+    def _fake_run(cmd, check=False):
+        if cmd[0] == "fake-q" and "--imatrix" not in cmd:
+            Path(cmd[2]).write_bytes(b"q8")
+        elif cmd[0] == "fake-i":
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"imat")
+        elif cmd[0] == "fake-q" and "--imatrix" in cmd:
+            Path(cmd[4]).write_bytes(b"q4")
+        return type("_R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(qlora.subprocess, "run", _fake_run)
+    exported, warns = qlora.apply_imatrix_quantization(
+        f16_gguf,
+        tmp_path,
+        ["q4_k_m"],
+        calib_txt,
+        llama_quant_bin="fake-q",
+        llama_imat_bin="fake-i",
+    )
+    assert warns == []
+    out_p = Path(exported["q4_k_m"])
+    assert out_p.name == "gemma-4-E2B-it-imatrix-q4_k_m.gguf"
+    assert out_p.exists()
+
+
+def test_run_in_subprocess_includes_worker_traceback_on_failure():
+    from dataclasses import asdict
+
+    import pytest
+
+    from minfit_llm.train.qlora import run_in_subprocess
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_in_subprocess(
+            "invalid_action",
+            {
+                "model_spec": asdict(MODEL_REGISTRY["llama3.2-1b"]),
+                "train_cfg": TrainingConfig().model_dump(mode="json"),
+            },
+            timeout_sec=30,
+        )
+    msg = str(exc_info.value)
+    assert "exited with code" in msg
+    assert "Unknown worker action: invalid_action" in msg
+
+
+def test_inquisitor_runs_all_teacher_calls_before_any_judge_call():
+    from minfit_llm.engine.inquisitor import generate_inquisitor_probes
+
+    cfg = ExperimentConfig(name="inq-two-stage", validation=ValidationConfig(semantic_judge=True, auto_json=False))
+    task = TaskSpec(cfg)
+    events: list[str] = []
+
+    def _teacher(msgs):
+        if "red-teamer" in msgs[0]["content"]:
+            return json.dumps([
+                {"prompt": "first fresh scenario alpha", "category": "general", "target_error": "e1"},
+                {"prompt": "second fresh scenario beta", "category": "general", "target_error": "e2"},
+                {"prompt": "third fresh scenario gamma", "category": "general", "target_error": "e3"},
+            ])
+        events.append("teacher_solve")
+        return "VALID teacher reply"
+
+    def _judge(msgs):
+        events.append("judge_verify")
+        return json.dumps({"pass": True, "factual_ok": True, "instruction_ok": True, "reason": "ok"})
+
+    probes = generate_inquisitor_probes(
+        task=task,
+        teacher_fn=_teacher,
+        error_breakdown={"e1": 2},
+        sample_failures=[],
+        train_rows=[],
+        eval_rows=[],
+        num_probes=3,
+        workers=2,
+        seed=42,
+        judge_fn=_judge,
+        verify_with_judge=True,
+    )
+    assert len(probes) == 3
+    assert events == ["teacher_solve", "teacher_solve", "teacher_solve", "judge_verify", "judge_verify", "judge_verify"]

@@ -385,24 +385,44 @@ def generate_inquisitor_probes(
     if not candidate_samples:
         return []
 
-    def _solve_one(item: tuple[int, TaskSample, str]) -> tuple[int, InquisitorProbe | None]:
+    # Stage A: Solve all candidate probes with teacher while teacher stays loaded in VRAM
+    def _solve_teacher(item: tuple[int, TaskSample, str]) -> tuple[int, TaskSample, str, str] | None:
         idx, sample, target_err = item
         try:
             chosen = (teacher_fn(task.build_teacher_messages(sample)) or "").strip()
         except Exception:
-            return idx, None
+            return None
         if not chosen:
-            return idx, None
+            return None
         # sample.answer is None so auto_json won't reject non-JSON teacher answers, while safety/format guards still run
         v_res = task.validate_deterministic(chosen, sample)
         if not v_res.ok:
-            return idx, None
+            return None
         # Reject teacher answers that fail deterministic numeric checks against reference knowledge
         num_checked, num_passed, _ = task.verify_numeric_facts(chosen, sample)
         if num_checked and not num_passed:
-            return idx, None
-        # Optionally verify teacher chosen answer with Gate-2 (zero teacher-answer circularity)
-        if verify_with_judge and judge_fn is not None:
+            return None
+        return idx, sample, target_err, chosen
+
+    survivors: list[tuple[int, TaskSample, str, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = [
+            pool.submit(_solve_teacher, (idx, smp, terr))
+            for idx, (smp, terr) in enumerate(candidate_samples)
+        ]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res is not None:
+                survivors.append(res)
+    survivors.sort(key=lambda item: item[0])
+
+    if not survivors:
+        return []
+
+    # Stage B: Verify all survivors with blind Gate-2 judge in a single model swap (avoids 2*N reloads)
+    if verify_with_judge and judge_fn is not None:
+        def _verify_judge(item: tuple[int, TaskSample, str, str]) -> tuple[int, TaskSample, str, str] | None:
+            idx, sample, target_err, chosen = item
             g2_verdict = evaluate_two_gate(
                 task,
                 sample,
@@ -412,26 +432,30 @@ def generate_inquisitor_probes(
                 include_reference_answer=False,
             )
             if not g2_verdict.passed:
-                return idx, None
+                return None
+            return idx, sample, target_err, chosen
+
+        verified: list[tuple[int, TaskSample, str, str]] = []
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futs_j = [pool.submit(_verify_judge, item) for item in survivors]
+            for fut in as_completed(futs_j):
+                res_j = fut.result()
+                if res_j is not None:
+                    verified.append(res_j)
+        verified.sort(key=lambda item: item[0])
+        survivors = verified
+
+    out_probes: list[InquisitorProbe] = []
+    for _idx, sample, target_err, chosen in survivors:
         msgs = [*task.build_student_messages(sample), {"role": "assistant", "content": chosen}]
-        return idx, InquisitorProbe(
-            prompt=sample.prompt,
-            system_prompt=sample.system_prompt,
-            category=sample.category,
-            target_error=target_err,
-            chosen=chosen,
-            messages=msgs,
+        out_probes.append(
+            InquisitorProbe(
+                prompt=sample.prompt,
+                system_prompt=sample.system_prompt,
+                category=sample.category,
+                target_error=target_err,
+                chosen=chosen,
+                messages=msgs,
+            )
         )
-
-    probes_by_idx: dict[int, InquisitorProbe] = {}
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futs = [
-            pool.submit(_solve_one, (idx, smp, terr))
-            for idx, (smp, terr) in enumerate(candidate_samples)
-        ]
-        for fut in as_completed(futs):
-            idx, probe = fut.result()
-            if probe is not None:
-                probes_by_idx[idx] = probe
-
-    return [probes_by_idx[i] for i in sorted(probes_by_idx)]
+    return out_probes

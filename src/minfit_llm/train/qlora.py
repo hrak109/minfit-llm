@@ -7,18 +7,29 @@ import inspect
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
 from minfit_llm.config import TrainingConfig
 from minfit_llm.models.registry import ModelSpec
+
+REF_ADAPTER_NAME = "ref"
+_F16_SUFFIX_RE = re.compile(r"(?:[._-]b?f16)+$", re.IGNORECASE)
+_F16_GGUF_RE = re.compile(r"[._-]b?f16\.gguf$", re.IGNORECASE)
+
+
+def _strip_f16_suffix(stem: str) -> str:
+    """Strip trailing F16/BF16 precision suffixes across hyphen, underscore, or dot separators."""
+    return _F16_SUFFIX_RE.sub("", stem)
 
 
 def _release_torch_vram(*objs: Any) -> None:
@@ -283,35 +294,53 @@ def apply_rpo_regularization(
     return out
 
 
+def _trainer_supports_named_ref_adapter(trainer_cls: Any | None) -> bool:
+    """Detect TRL 1.20.0+ native `adapter_name='ref'` support inside `compute_ref_log_probs`."""
+    if trainer_cls is None or not hasattr(trainer_cls, "compute_ref_log_probs"):
+        return False
+    try:
+        src = inspect.getsource(trainer_cls.compute_ref_log_probs)
+    except (OSError, TypeError):
+        return True
+    return '"ref"' in src or "'ref'" in src or "peft_config" in src
+
+
 def attach_frozen_sft_ref_adapter(
     model: Any,
     sft_adapter_dir: Path,
     dpo_cfg_kwargs: dict[str, Any],
     cfg_cls: Any,
+    *,
+    trainer_cls: Any = None,
 ) -> tuple[dict[str, Any], str]:
     """Ensure DPO computes reference log-probs from the frozen SFT adapter, not the untuned base model.
 
     With PEFT models and `ref_model=None`, TRL falls back to `disable_adapter()` which points the
     reference policy at the untuned base weights rather than the Loop-0 SFT checkpoint (even when
-    `precompute_ref_log_probs=True`). This helper loads a frozen copy of `sft_adapter_dir` as
-    `ref_adapter_name="sft_ref"` when supported; otherwise it returns `"peft_base_fallback_warning"`
-    explicitly so callers never silently assume SFT anchoring occurred.
+    `precompute_ref_log_probs=True`). Supports both legacy TRL (`ref_adapter_name` on `DPOConfig`)
+    and TRL 1.20.0+ (which hardcodes `adapter_name="ref"` when `"ref"` is present in `peft_config`).
+    Loads a frozen copy of `sft_adapter_dir` as `adapter_name="ref"` when supported; otherwise returns
+    `"peft_base_fallback_warning"` explicitly so callers never silently assume SFT anchoring occurred.
     """
     out = dict(dpo_cfg_kwargs)
     params = inspect.signature(cfg_cls.__init__).parameters
-    if hasattr(model, "load_adapter") and "ref_adapter_name" in params:
+    has_cfg_ref_param = "ref_adapter_name" in params
+    has_trl_native_ref = _trainer_supports_named_ref_adapter(trainer_cls)
+    if hasattr(model, "load_adapter") and (has_cfg_ref_param or has_trl_native_ref):
         raw_active = getattr(model, "active_adapter", "default")
         if isinstance(raw_active, (list, tuple)):
             active = str(raw_active[0]) if raw_active else "default"
         else:
             active = str(raw_active or "default")
+        if active == REF_ADAPTER_NAME:
+            return out, "peft_base_fallback_warning"
         loaded = False
         try:
-            model.load_adapter(str(sft_adapter_dir), adapter_name="sft_ref", is_trainable=False)
+            model.load_adapter(str(sft_adapter_dir), adapter_name=REF_ADAPTER_NAME, is_trainable=False)
             loaded = True
         except TypeError:
             try:
-                model.load_adapter(str(sft_adapter_dir), "sft_ref")
+                model.load_adapter(str(sft_adapter_dir), REF_ADAPTER_NAME)
                 loaded = True
             except Exception:
                 loaded = False
@@ -319,16 +348,19 @@ def attach_frozen_sft_ref_adapter(
             loaded = False
         if loaded:
             if hasattr(model, "named_parameters"):
+                ref_mid = f".{REF_ADAPTER_NAME}."
+                ref_end = f".{REF_ADAPTER_NAME}"
                 with contextlib.suppress(Exception):
                     for pname, param in model.named_parameters():
-                        if "sft_ref" in pname:
+                        if ref_mid in pname or pname.endswith(ref_end):
                             param.requires_grad = False
             if hasattr(model, "set_adapter"):
                 with contextlib.suppress(Exception):
                     model.set_adapter(active)
-            out["ref_adapter_name"] = "sft_ref"
-            if "model_adapter_name" in params:
-                out["model_adapter_name"] = active
+            if has_cfg_ref_param:
+                out["ref_adapter_name"] = REF_ADAPTER_NAME
+                if "model_adapter_name" in params:
+                    out["model_adapter_name"] = active
             return out, "frozen_sft_adapter"
 
     return out, "peft_base_fallback_warning"
@@ -431,10 +463,12 @@ def run_dpo_training(
             float(getattr(train_cfg, "dpo_rpo_alpha", 0.0)),
         )
         dpo_cfg_kwargs, ref_mode = attach_frozen_sft_ref_adapter(
-            model, sft_adapter_dir, dpo_cfg_kwargs, DPOConfig
+            model, sft_adapter_dir, dpo_cfg_kwargs, DPOConfig, trainer_cls=DPOTrainer
         )
+        peft_ref_loaded = REF_ADAPTER_NAME in (getattr(model, "peft_config", None) or {})
         print(
-            f"[DPO] ref_mode={ref_mode} | epochs={eff_epochs} | grad_accum={eff_grad_accum} | pairs={len(ds)}",
+            f"[DPO] ref_mode={ref_mode} | peft_ref_loaded={peft_ref_loaded} | "
+            f"epochs={eff_epochs} | grad_accum={eff_grad_accum} | pairs={len(ds)}",
             flush=True,
         )
 
@@ -447,19 +481,30 @@ def run_dpo_training(
             **{tok_kw: txt_tok},
         )
         trainer.is_vision_model = False
-        trainer_ref_name = getattr(trainer, "ref_adapter_name", None)
+        trainer_ref_name = getattr(trainer, "ref_adapter_name", None) or (
+            REF_ADAPTER_NAME if (ref_mode == "frozen_sft_adapter" and peft_ref_loaded) else None
+        )
         print(
             f"[DPO] trainer.ref_adapter_name={trainer_ref_name} | "
+            f"peft_ref_loaded={peft_ref_loaded} | "
             f"trainer.model_adapter_name={getattr(trainer, 'model_adapter_name', None)} | "
             f"trainer.ref_model_is_none={getattr(trainer, 'ref_model', None) is None}",
             flush=True,
         )
+        raw_act = getattr(model, "active_adapter", "default")
+        if isinstance(raw_act, (list, tuple)):
+            active_adapter = str(raw_act[0]) if raw_act else "default"
+        else:
+            active_adapter = str(raw_act or "default")
         trainer.train()
 
         # Remove frozen reference adapter before saving so final_dir holds only the trained adapter
         if ref_mode == "frozen_sft_adapter" and hasattr(model, "delete_adapter"):
             with contextlib.suppress(Exception):
-                model.delete_adapter("sft_ref")
+                model.delete_adapter(REF_ADAPTER_NAME)
+        if hasattr(model, "set_adapter"):
+            with contextlib.suppress(Exception):
+                model.set_adapter(active_adapter)
 
         final_dir = output_dir / "final"
         model.save_pretrained(str(final_dir))
@@ -469,6 +514,7 @@ def run_dpo_training(
             "wall_sec": round(time.perf_counter() - t0, 2),
             "dpo_pairs": len(ds),
             "ref_mode": ref_mode,
+            "peft_ref_loaded": peft_ref_loaded,
             "trainer_ref_adapter_name": trainer_ref_name,
             "effective_epochs": eff_epochs,
             "effective_grad_accum": eff_grad_accum,
@@ -613,7 +659,7 @@ def apply_imatrix_quantization(
         if rc_im != 0 or not imat_dat.exists():
             return {}, [*warnings, "imatrix_calibration_failed_fallback_standard"]
 
-        stem = f16_gguf.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
+        stem = _strip_f16_suffix(f16_gguf.stem)
         for raw_q in quants:
             q = raw_q.strip().lower()
             if not q:
@@ -754,7 +800,7 @@ def export_to_gguf(
                 # Fallback: quantize directly from F16 without imatrix
                 q_bin = find_llama_binary("llama-quantize")
                 if q_bin:
-                    stem = f16_src.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
+                    stem = _strip_f16_suffix(f16_src.stem)
                     for q in quant_list:
                         if q in {"f16", "bf16"}:
                             exported[q] = str(f16_src)
@@ -792,16 +838,26 @@ def export_to_gguf(
                 if q == primary_quant:
                     (out_dir / "Modelfile").write_text(mf, encoding="utf-8")
     finally:
-        # Always reclaim temporary F16/BF16 master GGUFs unless explicitly requested (even on mid-export crash)
+        # Always reclaim temporary F16/BF16 master GGUFs unless explicitly requested (never delete exported quants)
         if not keep_f16 and calib_src is not None:
+            exported_resolved = {Path(p).resolve() for p in exported.values()}
             for f in list(out_dir.glob("*.gguf")):
-                if "mmproj" not in f.name.lower() and ("f16" in f.name.lower() or "bf16" in f.name.lower()):
+                if (
+                    f.resolve() not in exported_resolved
+                    and "mmproj" not in f.name.lower()
+                    and _F16_GGUF_RE.search(f.name)
+                ):
                     with contextlib.suppress(OSError):
                         f.unlink()
 
     if exported and not keep_f16:
+        exported_resolved = {Path(p).resolve() for p in exported.values()}
         for f in list(out_dir.glob("*.gguf")):
-            if "mmproj" not in f.name.lower() and ("f16" in f.name.lower() or "bf16" in f.name.lower()):
+            if (
+                f.resolve() not in exported_resolved
+                and "mmproj" not in f.name.lower()
+                and _F16_GGUF_RE.search(f.name)
+            ):
                 with contextlib.suppress(OSError):
                     f.unlink()
 
@@ -865,13 +921,34 @@ def run_in_subprocess(
         worker_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         worker_env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
         worker_env.setdefault("TOKENIZERS_PARALLELISM", "false")
-        popen_kwargs: dict[str, Any] = {"env": worker_env}
+        popen_kwargs: dict[str, Any] = {
+            "env": worker_env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+        }
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(
             [sys.executable, "-m", "minfit_llm.train.qlora", action, str(req_path), str(res_path)],
             **popen_kwargs,
         )
+        tail_lines: deque[str] = deque(maxlen=40)
+
+        proc_stdout = getattr(proc, "stdout", None)
+
+        def _drain_output() -> None:
+            if proc_stdout is None:
+                return
+            for line in proc_stdout:
+                tail_lines.append(line.rstrip("\n"))
+                sys.stdout.write(line)
+                sys.stdout.flush()
+
+        reader = threading.Thread(target=_drain_output, daemon=True) if proc_stdout is not None else None
+        if reader is not None:
+            reader.start()
         try:
             rc = proc.wait(timeout=eff_timeout)
         except subprocess.TimeoutExpired as exc:
@@ -882,8 +959,16 @@ def run_in_subprocess(
         except BaseException:
             _terminate_process_group(proc)
             raise
+        finally:
+            if reader is not None:
+                reader.join(timeout=2.0)
+            if proc_stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc_stdout.close()
         if rc != 0:
-            raise RuntimeError(f"Training worker '{action}' exited with code {rc}")
+            tail = "\n".join(list(tail_lines)[-25:])
+            detail = f"\n--- Worker output (last 25 lines) ---\n{tail}" if tail else ""
+            raise RuntimeError(f"Training worker '{action}' exited with code {rc}{detail}")
         if not res_path.exists():
             raise RuntimeError(f"Training worker '{action}' finished without writing result JSON")
         return json.loads(res_path.read_text(encoding="utf-8"))
