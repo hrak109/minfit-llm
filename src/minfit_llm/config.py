@@ -84,6 +84,8 @@ class ValidationConfig(BaseModel):
     include_reference_answer_in_judge: bool | None = None
     # Optional tolerance (%) passed to TaskSpec.verify_numeric_facts() domain plugins
     numeric_tolerance_pct: float = Field(default=20.0, ge=0.0, le=100.0)
+    # Retry malformed/non-JSON Gate-2 judge responses before failing the row
+    judge_parse_retries: int = Field(default=2, ge=0, le=5)
 
 
 class TrainingConfig(BaseModel):
@@ -98,26 +100,31 @@ class TrainingConfig(BaseModel):
     sft_lr: float = 2.0e-4
     sft_batch_size: int = 4
     sft_grad_accum: int = 4
-    dpo_epochs: int = 2
-    dpo_lr: float = 1.5e-5
+    dpo_epochs: int = 1
+    dpo_max_epochs: int = Field(default=2, ge=1)
+    dpo_lr: float = 5.0e-6
     dpo_beta: float = 0.1
-    dpo_rpo_alpha: float = 0.2
-    dpo_min_steps: int = 16
+    dpo_rpo_alpha: float = 0.5
+    dpo_min_steps: int = 8
     dpo_batch_size: int = 2
     dpo_grad_accum: int = 4
+    dpo_allow_synthetic_negatives: bool = False
     quants: list[str] = Field(default_factory=lambda: ["q4_k_m"])
     imatrix_enabled: bool = False
     imatrix_calibration_path: str | None = None
     imatrix_chunks: int = Field(default=48, ge=1)
     imatrix_ctx: int = Field(default=512, ge=128)
     imatrix_max_rows: int = Field(default=300, ge=1)
+    imatrix_process_output: bool = True
     skip_merged_save: bool = True
     train_final_turn_only: bool = True
     inquisitor_enabled: bool = True
     inquisitor_probes_per_loop: int = 30
+    inquisitor_verify_with_judge: bool = True
     dpo_mine_max_prompts: int = 400
     extra_dpo_path: str | None = None
-    extra_dpo_repeat: int = 3
+    extra_dpo_repeat: int = 1
+    subprocess_timeout_sec: int = Field(default=7200, ge=60)
     hf_token_env: str = "HF_TOKEN"
     seed: int = 42
 
@@ -128,15 +135,20 @@ class SizingTargets(BaseModel):
     min_accuracy_pct: float = 90.0
     min_tokens_per_sec: float | None = None
     max_p95_latency_ms: float | None = 5000.0
+    max_p95_ttft_ms: float | None = None
     max_params_b: float = 14.0
     max_weights_gb: float | None = None
+    max_vram_gb: float | None = None
     search_strategy: Literal["ascending", "binary"] = "ascending"
     max_loops_per_model: int = 5
     min_marginal_gain_pct: float = 1.0
     patience: int = 2
+    # Require statistically significant paired McNemar improvement (p<0.05) to replace best checkpoint
+    require_significant_promotion: bool = False
     # Skip DPO refinement loops if Loop-0 SFT is below (min_accuracy_pct - early_escalate_gap_pct)
     early_escalate_gap_pct: float = 25.0
     preflight_latency_check: bool = True
+    preflight_probe_max_tokens: int = Field(default=64, ge=16, le=512)
     eval_zero_shot_base: bool = False
 
 

@@ -86,6 +86,9 @@ class EvalOutput:
     avg_tokens_per_sec: float = 0.0
     avg_prompt_tokens: float = 0.0
     avg_completion_tokens: float = 0.0
+    avg_ttft_ms: float = 0.0
+    p95_ttft_ms: float = 0.0
+    peak_vram_gb: float = 0.0
 
 
 @dataclass
@@ -125,8 +128,27 @@ class LoopRecord:
     artifact_dir: str = ""
     avg_prompt_tokens: float = 0.0
     avg_completion_tokens: float = 0.0
+    avg_ttft_ms: float = 0.0
+    p95_ttft_ms: float = 0.0
+    peak_vram_gb: float = 0.0
     total_params_b: float | None = None
     export_warnings: list[str] = field(default_factory=list)
+
+
+def _select_best_prior_train(prior_train: list[LoopRecord], targets: Any) -> LoopRecord:
+    """Replay the live promotion rule across resumed LoopRecords so --resume never overrides rollback."""
+    ordered = sorted(prior_train, key=lambda r: r.loop)
+    best = ordered[0]
+    for r in ordered[1:]:
+        delta = round(r.pass_rate_pct - best.pass_rate_pct, 2)
+        if r.decision == "SLA_MET" or r.loop == 0:
+            best = r
+        else:
+            gain_ok = delta >= float(targets.min_marginal_gain_pct)
+            sig_ok = (not bool(targets.require_significant_promotion)) or bool((r.mcnemar or {}).get("significant_05"))
+            if gain_ok and sig_ok:
+                best = r
+    return best
 
 
 def _extract_sample_history(msgs: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -201,9 +223,14 @@ class LocalQLoRABackend:
         if self.config.student_inference.provider != "ollama":
             return True, 0.0, "ok"
         self.warmup_model(spec.ollama_tag)
-        # Quick 5-sample latency probe if base tag is already present in Ollama
-        probe_max_tokens = min(256, self.config.student_inference.max_tokens)
+        # Quick 5-sample latency/throughput/TTFT probe if base tag is already present in Ollama
+        probe_max_tokens = min(
+            int(getattr(self.config.targets, "preflight_probe_max_tokens", 64)),
+            self.config.student_inference.max_tokens,
+        )
         lats: list[float] = []
+        tps_vals: list[float] = []
+        ttft_vals: list[float] = []
         for row in eval_rows[:5]:
             try:
                 res = self.client.chat(
@@ -213,11 +240,27 @@ class LocalQLoRABackend:
                     max_tokens=probe_max_tokens,
                 )
                 lats.append(res.latency_ms)
+                tps_val = getattr(res, "tokens_per_sec", None)
+                if tps_val is not None and float(tps_val) > 0:
+                    tps_vals.append(float(tps_val))
+                ttft_val = getattr(res, "ttft_ms", None)
+                if ttft_val is not None and float(ttft_val) > 0:
+                    ttft_vals.append(float(ttft_val))
             except Exception:
                 return True, 0.0, "base_not_pulled_skip_preflight"
         # Drop sample 0 when >=4 probes ran so a single cold-start/KV-compile spike can't false-prune a fast model
         steady_lats = lats[1:] if len(lats) >= 4 else lats
+        steady_tps = tps_vals[1:] if len(tps_vals) >= 4 else tps_vals
+        steady_ttft = ttft_vals[1:] if len(ttft_vals) >= 4 else ttft_vals
         p95 = latency_summary(steady_lats)["p95_ms"]
+        if self.config.targets.min_tokens_per_sec is not None and steady_tps:
+            avg_tps = round(sum(steady_tps) / len(steady_tps), 2)
+            if avg_tps < self.config.targets.min_tokens_per_sec * 0.75:
+                return False, p95, f"preflight_tps_{avg_tps}_below_limit"
+        if self.config.targets.max_p95_ttft_ms is not None and steady_ttft:
+            p95_ttft = latency_summary(steady_ttft)["p95_ms"]
+            if p95_ttft > self.config.targets.max_p95_ttft_ms * 1.25:
+                return False, p95, f"preflight_ttft_{p95_ttft}ms_exceeds_limit"
         if self.config.targets.max_p95_latency_ms is not None and p95 > self.config.targets.max_p95_latency_ms * 1.25:
             return False, p95, f"preflight_p95_{p95}ms_exceeds_limit"
         return True, p95, "ok"
@@ -231,6 +274,7 @@ class LocalQLoRABackend:
                 "train_jsonl": str(train_jsonl),
                 "out_dir": str(out_dir),
             },
+            timeout_sec=self.config.training.subprocess_timeout_sec,
         )
         return Path(res["adapter_dir"])
 
@@ -244,6 +288,7 @@ class LocalQLoRABackend:
                 "base_adapter": str(base_adapter),
                 "out_dir": str(out_dir),
             },
+            timeout_sec=self.config.training.subprocess_timeout_sec,
         )
         return Path(res["adapter_dir"])
 
@@ -263,7 +308,7 @@ class LocalQLoRABackend:
         }
         if calib_path is not None:
             payload["calib_path"] = str(calib_path)
-        res = run_in_subprocess("export", payload)
+        res = run_in_subprocess("export", payload, timeout_sec=self.config.training.subprocess_timeout_sec)
         if self.config.student_inference.provider == "ollama":
             scratch_bin = Path(os.environ.get("SCRATCH", str(Path.home() / "scratch"))) / "ollama" / "bin" / "ollama"
             local_bin = Path.home() / ".local" / "ollama" / "bin" / "ollama"
@@ -309,15 +354,22 @@ class LocalQLoRABackend:
 
     def generate_reply_with_usage(
         self, served_tag: str, messages: list[dict[str, str]]
-    ) -> tuple[str, float, float | None, int, int]:
-        """Return (reply_text, latency_ms, tok_s, prompt_tokens, completion_tokens)."""
+    ) -> tuple[str, float, float | None, int, int, float | None]:
+        """Return (reply_text, latency_ms, tok_s, prompt_tokens, completion_tokens, ttft_ms)."""
         res = self.client.chat(
             messages,
             model=served_tag,
             temperature=self.config.validation.eval_temperature,
             seed=self._eval_seed(),
         )
-        return res.text, res.latency_ms, res.tokens_per_sec, int(res.prompt_tokens), int(res.completion_tokens)
+        return (
+            res.text,
+            res.latency_ms,
+            res.tokens_per_sec,
+            int(res.prompt_tokens),
+            int(res.completion_tokens),
+            res.ttft_ms,
+        )
 
     def cleanup_tag(self, tag: str) -> None:
         """Evict and delete a superseded temporary Ollama tag to save scratch disk space."""
@@ -435,25 +487,35 @@ class AdaptiveSizingEngine:
             self.backend.warmup_model(served_tag)
 
         # Phase 1: Generate all student replies while student stays hot in VRAM (zero model-swapping)
-        def _gen_one(idx: int, row: dict) -> tuple[int, str, float, float | None, int, int]:
+        def _gen_one(idx: int, row: dict) -> tuple[int, str, float, float | None, int, int, float | None]:
             if hasattr(self.backend, "generate_reply_with_usage"):
-                reply, lat_ms, tps, p_tok, c_tok = self.backend.generate_reply_with_usage(
-                    served_tag, row["student_messages"]
-                )
+                raw_usage = self.backend.generate_reply_with_usage(served_tag, row["student_messages"])
+                if len(raw_usage) == 6:
+                    reply, lat_ms, tps, p_tok, c_tok, ttft_ms = raw_usage
+                else:
+                    reply, lat_ms, tps, p_tok, c_tok = raw_usage
+                    ttft_ms = None
             elif hasattr(self.backend, "generate_reply_detailed"):
                 reply, lat_ms, tps = self.backend.generate_reply_detailed(served_tag, row["student_messages"])
-                p_tok, c_tok = 0, 0
+                p_tok, c_tok, ttft_ms = 0, 0, None
             else:
                 reply, lat_ms = self.backend.generate_reply(served_tag, row["student_messages"])
-                tps, p_tok, c_tok = None, 0, 0
-            return idx, reply, lat_ms, tps, p_tok, c_tok
+                tps, p_tok, c_tok, ttft_ms = None, 0, 0, None
+            return idx, reply, lat_ms, tps, p_tok, c_tok, ttft_ms
 
-        replies_by_idx: dict[int, tuple[str, float, float | None, int, int]] = {}
+        replies_by_idx: dict[int, tuple[str, float, float | None, int, int, float | None]] = {}
         with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
             futs = [pool.submit(_gen_one, idx, r) for idx, r in enumerate(eval_rows)]
             for fut in as_completed(futs):
-                idx, reply, lat_ms, tps, p_tok, c_tok = fut.result()
-                replies_by_idx[idx] = (reply, lat_ms, tps, p_tok, c_tok)
+                idx, reply, lat_ms, tps, p_tok, c_tok, ttft_ms = fut.result()
+                replies_by_idx[idx] = (reply, lat_ms, tps, p_tok, c_tok, ttft_ms)
+
+        # Sample peak resident VRAM before unloading the student model for Gate-2 judging
+        peak_vram_gb = 0.0
+        if hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
+            vram_gb, _ = self.backend.client.get_loaded_model_memory_gb(served_tag)
+            if vram_gb is not None and vram_gb > 0:
+                peak_vram_gb = float(vram_gb)
 
         # Free student VRAM and give Ollama a moment to reclaim GPU before loading Gate-2 judge
         if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
@@ -472,7 +534,7 @@ class AdaptiveSizingEngine:
                 metadata=row.get("metadata") or {},
                 system_prompt=sys_p,
             )
-            reply, lat_ms, tps, p_tok, c_tok = replies_by_idx[idx]
+            reply, lat_ms, tps, p_tok, c_tok, ttft_ms = replies_by_idx[idx]
             verdict = evaluate_two_gate(
                 self.task,
                 sample,
@@ -486,6 +548,7 @@ class AdaptiveSizingEngine:
                 "category": sample.category,
                 "reply": reply,
                 "latency_ms": lat_ms,
+                "ttft_ms": ttft_ms,
                 "tokens_per_sec": tps,
                 "prompt_tokens": p_tok,
                 "completion_tokens": c_tok,
@@ -510,6 +573,8 @@ class AdaptiveSizingEngine:
         g1_pct = round(100.0 * sum(1 for r in ordered if r["gate1_ok"]) / max(len(ordered), 1), 2)
         g2_pct = round(100.0 * sum(1 for r in ordered if r["gate2_ok"]) / max(len(ordered), 1), 2)
         lats = latency_summary([r["latency_ms"] for r in ordered])
+        ttft_list = [float(r["ttft_ms"]) for r in ordered if r.get("ttft_ms") is not None and float(r["ttft_ms"]) > 0]
+        ttft_stats = latency_summary(ttft_list) if ttft_list else {"avg_ms": 0.0, "p95_ms": 0.0}
         tps_vals = [
             float(r["tokens_per_sec"])
             if (r.get("tokens_per_sec") is not None and float(r["tokens_per_sec"]) > 0)
@@ -561,6 +626,9 @@ class AdaptiveSizingEngine:
             avg_tokens_per_sec=avg_tps,
             avg_prompt_tokens=avg_p_tok,
             avg_completion_tokens=avg_c_tok,
+            avg_ttft_ms=ttft_stats["avg_ms"],
+            p95_ttft_ms=ttft_stats["p95_ms"],
+            peak_vram_gb=peak_vram_gb,
             outcomes=outcomes,
             by_category=by_cat,
             error_breakdown=dict(err_counter.most_common()),
@@ -647,7 +715,7 @@ class AdaptiveSizingEngine:
             rejected = None
             if not verdict.passed and reply.strip() and reply.strip() != chosen.strip():
                 rejected = reply.strip()
-            else:
+            elif self.config.training.dpo_allow_synthetic_negatives:
                 syn = self.task.build_synthetic_negative(chosen, sample)
                 if syn and syn.strip() != chosen.strip():
                     rejected = syn.strip()
@@ -775,7 +843,7 @@ class AdaptiveSizingEngine:
             return True, base_win, spec.ollama_tag
 
         if prior_train:
-            best_prev = max(prior_train, key=lambda r: r.pass_rate_pct)
+            best_prev = _select_best_prior_train(prior_train, targets)
             last_prev = prior_train[-1]
             if last_prev.decision == "SLA_MET":
                 tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
@@ -846,6 +914,9 @@ class AdaptiveSizingEngine:
                         sample_failures=ev_base.sample_failures,
                         avg_prompt_tokens=ev_base.avg_prompt_tokens,
                         avg_completion_tokens=ev_base.avg_completion_tokens,
+                        avg_ttft_ms=ev_base.avg_ttft_ms,
+                        p95_ttft_ms=ev_base.p95_ttft_ms,
+                        peak_vram_gb=ev_base.peak_vram_gb,
                         total_params_b=spec.total_params_b,
                     )
                     history.append(base_rec)
@@ -889,7 +960,7 @@ class AdaptiveSizingEngine:
 
         if prior_train:
             last_prev = prior_train[-1]
-            best_prev = max(prior_train, key=lambda r: r.pass_rate_pct)
+            best_prev = _select_best_prior_train(prior_train, targets)
             cand_adapter = model_root / f"loop_{last_prev.loop}" / ("sft" if last_prev.loop == 0 else "dpo") / "final"
             best_cand_adapter = model_root / f"loop_{best_prev.loop}" / ("sft" if best_prev.loop == 0 else "dpo") / "final"
             if best_cand_adapter.exists() or cand_adapter.exists():
@@ -897,6 +968,13 @@ class AdaptiveSizingEngine:
                 current_adapter = cand_adapter if cand_adapter.exists() else best_cand_adapter
                 best_adapter = best_cand_adapter if best_cand_adapter.exists() else current_adapter
                 best_rec = best_prev
+                best_eval_path = model_root / f"loop_{best_prev.loop}" / "eval_outputs.jsonl"
+                if best_eval_path.exists():
+                    best_outcomes = [
+                        bool(json.loads(ln).get("passed", False))
+                        for ln in best_eval_path.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()
+                    ]
                 best_tag = f"{self.config.name}-{spec.key}-l{best_prev.loop}".lower().replace("_", "-")
                 for prev_r in reversed(prior_train):
                     if prev_r.decision == "marginal_continue":
@@ -983,6 +1061,18 @@ class AdaptiveSizingEngine:
                             num_probes=self.config.training.inquisitor_probes_per_loop,
                             workers=self.config.effective_judge_workers(),
                             seed=self.config.training.seed + loop_idx,
+                            judge_fn=(
+                                self.judge_fn
+                                if (
+                                    self.config.validation.semantic_judge
+                                    and self.config.training.inquisitor_verify_with_judge
+                                )
+                                else None
+                            ),
+                            verify_with_judge=bool(
+                                self.config.validation.semantic_judge
+                                and self.config.training.inquisitor_verify_with_judge
+                            ),
                         )
                         if inq_probes:
                             loop_dir.mkdir(parents=True, exist_ok=True)
@@ -1048,9 +1138,19 @@ class AdaptiveSizingEngine:
             meets_acc = ev.pass_rate_pct >= targets.min_accuracy_pct
             meets_tps = (targets.min_tokens_per_sec is None) or (ev.avg_tokens_per_sec >= targets.min_tokens_per_sec)
             meets_lat = (targets.max_p95_latency_ms is None) or (ev.p95_latency_ms <= targets.max_p95_latency_ms)
+            meets_ttft = (
+                (targets.max_p95_ttft_ms is None)
+                or (ev.p95_ttft_ms <= 0)
+                or (ev.p95_ttft_ms <= targets.max_p95_ttft_ms)
+            )
             meets_size = (targets.max_weights_gb is None) or (weights_gb <= targets.max_weights_gb)
+            meets_vram = (
+                (targets.max_vram_gb is None)
+                or (ev.peak_vram_gb <= 0)
+                or (ev.peak_vram_gb <= targets.max_vram_gb)
+            )
 
-            if meets_acc and meets_tps and meets_lat and meets_size:
+            if meets_acc and meets_tps and meets_lat and meets_ttft and meets_size and meets_vram:
                 decision = "SLA_MET"
             elif has_larger_candidate and loop_idx == 0 and ev.pass_rate_pct < (targets.min_accuracy_pct - targets.early_escalate_gap_pct):
                 decision = "early_escalate_too_far"
@@ -1093,22 +1193,28 @@ class AdaptiveSizingEngine:
                 artifact_dir=str(loop_dir / "gguf"),
                 avg_prompt_tokens=ev.avg_prompt_tokens,
                 avg_completion_tokens=ev.avg_completion_tokens,
+                avg_ttft_ms=ev.avg_ttft_ms,
+                p95_ttft_ms=ev.p95_ttft_ms,
+                peak_vram_gb=ev.peak_vram_gb,
                 total_params_b=spec.total_params_b,
                 export_warnings=export_warnings,
             )
             history.append(rec)
-            loop_best = (
-                best_rec
-                if (best_rec and best_rec.loop >= 0 and best_rec.pass_rate_pct >= rec.pass_rate_pct and decision != "SLA_MET")
-                else rec
-            )
+            if best_rec is None or best_rec.loop < 0 or decision == "SLA_MET" or loop_idx == 0:
+                promote = True
+            else:
+                gain_ok = delta_pct >= targets.min_marginal_gain_pct
+                sig_ok = (not targets.require_significant_promotion) or bool(mc and mc.get("significant_05"))
+                promote = bool(gain_ok and sig_ok)
+
+            loop_best = rec if promote else best_rec
             self._persist_reports(bundle, history, rec if decision == "SLA_MET" else None, loop_best)
             self.progress(
                 f"[{spec.key} | Loop {loop_idx} ({loop_type})] Pass={ev.pass_rate_pct}% [{ev.ci_low_pct}-{ev.ci_high_pct}%] "
                 f"| Speed={ev.avg_tokens_per_sec} tok/s | P95={ev.p95_latency_ms}ms | Size={weights_gb}GB -> {decision}"
             )
 
-            if best_rec is None or best_rec.loop < 0 or ev.pass_rate_pct > best_rec.pass_rate_pct or decision == "SLA_MET":
+            if promote:
                 prev_best_tag = best_tag
                 best_rec = rec
                 best_tag = served_tag
@@ -1119,7 +1225,7 @@ class AdaptiveSizingEngine:
             elif served_tag != best_tag and hasattr(self.backend, "cleanup_tag"):
                 self.backend.cleanup_tag(served_tag)
 
-            if ev.pass_rate_pct > self._overall_best_pass_rate or decision == "SLA_MET":
+            if promote and (ev.pass_rate_pct > self._overall_best_pass_rate or decision == "SLA_MET"):
                 self._overall_best_pass_rate = ev.pass_rate_pct
                 shutil.copyfile(loop_eval_path, self.run_dir / "eval_outputs.jsonl")
 
@@ -1244,7 +1350,11 @@ class AdaptiveSizingEngine:
         targets = self.config.targets
         if targets.max_p95_latency_ms is not None and rec.p95_latency_ms > targets.max_p95_latency_ms:
             return True
+        if targets.max_p95_ttft_ms is not None and rec.p95_ttft_ms > 0 and rec.p95_ttft_ms > targets.max_p95_ttft_ms:
+            return True
         if targets.min_tokens_per_sec is not None and rec.avg_tokens_per_sec < targets.min_tokens_per_sec:
+            return True
+        if targets.max_vram_gb is not None and rec.peak_vram_gb > 0 and rec.peak_vram_gb > targets.max_vram_gb:
             return True
         return bool(targets.max_weights_gb is not None and rec.weights_gb > targets.max_weights_gb)
 
@@ -1441,6 +1551,9 @@ class AdaptiveSizingEngine:
                 artifact_dir=selected.artifact_dir,
                 avg_prompt_tokens=ev_test.avg_prompt_tokens,
                 avg_completion_tokens=ev_test.avg_completion_tokens,
+                avg_ttft_ms=ev_test.avg_ttft_ms,
+                p95_ttft_ms=ev_test.p95_ttft_ms,
+                peak_vram_gb=ev_test.peak_vram_gb,
                 total_params_b=selected.total_params_b,
                 export_warnings=list(selected.export_warnings),
             )
@@ -1511,6 +1624,9 @@ class AdaptiveSizingEngine:
                             artifact_dir=l0_hist.artifact_dir if l0_hist else str(l0_gguf),
                             avg_prompt_tokens=ev_l0_test.avg_prompt_tokens,
                             avg_completion_tokens=ev_l0_test.avg_completion_tokens,
+                            avg_ttft_ms=ev_l0_test.avg_ttft_ms,
+                            p95_ttft_ms=ev_l0_test.p95_ttft_ms,
+                            peak_vram_gb=ev_l0_test.peak_vram_gb,
                             total_params_b=selected.total_params_b,
                             export_warnings=list(l0_hist.export_warnings) if l0_hist else [],
                         )

@@ -128,7 +128,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         response_part="<|turn>model\n",
         use_vision_model=True,
         est_train_vram_gb=18.0,
-        est_q4_size_gb=4.6,
+        est_q4_size_gb=5.0,
         recommended_role="both",
     ),
     "qwen2.5-7b": ModelSpec(

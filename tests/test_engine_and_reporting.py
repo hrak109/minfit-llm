@@ -292,7 +292,12 @@ def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
         students=["qwen2.5-0.5b", "qwen2.5-1.5b"],
         data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
         validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
-        training=TrainingConfig(inquisitor_enabled=True, inquisitor_probes_per_loop=2, dpo_mine_max_prompts=10),
+        training=TrainingConfig(
+            inquisitor_enabled=True,
+            inquisitor_probes_per_loop=2,
+            dpo_mine_max_prompts=10,
+            dpo_allow_synthetic_negatives=True,
+        ),
         targets=SizingTargets(
             min_accuracy_pct=95.0,
             max_p95_latency_ms=3000.0,
@@ -816,7 +821,7 @@ def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
         students=["qwen2.5-1.5b"],
         data=DataConfig(mode="prompt_answer_pairs", train_path=str(data_path), eval_split_ratio=0.5),
         validation=ValidationConfig(require_json=True, json_required_keys=["ok"]),
-        training=TrainingConfig(inquisitor_enabled=False, dpo_mine_max_prompts=4),
+        training=TrainingConfig(inquisitor_enabled=False, dpo_mine_max_prompts=4, dpo_allow_synthetic_negatives=True),
         targets=SizingTargets(
             min_accuracy_pct=95.0,
             max_p95_latency_ms=1000.0,

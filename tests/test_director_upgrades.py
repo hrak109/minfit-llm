@@ -197,7 +197,7 @@ def test_preflight_check_drops_single_cold_start_spike(monkeypatch):
     monkeypatch.setattr(backend.client, "chat", _cold_spike_chat)
     ok, p95, reason = backend.preflight_check(spec, eval_rows)
     assert ok is True and reason == "ok" and p95 < 1000.0
-    assert all(c["max_tokens"] == 256 for c in calls)
+    assert all(c["max_tokens"] == 64 for c in calls)
 
     # Steady-state slow model must still be pruned
     calls.clear()
@@ -209,6 +209,25 @@ def test_preflight_check_drops_single_cold_start_spike(monkeypatch):
     monkeypatch.setattr(backend.client, "chat", _always_slow_chat)
     ok2, p95_2, reason2 = backend.preflight_check(spec, eval_rows)
     assert ok2 is False and p95_2 == 7000.0 and "exceeds_limit" in reason2
+
+    # Throughput-based pruning catches slow tok/s even when short-probe latency looks fine
+    cfg_tps = ExperimentConfig(
+        name="pf-tps-test",
+        students=["llama3.2-1b"],
+        student_inference=EndpointConfig(provider="ollama", max_tokens=512),
+        targets=SizingTargets(min_tokens_per_sec=100.0, max_p95_latency_ms=5000.0, preflight_latency_check=True),
+    )
+    backend_tps = LocalQLoRABackend(cfg_tps)
+    monkeypatch.setattr(backend_tps, "warmup_model", lambda tag: None)
+    monkeypatch.setattr(
+        backend_tps.client,
+        "chat",
+        lambda messages, model=None, temperature=0.0, max_tokens=None: SimpleNamespace(
+            text="ok", latency_ms=400.0, tokens_per_sec=40.0, ttft_ms=50.0
+        ),
+    )
+    ok3, _p95_3, reason3 = backend_tps.preflight_check(spec, eval_rows)
+    assert ok3 is False and "preflight_tps_" in reason3
 
 
 def test_unified_gate2_messages_and_eval_temperature_default():

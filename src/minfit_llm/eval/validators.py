@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from minfit_llm.task import TaskSample, TaskSpec
 
 _JSON_OBJ_RE = re.compile(r"\{[\s\S]*\}")
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_PARSE_RETRY_ERRORS = frozenset({"judge_unparseable_output", "judge_json_decode_error"})
 
 
 @dataclass
@@ -22,16 +24,42 @@ class GateVerdict:
 
 
 def parse_judge_json(raw: str) -> tuple[bool, dict]:
-    """Parse strict binary JSON verdict from a semantic judge LLM."""
-    m = _JSON_OBJ_RE.search(raw or "")
-    if not m:
+    """Parse strict binary JSON verdict from a semantic judge LLM (handles fences & surrounding prose)."""
+    text = (raw or "").strip()
+    if not text:
         return False, {"pass": False, "reason": "judge_unparseable_output"}
-    try:
-        obj = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return False, {"pass": False, "reason": "judge_json_decode_error"}
-    passed = bool(obj.get("pass", False))
-    return passed, obj
+    fenced = _CODE_FENCE_RE.search(text)
+    candidates = [fenced.group(1).strip(), text] if fenced else [text]
+
+    saw_brace = False
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        m = _JSON_OBJ_RE.search(cand)
+        if m:
+            saw_brace = True
+            try:
+                obj = json.loads(m.group(0))
+                if isinstance(obj, dict):
+                    return bool(obj.get("pass", False)), obj
+            except json.JSONDecodeError:
+                pass
+        # Scan backwards from the last '{' so trailing/leading prose with braces doesn't break valid JSON
+        pos = len(cand)
+        while True:
+            idx = cand.rfind("{", 0, pos)
+            if idx < 0:
+                break
+            saw_brace = True
+            try:
+                obj, _ = decoder.raw_decode(cand, idx)
+                if isinstance(obj, dict):
+                    return bool(obj.get("pass", False)), obj
+            except json.JSONDecodeError:
+                pass
+            pos = idx
+
+    reason = "judge_json_decode_error" if saw_brace else "judge_unparseable_output"
+    return False, {"pass": False, "reason": reason}
 
 
 def _format_history(history: list[dict[str, str]]) -> str:
@@ -160,9 +188,20 @@ def evaluate_two_gate(
         reference_context=ref_ctx,
         include_reference_answer=inc_ref,
     )
+    max_attempts = 1 + max(0, int(getattr(task.config.validation, "judge_parse_retries", 2)))
+    retry_prompt = (
+        "Your previous output was not valid JSON. Reply ONLY with one compact JSON object: "
+        '{"pass": true/false, "factual_ok": true/false, "instruction_ok": true/false, "reason": "short specific reason"}'
+    )
     try:
-        raw_judge = judge_fn(msgs)
-        g2_ok, g2_meta = parse_judge_json(raw_judge)
+        g2_ok = False
+        g2_meta: dict = {"pass": False, "reason": "judge_unparseable_output"}
+        for attempt in range(max_attempts):
+            cur_msgs = msgs if attempt == 0 else [*msgs, {"role": "user", "content": retry_prompt}]
+            raw_judge = judge_fn(cur_msgs)
+            g2_ok, g2_meta = parse_judge_json(raw_judge)
+            if g2_meta.get("reason") not in _PARSE_RETRY_ERRORS:
+                break
     except Exception as exc:
         return GateVerdict(
             passed=False,

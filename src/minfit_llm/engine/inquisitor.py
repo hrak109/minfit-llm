@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from minfit_llm.eval.leakage import LeakageGuard, normalize_text
+from minfit_llm.eval.validators import evaluate_two_gate
 from minfit_llm.task import TaskSample, TaskSpec
 
 _JSON_ARRAY_RE = re.compile(r"\[[\s\S]*\]")
@@ -252,6 +253,8 @@ def generate_inquisitor_probes(
     num_probes: int = 30,
     workers: int = 4,
     seed: int = 42,
+    judge_fn: Callable[[list[dict[str, str]]], str] | None = None,
+    verify_with_judge: bool = False,
 ) -> list[InquisitorProbe]:
     """Synthesize leakage-free adversarial prompts targeting observed student failure modes."""
     if num_probes <= 0 or (not error_breakdown and not sample_failures):
@@ -269,7 +272,7 @@ def generate_inquisitor_probes(
                 p = str(msgs[-1].get("content") or "").strip()
         if p:
             eval_prompts.append(p)
-    guard = LeakageGuard(eval_prompts)
+    guard = LeakageGuard(eval_prompts, char_ngram_threshold=0.75, char_ngram_n=3)
 
     # Collect prompt conventions & per-sample system prompts (plus richer teacher prompts) from train_rows
     by_cat_sys: dict[str, list[str]] = {}
@@ -394,6 +397,22 @@ def generate_inquisitor_probes(
         v_res = task.validate_deterministic(chosen, sample)
         if not v_res.ok:
             return idx, None
+        # Reject teacher answers that fail deterministic numeric checks against reference knowledge
+        num_checked, num_passed, _ = task.verify_numeric_facts(chosen, sample)
+        if num_checked and not num_passed:
+            return idx, None
+        # Optionally verify teacher chosen answer with Gate-2 (zero teacher-answer circularity)
+        if verify_with_judge and judge_fn is not None:
+            g2_verdict = evaluate_two_gate(
+                task,
+                sample,
+                chosen,
+                judge_fn=judge_fn,
+                use_semantic_judge=True,
+                include_reference_answer=False,
+            )
+            if not g2_verdict.passed:
+                return idx, None
         msgs = [*task.build_student_messages(sample), {"role": "assistant", "content": chosen}]
         return idx, InquisitorProbe(
             prompt=sample.prompt,

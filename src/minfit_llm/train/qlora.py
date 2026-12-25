@@ -6,11 +6,14 @@ import gc
 import inspect
 import json
 import os
+import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -280,9 +283,61 @@ def apply_rpo_regularization(
     return out
 
 
+def attach_frozen_sft_ref_adapter(
+    model: Any,
+    sft_adapter_dir: Path,
+    dpo_cfg_kwargs: dict[str, Any],
+    cfg_cls: Any,
+) -> tuple[dict[str, Any], str]:
+    """Ensure DPO computes reference log-probs from the frozen SFT adapter, not the untuned base model.
+
+    With PEFT models and `ref_model=None`, TRL falls back to `disable_adapter()` which points the
+    reference policy at the untuned base weights rather than the Loop-0 SFT checkpoint (even when
+    `precompute_ref_log_probs=True`). This helper loads a frozen copy of `sft_adapter_dir` as
+    `ref_adapter_name="sft_ref"` when supported; otherwise it returns `"peft_base_fallback_warning"`
+    explicitly so callers never silently assume SFT anchoring occurred.
+    """
+    out = dict(dpo_cfg_kwargs)
+    params = inspect.signature(cfg_cls.__init__).parameters
+    if hasattr(model, "load_adapter") and "ref_adapter_name" in params:
+        raw_active = getattr(model, "active_adapter", "default")
+        if isinstance(raw_active, (list, tuple)):
+            active = str(raw_active[0]) if raw_active else "default"
+        else:
+            active = str(raw_active or "default")
+        loaded = False
+        try:
+            model.load_adapter(str(sft_adapter_dir), adapter_name="sft_ref", is_trainable=False)
+            loaded = True
+        except TypeError:
+            try:
+                model.load_adapter(str(sft_adapter_dir), "sft_ref")
+                loaded = True
+            except Exception:
+                loaded = False
+        except Exception:
+            loaded = False
+        if loaded:
+            if hasattr(model, "named_parameters"):
+                with contextlib.suppress(Exception):
+                    for pname, param in model.named_parameters():
+                        if "sft_ref" in pname:
+                            param.requires_grad = False
+            if hasattr(model, "set_adapter"):
+                with contextlib.suppress(Exception):
+                    model.set_adapter(active)
+            out["ref_adapter_name"] = "sft_ref"
+            if "model_adapter_name" in params:
+                out["model_adapter_name"] = active
+            return out, "frozen_sft_adapter"
+
+    return out, "peft_base_fallback_warning"
+
+
 def compute_effective_dpo_schedule(n_pairs: int, train_cfg: TrainingConfig) -> tuple[int, int]:
-    """Compute (effective_epochs, effective_grad_accum) so small DPO pair sets aren't step-starved."""
+    """Compute (effective_epochs, effective_grad_accum) bounded by `dpo_max_epochs`."""
     epochs = max(1, int(train_cfg.dpo_epochs))
+    max_epochs = max(epochs, int(getattr(train_cfg, "dpo_max_epochs", 2)))
     grad_accum = max(1, int(train_cfg.dpo_grad_accum))
     batch_size = max(1, int(train_cfg.dpo_batch_size))
     min_steps = max(0, int(getattr(train_cfg, "dpo_min_steps", 0)))
@@ -295,7 +350,7 @@ def compute_effective_dpo_schedule(n_pairs: int, train_cfg: TrainingConfig) -> t
 
     while _est_steps(epochs, grad_accum) < min_steps and (batch_size * grad_accum) > 2 and grad_accum > 1:
         grad_accum -= 1
-    while _est_steps(epochs, grad_accum) < min_steps and epochs < 4:
+    while _est_steps(epochs, grad_accum) < min_steps and epochs < max_epochs:
         epochs += 1
     return epochs, grad_accum
 
@@ -362,7 +417,7 @@ def run_dpo_training(
             "optim": "adamw_8bit",
             "report_to": "none",
             "logging_steps": 5,
-            "save_strategy": "epoch",
+            "save_strategy": "no",
             "seed": train_cfg.seed,
             "max_length": train_cfg.max_seq_length,
             "dataloader_num_workers": 0,
@@ -375,6 +430,13 @@ def run_dpo_training(
             DPOConfig,
             float(getattr(train_cfg, "dpo_rpo_alpha", 0.0)),
         )
+        dpo_cfg_kwargs, ref_mode = attach_frozen_sft_ref_adapter(
+            model, sft_adapter_dir, dpo_cfg_kwargs, DPOConfig
+        )
+        print(
+            f"[DPO] ref_mode={ref_mode} | epochs={eff_epochs} | grad_accum={eff_grad_accum} | pairs={len(ds)}",
+            flush=True,
+        )
 
         trainer_cls = make_text_only_dpo_trainer_cls(DPOTrainer)
         trainer = trainer_cls(
@@ -385,7 +447,19 @@ def run_dpo_training(
             **{tok_kw: txt_tok},
         )
         trainer.is_vision_model = False
+        trainer_ref_name = getattr(trainer, "ref_adapter_name", None)
+        print(
+            f"[DPO] trainer.ref_adapter_name={trainer_ref_name} | "
+            f"trainer.model_adapter_name={getattr(trainer, 'model_adapter_name', None)} | "
+            f"trainer.ref_model_is_none={getattr(trainer, 'ref_model', None) is None}",
+            flush=True,
+        )
         trainer.train()
+
+        # Remove frozen reference adapter before saving so final_dir holds only the trained adapter
+        if ref_mode == "frozen_sft_adapter" and hasattr(model, "delete_adapter"):
+            with contextlib.suppress(Exception):
+                model.delete_adapter("sft_ref")
 
         final_dir = output_dir / "final"
         model.save_pretrained(str(final_dir))
@@ -394,6 +468,10 @@ def run_dpo_training(
             "adapter_dir": str(final_dir),
             "wall_sec": round(time.perf_counter() - t0, 2),
             "dpo_pairs": len(ds),
+            "ref_mode": ref_mode,
+            "trainer_ref_adapter_name": trainer_ref_name,
+            "effective_epochs": eff_epochs,
+            "effective_grad_accum": eff_grad_accum,
         }
     finally:
         _release_torch_vram(trainer, model, tokenizer)
@@ -421,8 +499,13 @@ def find_llama_binary(name: str) -> str | None:
     return None
 
 
-def build_imatrix_calibration_text(source_path: Path, out_txt: Path, max_rows: int = 300) -> Path:
-    """Create a plain-text calibration corpus for llama-imatrix from .txt or .jsonl training data."""
+def build_imatrix_calibration_text(
+    source_path: Path,
+    out_txt: Path,
+    max_rows: int = 300,
+    seed: int = 42,
+) -> Path:
+    """Create a category-stratified plain-text calibration corpus for llama-imatrix."""
     out_txt.parent.mkdir(parents=True, exist_ok=True)
     limit = max(1, int(max_rows))
     if source_path.suffix.lower() == ".txt":
@@ -430,7 +513,7 @@ def build_imatrix_calibration_text(source_path: Path, out_txt: Path, max_rows: i
         out_txt.write_text("\n\n".join(chunks[:limit]), encoding="utf-8")
         return out_txt
 
-    snippets: list[str] = []
+    buckets: dict[str, list[str]] = defaultdict(list)
     for line in source_path.read_text(encoding="utf-8", errors="replace").splitlines():
         s = line.strip()
         if not s:
@@ -446,9 +529,29 @@ def build_imatrix_calibration_text(source_path: Path, out_txt: Path, max_rows: i
             a = str(obj.get("answer") or "").strip()
             text = "\n".join(part for part in (p, a) if part)
         if text:
-            snippets.append(text)
-        if len(snippets) >= limit:
+            meta = obj.get("meta") or obj.get("metadata") or {}
+            cat = str((meta.get("category") if isinstance(meta, dict) else None) or obj.get("category") or "general").strip() or "general"
+            buckets[cat].append(text)
+
+    rng = random.Random(seed)
+    cat_keys = sorted(buckets.keys())
+    for k in cat_keys:
+        rng.shuffle(buckets[k])
+
+    snippets: list[str] = []
+    idx = 0
+    while len(snippets) < limit:
+        added = False
+        for k in cat_keys:
+            items = buckets[k]
+            if idx < len(items):
+                snippets.append(items[idx])
+                added = True
+                if len(snippets) >= limit:
+                    break
+        if not added:
             break
+        idx += 1
     out_txt.write_text("\n\n".join(snippets), encoding="utf-8")
     return out_txt
 
@@ -461,6 +564,7 @@ def apply_imatrix_quantization(
     *,
     chunks: int = 48,
     ctx: int = 512,
+    process_output: bool = True,
     llama_quant_bin: str | None = None,
     llama_imat_bin: str | None = None,
 ) -> tuple[dict[str, str], list[str]]:
@@ -484,26 +588,30 @@ def apply_imatrix_quantization(
         if rc_q8 != 0 or not q8_calib.exists():
             return {}, ["imatrix_q8_prep_failed_fallback_standard"]
 
-        rc_im = subprocess.run(
-            [
-                i_bin,
-                "-m",
-                str(q8_calib),
-                "-f",
-                str(calib_txt),
-                "-o",
-                str(imat_dat),
-                "-ngl",
-                "99",
-                "-c",
-                str(int(ctx)),
-                "--chunks",
-                str(int(chunks)),
-            ],
-            check=False,
-        ).returncode
+        base_imat_cmd = [
+            i_bin,
+            "-m",
+            str(q8_calib),
+            "-f",
+            str(calib_txt),
+            "-o",
+            str(imat_dat),
+            "-ngl",
+            "99",
+            "-c",
+            str(int(ctx)),
+            "--chunks",
+            str(int(chunks)),
+        ]
+        if process_output:
+            rc_im = subprocess.run([*base_imat_cmd, "--process-output"], check=False).returncode
+            if rc_im != 0 or not imat_dat.exists():
+                warnings.append("imatrix_process_output_unsupported_retried")
+                rc_im = subprocess.run(base_imat_cmd, check=False).returncode
+        else:
+            rc_im = subprocess.run(base_imat_cmd, check=False).returncode
         if rc_im != 0 or not imat_dat.exists():
-            return {}, ["imatrix_calibration_failed_fallback_standard"]
+            return {}, [*warnings, "imatrix_calibration_failed_fallback_standard"]
 
         stem = f16_gguf.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
         for raw_q in quants:
@@ -612,71 +720,86 @@ def export_to_gguf(
         export_warnings.append("vision_projector_dropped_text_only_gguf")
 
     imatrix_used = False
-    if calib_src is not None:
-        f16_match = [f for f in text_gguf_files if "f16" in f.name.lower() or "bf16" in f.name.lower()]
-        f16_src = f16_match[0] if f16_match else text_gguf_files[0]
-        cal_txt = out_dir / "_imatrix_calib.txt"
-        try:
-            build_imatrix_calibration_text(calib_src, cal_txt, max_rows=train_cfg.imatrix_max_rows)
-            im_exported, im_warns = apply_imatrix_quantization(
-                f16_src,
-                out_dir,
-                quant_list,
-                cal_txt,
-                chunks=train_cfg.imatrix_chunks,
-                ctx=train_cfg.imatrix_ctx,
-            )
-            export_warnings.extend(im_warns)
-            if im_exported:
-                exported.update(im_exported)
-                imatrix_used = True
-        finally:
-            with contextlib.suppress(OSError):
-                if cal_txt.exists():
-                    cal_txt.unlink()
-        if not imatrix_used:
-            # Fallback: quantize directly from F16 without imatrix
-            q_bin = find_llama_binary("llama-quantize")
-            if q_bin:
-                stem = f16_src.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
-                for q in quant_list:
-                    if q in {"f16", "bf16"}:
-                        exported[q] = str(f16_src)
-                    else:
-                        dest = out_dir / f"{stem}-{q}.gguf"
-                        rc = subprocess.run([q_bin, str(f16_src), str(dest), q.upper()], check=False).returncode
-                        if rc == 0 and dest.exists():
-                            exported[q] = str(dest)
+    keep_f16 = ("f16" in quant_list) or ("bf16" in quant_list)
+    try:
+        if calib_src is not None:
+            f16_match = [f for f in text_gguf_files if "f16" in f.name.lower() or "bf16" in f.name.lower()]
+            f16_src = f16_match[0] if f16_match else text_gguf_files[0]
+            cal_txt = out_dir / "_imatrix_calib.txt"
+            try:
+                build_imatrix_calibration_text(
+                    calib_src,
+                    cal_txt,
+                    max_rows=train_cfg.imatrix_max_rows,
+                    seed=train_cfg.seed,
+                )
+                im_exported, im_warns = apply_imatrix_quantization(
+                    f16_src,
+                    out_dir,
+                    quant_list,
+                    cal_txt,
+                    chunks=train_cfg.imatrix_chunks,
+                    ctx=train_cfg.imatrix_ctx,
+                    process_output=bool(getattr(train_cfg, "imatrix_process_output", True)),
+                )
+                export_warnings.extend(im_warns)
+                if im_exported:
+                    exported.update(im_exported)
+                    imatrix_used = True
+            finally:
+                with contextlib.suppress(OSError):
+                    if cal_txt.exists():
+                        cal_txt.unlink()
+            if not imatrix_used:
+                # Fallback: quantize directly from F16 without imatrix
+                q_bin = find_llama_binary("llama-quantize")
+                if q_bin:
+                    stem = f16_src.stem.replace("-f16", "").replace("_f16", "").replace("-F16", "").replace("_F16", "")
+                    for q in quant_list:
+                        if q in {"f16", "bf16"}:
+                            exported[q] = str(f16_src)
+                        else:
+                            dest = out_dir / f"{stem}-{q}.gguf"
+                            rc = subprocess.run([q_bin, str(f16_src), str(dest), q.upper()], check=False).returncode
+                            if rc == 0 and dest.exists():
+                                exported[q] = str(dest)
 
-    for q in quant_list:
-        chosen: Path | None = Path(exported[q]) if q in exported else None
-        if chosen is None:
-            match = [f for f in text_gguf_files if q in f.name.lower()]
-            chosen = match[0] if match else (text_gguf_files[0] if text_gguf_files else None)
-        if chosen:
-            exported[q] = str(chosen)
-            if unsloth_modelfile_text:
-                # Preserve Unsloth's model-specific TEMPLATE & stop tokens, pointing FROM at the rescued GGUF
-                mf_lines = []
-                replaced_from = False
-                for line in unsloth_modelfile_text.splitlines():
-                    if line.strip().upper().startswith("FROM "):
-                        mf_lines.append(f"FROM ./{chosen.name}")
-                        replaced_from = True
-                    else:
-                        mf_lines.append(line)
-                if not replaced_from:
-                    mf_lines.insert(0, f"FROM ./{chosen.name}")
-                if not any("num_ctx" in ln.lower() for ln in mf_lines):
-                    mf_lines.append("PARAMETER num_ctx 8192")
-                mf = "\n".join(mf_lines) + "\n"
-            else:
-                mf = f"FROM ./{chosen.name}\nPARAMETER temperature 0.7\nPARAMETER num_ctx 8192\n"
-            (out_dir / f"Modelfile.{q}").write_text(mf, encoding="utf-8")
-            if q == primary_quant:
-                (out_dir / "Modelfile").write_text(mf, encoding="utf-8")
+        for q in quant_list:
+            chosen: Path | None = Path(exported[q]) if q in exported else None
+            if chosen is None:
+                match = [f for f in text_gguf_files if q in f.name.lower()]
+                chosen = match[0] if match else (text_gguf_files[0] if text_gguf_files else None)
+            if chosen:
+                exported[q] = str(chosen)
+                if unsloth_modelfile_text:
+                    # Preserve Unsloth's model-specific TEMPLATE & stop tokens, pointing FROM at the rescued GGUF
+                    mf_lines = []
+                    replaced_from = False
+                    for line in unsloth_modelfile_text.splitlines():
+                        if line.strip().upper().startswith("FROM "):
+                            mf_lines.append(f"FROM ./{chosen.name}")
+                            replaced_from = True
+                        else:
+                            mf_lines.append(line)
+                    if not replaced_from:
+                        mf_lines.insert(0, f"FROM ./{chosen.name}")
+                    if not any("num_ctx" in ln.lower() for ln in mf_lines):
+                        mf_lines.append("PARAMETER num_ctx 8192")
+                    mf = "\n".join(mf_lines) + "\n"
+                else:
+                    mf = f"FROM ./{chosen.name}\nPARAMETER temperature 0.7\nPARAMETER num_ctx 8192\n"
+                (out_dir / f"Modelfile.{q}").write_text(mf, encoding="utf-8")
+                if q == primary_quant:
+                    (out_dir / "Modelfile").write_text(mf, encoding="utf-8")
+    finally:
+        # Always reclaim temporary F16/BF16 master GGUFs unless explicitly requested (even on mid-export crash)
+        if not keep_f16 and calib_src is not None:
+            for f in list(out_dir.glob("*.gguf")):
+                if "mmproj" not in f.name.lower() and ("f16" in f.name.lower() or "bf16" in f.name.lower()):
+                    with contextlib.suppress(OSError):
+                        f.unlink()
 
-    if exported and "f16" not in quant_list and "bf16" not in quant_list:
+    if exported and not keep_f16:
         for f in list(out_dir.glob("*.gguf")):
             if "mmproj" not in f.name.lower() and ("f16" in f.name.lower() or "bf16" in f.name.lower()):
                 with contextlib.suppress(OSError):
@@ -698,8 +821,42 @@ def export_to_gguf(
     }
 
 
-def run_in_subprocess(action: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Execute SFT, DPO, or GGUF export in an isolated child process so the OS reclaims 100% of host RAM & VRAM on exit."""
+def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a child process and its entire POSIX process group gracefully, then SIGKILL if needed."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=5.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(OSError):
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=5.0)
+
+
+def run_in_subprocess(
+    action: str,
+    payload: dict[str, Any],
+    timeout_sec: int | None = None,
+) -> dict[str, Any]:
+    """Execute SFT, DPO, or GGUF export in an isolated process group with timeout & clean teardown."""
+    eff_timeout: int | None = timeout_sec
+    if eff_timeout is None:
+        raw_t = (payload.get("train_cfg") or {}).get("subprocess_timeout_sec")
+        eff_timeout = int(raw_t) if raw_t else None
+
     with tempfile.TemporaryDirectory(prefix=f"minfit_{action}_") as tmp_dir:
         req_path = Path(tmp_dir) / "request.json"
         res_path = Path(tmp_dir) / "result.json"
@@ -708,13 +865,25 @@ def run_in_subprocess(action: str, payload: dict[str, Any]) -> dict[str, Any]:
         worker_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         worker_env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
         worker_env.setdefault("TOKENIZERS_PARALLELISM", "false")
-        proc = subprocess.run(
+        popen_kwargs: dict[str, Any] = {"env": worker_env}
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
             [sys.executable, "-m", "minfit_llm.train.qlora", action, str(req_path), str(res_path)],
-            env=worker_env,
-            check=False,
+            **popen_kwargs,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"Training worker '{action}' exited with code {proc.returncode}")
+        try:
+            rc = proc.wait(timeout=eff_timeout)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_group(proc)
+            raise TimeoutError(
+                f"Training worker '{action}' timed out after {eff_timeout}s and was terminated cleanly."
+            ) from exc
+        except BaseException:
+            _terminate_process_group(proc)
+            raise
+        if rc != 0:
+            raise RuntimeError(f"Training worker '{action}' exited with code {rc}")
         if not res_path.exists():
             raise RuntimeError(f"Training worker '{action}' finished without writing result JSON")
         return json.loads(res_path.read_text(encoding="utf-8"))

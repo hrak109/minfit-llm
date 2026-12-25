@@ -32,6 +32,7 @@ class ChatResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tokens_per_sec: float | None = None
+    ttft_ms: float | None = None
 
 
 class LLMClient:
@@ -96,6 +97,31 @@ class LLMClient:
             pass
         return evicted
 
+    def get_loaded_model_memory_gb(self, model: str | None = None) -> tuple[float | None, float | None]:
+        """Return (vram_gib, total_ram_gib) for a loaded Ollama model via /api/ps, or (None, None)."""
+        if not self._is_native_ollama():
+            return None, None
+        target = (model or self.config.model or "").strip()
+        if not target or target == "auto":
+            return None, None
+        target_norm = target if ":" in target else f"{target}:latest"
+        try:
+            resp = self._client.get(f"{self._ollama_root()}/api/ps", timeout=5.0)
+            if resp.status_code != 200:
+                return None, None
+            for entry in resp.json().get("models") or []:
+                name = str(entry.get("name") or entry.get("model") or "").strip()
+                name_norm = name if ":" in name else f"{name}:latest"
+                if name == target or name_norm == target_norm:
+                    size_vram = entry.get("size_vram")
+                    size_total = entry.get("size")
+                    vram_gib = round(float(size_vram) / (1024**3), 3) if size_vram is not None else None
+                    ram_gib = round(float(size_total) / (1024**3), 3) if size_total is not None else None
+                    return vram_gib, ram_gib
+        except Exception:
+            return None, None
+        return None, None
+
     def delete_model(self, model: str) -> bool:
         """Delete a temporary local Ollama model tag to reclaim scratch disk space."""
         if not self._is_native_ollama() or not model:
@@ -157,17 +183,20 @@ class LLMClient:
                     raw_text = (data.get("message") or {}).get("content", "")
                     eval_cnt = int(data.get("eval_count") or 0)
                     eval_dur_ns = int(data.get("eval_duration") or 0)
+                    prompt_dur_ns = int(data.get("prompt_eval_duration") or 0)
                     tps = (
                         round(eval_cnt / (eval_dur_ns / 1e9), 2)
                         if (eval_cnt > 0 and eval_dur_ns > 0)
                         else None
                     )
+                    ttft_ms = round(prompt_dur_ns / 1e6, 2) if prompt_dur_ns > 0 else None
                     return ChatResult(
                         text=strip_thoughts(raw_text),
                         latency_ms=round(elapsed_ms, 2),
                         prompt_tokens=int(data.get("prompt_eval_count") or 0),
                         completion_tokens=eval_cnt,
                         tokens_per_sec=tps,
+                        ttft_ms=ttft_ms,
                     )
 
                 base = self.config.base_url.rstrip("/")

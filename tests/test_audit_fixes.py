@@ -846,3 +846,493 @@ def test_imatrix_calibration_text_and_quantization(tmp_path: Path, monkeypatch):
     assert Path(exported["q8_0"]).exists()
     assert any("--imatrix" in c for c in calls)
     assert any(c[0] == "mock-i" and "--chunks" in c and "24" in c for c in calls)
+    assert any(c[0] == "mock-i" and "--process-output" in c for c in calls)
+
+
+def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
+    from minfit_llm.train.qlora import attach_frozen_sft_ref_adapter, compute_effective_dpo_schedule
+
+    # 1. Frozen sft_ref adapter path
+    class _CfgWithRefAdapter:
+        def __init__(self, ref_adapter_name=None, model_adapter_name=None):
+            pass
+
+    class _FakeParam:
+        def __init__(self):
+            self.requires_grad = True
+
+    class _FakePeft:
+        def __init__(self):
+            self.loaded = []
+            self.active = None
+            self._p = _FakeParam()
+
+        def load_adapter(self, path, adapter_name=None, is_trainable=True):
+            self.loaded.append((path, adapter_name, is_trainable))
+
+        def named_parameters(self):
+            yield ("layer.lora_A.sft_ref.weight", self._p)
+
+        def set_adapter(self, name):
+            self.active = name
+
+    m = _FakePeft()
+    kw, mode = attach_frozen_sft_ref_adapter(m, tmp_path / "sft", {}, _CfgWithRefAdapter)
+    assert mode == "frozen_sft_adapter"
+    assert kw["ref_adapter_name"] == "sft_ref" and kw["model_adapter_name"] == "default"
+    assert m.active == "default" and m._p.requires_grad is False
+
+    # 2. Config without ref_adapter_name honestly warns (precompute_ref_log_probs still uses disable_adapter() on PEFT)
+    class _CfgPrecompute:
+        def __init__(self, precompute_ref_log_probs=False):
+            pass
+
+    kw2, mode2 = attach_frozen_sft_ref_adapter(object(), tmp_path / "sft", {}, _CfgPrecompute)
+    assert mode2 == "peft_base_fallback_warning" and "precompute_ref_log_probs" not in kw2
+
+    # 3. Warning fallback when neither supported
+    class _CfgBare:
+        def __init__(self, beta=0.1):
+            pass
+
+    _kw3, mode3 = attach_frozen_sft_ref_adapter(object(), tmp_path / "sft", {}, _CfgBare)
+    assert mode3 == "peft_base_fallback_warning"
+
+    # 4. Epoch cap respected by compute_effective_dpo_schedule
+    cfg = TrainingConfig(dpo_epochs=1, dpo_max_epochs=2, dpo_batch_size=2, dpo_grad_accum=4, dpo_min_steps=50)
+    ep, ga = compute_effective_dpo_schedule(10, cfg)
+    assert ep <= 2 and ga == 1
+
+
+def test_inquisitor_rejects_numeric_and_judge_failed_teacher_labels():
+    from minfit_llm.engine.inquisitor import generate_inquisitor_probes
+
+    class _NumTask(TaskSpec):
+        def verify_numeric_facts(self, reply: str, sample: TaskSample) -> tuple[bool, bool, str]:
+            if "BAD_NUM" in reply:
+                return True, False, "bad_num"
+            return True, True, "ok"
+
+    cfg = ExperimentConfig(name="inq-verify", validation=ValidationConfig(semantic_judge=True, auto_json=False))
+    task = _NumTask(cfg)
+
+    calls = {"spec": 0}
+
+    def _teacher(msgs):
+        if "red-teamer" in msgs[0]["content"]:
+            calls["spec"] += 1
+            if calls["spec"] == 1:
+                return json.dumps([
+                    {"prompt": "probe numeric fail", "category": "cal", "target_error": "math"},
+                    {"prompt": "probe judge fail", "category": "cal", "target_error": "tone"},
+                    {"prompt": "probe clean pass", "category": "cal", "target_error": "ok"},
+                ])
+            return "[]"
+        u = msgs[-1]["content"]
+        if "numeric fail" in u:
+            return "BAD_NUM answer"
+        if "judge fail" in u:
+            return "BAD_JUDGE answer"
+        return "GOOD answer"
+
+    def _judge(msgs):
+        txt = msgs[1]["content"]
+        ok = "BAD_JUDGE" not in txt
+        return json.dumps({"pass": ok, "factual_ok": ok, "instruction_ok": ok, "reason": "ok" if ok else "bad"})
+
+    probes = generate_inquisitor_probes(
+        task=task,
+        teacher_fn=_teacher,
+        error_breakdown={"math": 2},
+        sample_failures=[],
+        train_rows=[],
+        eval_rows=[],
+        num_probes=3,
+        workers=1,
+        judge_fn=_judge,
+        verify_with_judge=True,
+    )
+    assert [p.prompt for p in probes] == ["probe clean pass"]
+
+
+def test_mine_dpo_pairs_skips_synthetic_negatives_by_default(tmp_path: Path):
+    cfg = ExperimentConfig(
+        name="no-syn-neg",
+        output_dir=str(tmp_path / "run"),
+        validation=ValidationConfig(require_json=True, json_required_keys=["a", "b"], semantic_judge=False),
+        training=TrainingConfig(dpo_allow_synthetic_negatives=False, inquisitor_enabled=False),
+    )
+    assert TrainingConfig().dpo_allow_synthetic_negatives is False
+
+    class _PassBackend(_ThreeWayFakeBackend):
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            return '```json\n{"a": 1, "b": 2}\n```', 20.0
+
+    eng = AdaptiveSizingEngine(cfg, backend=_PassBackend(), progress_cb=lambda _: None)
+    tr_rows = [{
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "give json"},
+            {"role": "assistant", "content": '```json\n{"a": 1, "b": 2}\n```'},
+        ],
+        "meta": {"prompt": "give json", "category": "json"},
+    }]
+    stats = eng._mine_dpo_pairs("tag", tr_rows, tmp_path / "dpo.jsonl")
+    assert stats.total_pairs == 0 and stats.mined_pairs == 0
+
+
+def test_evaluate_two_gate_retries_unparseable_judge_json():
+    cfg = ExperimentConfig(name="retry-j", validation=ValidationConfig(semantic_judge=True, judge_parse_retries=2))
+    task = TaskSpec(cfg)
+    sample = TaskSample(prompt="say hi", answer="hi", category="chat")
+    attempts = {"n": 0}
+
+    def _flaky_judge(msgs):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            return "Sorry, I forgot to output JSON!"
+        return '```json\n{"pass": true, "factual_ok": true, "instruction_ok": true, "reason": "ok_on_retry"}\n```'
+
+    v = evaluate_two_gate(task, sample, "hi there", judge_fn=_flaky_judge, use_semantic_judge=True)
+    assert attempts["n"] == 3
+    assert v.passed is True and v.gate2_ok is True and v.gate2_reason == "ok_on_retry"
+
+
+def test_llm_client_captures_ttft_and_memory_gb(monkeypatch):
+    from minfit_llm.config import EndpointConfig
+    from minfit_llm.llm.client import LLMClient
+
+    cli = LLMClient(EndpointConfig(provider="ollama", base_url="http://127.0.0.1:11434/v1", model="m:q4"))
+
+    class _Resp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            assert self.status_code < 400
+
+    monkeypatch.setattr(
+        cli._client,
+        "post",
+        lambda url, json=None: _Resp(200, {
+            "message": {"content": "hello"},
+            "prompt_eval_count": 100,
+            "prompt_eval_duration": 45_000_000,
+            "eval_count": 20,
+            "eval_duration": 200_000_000,
+        }),
+    )
+    res = cli.chat([{"role": "user", "content": "hi"}], model="m:q4")
+    assert res.ttft_ms == 45.0 and res.tokens_per_sec == 100.0 and res.prompt_tokens == 100
+
+    monkeypatch.setattr(
+        cli._client,
+        "get",
+        lambda url, timeout=5.0: _Resp(200, {
+            "models": [{"name": "m:q4", "size_vram": 4 * (1024**3), "size": 5 * (1024**3)}]
+        }),
+    )
+    vram_gib, ram_gib = cli.get_loaded_model_memory_gb("m:q4")
+    assert vram_gib == 4.0 and ram_gib == 5.0
+    cli.close()
+
+
+def test_leakage_guard_char_ngrams_and_embeddings():
+    # Minor morphological / spacing paraphrase caught by char 3-gram Jaccard
+    g = LeakageGuard(["아침에 오트밀이랑 딸기 먹었어 칼로리 알려줘"], char_ngram_threshold=0.75, char_ngram_n=3)
+    hit, kind = g.is_overlap("아침에 오트밀이랑 딸기 먹었어요 칼로리 알려줘")
+    assert hit is True and kind == "fuzzy"
+
+    # Semantic embedding cosine check catches zero-lexical-overlap paraphrase
+    vecs = {
+        "best restaurant nearby": [1.0, 0.0],
+        "good place to eat close by": [0.96, 0.28],  # cos = 0.96 >= 0.88
+        "quarterly tax filing deadline": [0.0, 1.0],
+    }
+    g_emb = LeakageGuard(
+        ["best restaurant nearby"],
+        embed_fn=lambda texts: [vecs[t] for t in texts],
+        embedding_threshold=0.88,
+    )
+    hit_s, kind_s = g_emb.is_overlap("good place to eat close by")
+    assert hit_s is True and kind_s == "semantic"
+    hit_n, _ = g_emb.is_overlap("quarterly tax filing deadline")
+    assert hit_n is False
+
+
+def test_promotion_gate_rejects_subthreshold_dpo_gain(tmp_path: Path):
+    tr_p = tmp_path / "train.jsonl"
+    ev_p = tmp_path / "eval.jsonl"
+    tr_p.write_text(
+        "\n".join(json.dumps({"prompt": f"train item {i}", "answer": "OK"}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    ev_p.write_text(
+        "\n".join(json.dumps({"prompt": f"eval query {i}", "answer": "OK"}) for i in range(20)) + "\n",
+        encoding="utf-8",
+    )
+
+    class _SmallGainBackend(_ThreeWayFakeBackend):
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            q = messages[-1]["content"]
+            idx = int(q.split()[-1]) if q.startswith("eval query ") else -1
+            if served_tag.endswith("-l0"):
+                return ("OK" if idx < 10 else "NO"), 50.0  # 50% (10/20)
+            return ("OK" if idx < 11 else "NO"), 50.0      # 55% (11/20, +5% but p=1.0 -> not sig!)
+
+    cfg = ExperimentConfig(
+        name="sig-gate",
+        output_dir=str(tmp_path / "run"),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(tr_p), eval_path=str(ev_p)),
+        validation=ValidationConfig(required_patterns=["^OK$"], semantic_judge=False),
+        training=TrainingConfig(dpo_allow_synthetic_negatives=True, inquisitor_enabled=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=5000.0,
+            max_loops_per_model=2,
+            min_marginal_gain_pct=1.0,
+            require_significant_promotion=True,
+            patience=2,
+        ),
+    )
+    eng = AdaptiveSizingEngine(cfg, backend=_SmallGainBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None)
+    summary = eng.run()
+    # +5% (11/20 vs 10/20, McNemar p=1.0) is NOT significant, so Loop 0 must remain best_record!
+    assert summary["best_record"]["loop"] == 0
+    assert summary["best_record"]["pass_rate_pct"] == 50.0
+
+
+def test_imatrix_stratification_process_output_retry_and_subprocess_timeout(tmp_path: Path, monkeypatch):
+    import pytest
+
+    from minfit_llm.train import qlora as qlora_mod
+
+    # 1. Stratified calibration text picks across ALL categories even when cat_a dominates file head
+    jl = tmp_path / "im.jsonl"
+    rows = (
+        [{"prompt": f"a_{i}", "answer": "ans", "category": "cat_a"} for i in range(20)]
+        + [{"prompt": f"b_{i}", "answer": "ans", "category": "cat_b"} for i in range(3)]
+    )
+    jl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_txt = tmp_path / "cal_strat.txt"
+    qlora_mod.build_imatrix_calibration_text(jl, out_txt, max_rows=4, seed=42)
+    txt = out_txt.read_text(encoding="utf-8")
+    assert "a_" in txt and "b_" in txt
+
+    # 2. --process-output unsupported -> auto-retries once without --process-output
+    f16 = tmp_path / "m-f16.gguf"
+    f16.write_bytes(b"GGUF")
+    calls: list[list[str]] = []
+
+    def _retry_run(cmd, check=False):
+        calls.append(list(cmd))
+
+        class _Proc:
+            returncode = 0
+
+        if cmd[0] == "mq" and len(cmd) == 4:
+            Path(cmd[2]).write_bytes(b"Q8")
+        elif cmd[0] == "mi":
+            if "--process-output" in cmd:
+                _Proc.returncode = 1
+            else:
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(b"IM")
+        elif cmd[0] == "mq" and "--imatrix" in cmd:
+            Path(cmd[4]).write_bytes(b"Q4")
+        return _Proc()
+
+    monkeypatch.setattr(qlora_mod.subprocess, "run", _retry_run)
+    exp, warns = qlora_mod.apply_imatrix_quantization(
+        f16, tmp_path / "im_out", ["q4_k_m"], out_txt, process_output=True, llama_quant_bin="mq", llama_imat_bin="mi"
+    )
+    assert "q4_k_m" in exp and "imatrix_process_output_unsupported_retried" in warns
+    assert sum(1 for c in calls if c[0] == "mi") == 2
+
+    # 3. run_in_subprocess enforces timeout and kills child process group
+    class _SlowProc:
+        pid = 99999
+
+        def wait(self, timeout=None):
+            import subprocess as _sp
+
+            raise _sp.TimeoutExpired(cmd="mock", timeout=timeout or 1)
+
+        def poll(self):
+            return 0
+
+    killed: list[bool] = []
+    monkeypatch.setattr(qlora_mod.subprocess, "Popen", lambda *a, **kw: _SlowProc())
+    monkeypatch.setattr(qlora_mod, "_terminate_process_group", lambda p: killed.append(True))
+    with pytest.raises(TimeoutError):
+        qlora_mod.run_in_subprocess("sft", {"train_cfg": {"subprocess_timeout_sec": 60}}, timeout_sec=1)
+    assert killed == [True]
+
+
+def test_dynamic_active_adapter_resume_promotion_and_report_telemetry(tmp_path: Path):
+    from dataclasses import asdict
+
+    from minfit_llm.engine.orchestrator import LoopRecord, _select_best_prior_train
+    from minfit_llm.reporting.report import render_leaderboard_md
+    from minfit_llm.train.qlora import attach_frozen_sft_ref_adapter
+
+    # 1. Dynamic active_adapter preserved when loading frozen sft_ref
+    class _Cfg:
+        def __init__(self, ref_adapter_name=None, model_adapter_name=None):
+            pass
+
+    class _Peft:
+        active_adapter = ["custom_sft"]
+
+        def __init__(self):
+            self.selected = None
+
+        def load_adapter(self, path, adapter_name=None, is_trainable=True):
+            pass
+
+        def set_adapter(self, name):
+            self.selected = name
+
+    m = _Peft()
+    kw, mode = attach_frozen_sft_ref_adapter(m, tmp_path / "sft", {}, _Cfg)
+    assert mode == "frozen_sft_adapter"
+    assert kw["model_adapter_name"] == "custom_sft" and m.selected == "custom_sft"
+
+    # 2. _select_best_prior_train keeps Loop 0 on sub-threshold Loop 1 gain
+    def _rec(loop: int, pct: float, sig: int = 0) -> LoopRecord:
+        return LoopRecord(
+            model_key="m", params_b=1.0, quant="q4_k_m", loop=loop,
+            pass_rate_pct=pct, ci_low_pct=pct - 2, ci_high_pct=pct + 2,
+            gate1_pct=100.0, gate2_pct=pct, p95_latency_ms=100.0,
+            avg_latency_ms=80.0, weights_gb=1.2, decision="continue",
+            avg_ttft_ms=22.0, p95_ttft_ms=35.0, peak_vram_gb=4.5,
+            mcnemar={"improved": 1, "regressed": 0, "p_value": 1.0, "significant_05": sig} if loop > 0 else None,
+        )
+
+    r0 = _rec(0, 80.0)
+    r1 = _rec(1, 80.5, sig=0)
+    best = _select_best_prior_train([r0, r1], SizingTargets(min_marginal_gain_pct=1.0))
+    assert best.loop == 0
+    best_sig = _select_best_prior_train([r0, _rec(1, 85.0, sig=0)], SizingTargets(min_marginal_gain_pct=1.0, require_significant_promotion=True))
+    assert best_sig.loop == 0
+
+    # 3. Leaderboard surfaces P95 TTFT, Peak VRAM, and GiB when populated
+    md = render_leaderboard_md({
+        "name": "tel-test",
+        "teacher": "t",
+        "search_strategy": "ascending",
+        "targets": SizingTargets(max_p95_ttft_ms=100.0, max_vram_gb=6.0).model_dump(mode="json"),
+        "history": [asdict(r0)],
+        "winner_model": None,
+    })
+    assert "P95 TTFT" in md and "Peak VRAM" in md and "4.5 GiB" in md and "35.0 ms" in md and "1.2 GiB" in md
+
+
+def test_rejected_dpo_loop_does_not_overwrite_eval_outputs(tmp_path: Path):
+    tr_p = tmp_path / "train.jsonl"
+    ev_p = tmp_path / "eval.jsonl"
+    tr_p.write_text(
+        "\n".join(json.dumps({"prompt": f"tr item {i}", "answer": "OK"}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    ev_p.write_text(
+        "\n".join(json.dumps({"prompt": f"ev item {i}", "answer": "OK"}) for i in range(20)) + "\n",
+        encoding="utf-8",
+    )
+
+    class _NoisyDpoBackend(_ThreeWayFakeBackend):
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            q = messages[-1]["content"]
+            idx = int(q.split()[-1]) if q.startswith("ev item ") else -1
+            if served_tag.endswith("-l0"):
+                return ("OK" if idx < 10 else "NO"), 50.0  # 50% (10/20)
+            return ("OK" if idx < 11 else "NO"), 50.0      # 55% (not significant!)
+
+    cfg = ExperimentConfig(
+        name="no-overwrite",
+        output_dir=str(tmp_path / "run"),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(tr_p), eval_path=str(ev_p)),
+        validation=ValidationConfig(required_patterns=["^OK$"], semantic_judge=False),
+        training=TrainingConfig(dpo_allow_synthetic_negatives=True, inquisitor_enabled=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=5000.0,
+            max_loops_per_model=2,
+            min_marginal_gain_pct=1.0,
+            require_significant_promotion=True,
+            patience=2,
+        ),
+    )
+    eng = AdaptiveSizingEngine(cfg, backend=_NoisyDpoBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None)
+    eng.run()
+    rows = [json.loads(ln) for ln in (tmp_path / "run" / "eval_outputs.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert all(r["loop"] == 0 for r in rows)
+
+
+def test_resume_reloads_best_outcomes_for_mcnemar_and_promotion(tmp_path: Path):
+    run_dir = tmp_path / "run_res"
+    tr_p = tmp_path / "train.jsonl"
+    ev_p = tmp_path / "eval.jsonl"
+    tr_p.write_text(
+        "\n".join(json.dumps({"prompt": f"tr prompt {i}", "answer": "OK"}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    ev_p.write_text(
+        "\n".join(json.dumps({"prompt": f"ev prompt {i}", "answer": "OK"}) for i in range(20)) + "\n",
+        encoding="utf-8",
+    )
+
+    class _ResumeBackend(_ThreeWayFakeBackend):
+        def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
+            q = messages[-1]["content"]
+            if q.startswith("tr prompt "):
+                return "NO", 50.0  # Real on-policy failure so Loop 1 mines DPO pairs cleanly
+            idx = int(q.split()[-1]) if q.startswith("ev prompt ") else -1
+            if served_tag.endswith("-l0"):
+                return ("OK" if idx < 10 else "NO"), 50.0
+            return ("OK" if idx < 11 else "NO"), 50.0  # +5%, McNemar p=1.0 (not sig!)
+
+    # Run Loop 0 only first
+    cfg0 = ExperimentConfig(
+        name="res-mc",
+        output_dir=str(run_dir),
+        students=["llama3.2-1b"],
+        data=DataConfig(mode="prompt_answer_pairs", train_path=str(tr_p), eval_path=str(ev_p)),
+        validation=ValidationConfig(required_patterns=["^OK$"], semantic_judge=False),
+        training=TrainingConfig(dpo_allow_synthetic_negatives=True, inquisitor_enabled=False),
+        targets=SizingTargets(
+            min_accuracy_pct=90.0,
+            max_p95_latency_ms=5000.0,
+            max_loops_per_model=1,
+            min_marginal_gain_pct=1.0,
+            require_significant_promotion=True,
+            patience=2,
+        ),
+    )
+    AdaptiveSizingEngine(cfg0, backend=_ResumeBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None).run()
+
+    # Simulate resume with max_loops_per_model=2 and clear terminal status on loop 0
+    s_path = run_dir / "run_summary.json"
+    saved = json.loads(s_path.read_text(encoding="utf-8"))
+    saved["history"][0]["decision"] = "continue"
+    s_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    # Create dummy adapter marker so resume treats loop 0 adapter as present
+    l0_final = run_dir / "models" / "llama3.2-1b" / "loop_0" / "sft" / "final"
+    l0_final.mkdir(parents=True, exist_ok=True)
+    (l0_final / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    cfg1 = cfg0.model_copy(deep=True)
+    cfg1.targets.max_loops_per_model = 2
+    s1 = AdaptiveSizingEngine(cfg1, backend=_ResumeBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None).run(resume=True)
+    assert len(s1["history"]) == 2
+    assert s1["history"][1]["mcnemar"] is not None
+    assert s1["history"][1]["mcnemar"]["improved"] == 1
+    # Because require_significant_promotion=True and p=1.0, resumed Loop 1 must NOT replace Loop 0!
+    assert s1["best_record"]["loop"] == 0

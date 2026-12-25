@@ -94,6 +94,10 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
         speed_parts.append(f"speed >= **{t['min_tokens_per_sec']} tok/s**")
     if t.get("max_p95_latency_ms") is not None:
         speed_parts.append(f"P95 latency <= **{t['max_p95_latency_ms']} ms**")
+    if t.get("max_p95_ttft_ms") is not None:
+        speed_parts.append(f"P95 TTFT <= **{t['max_p95_ttft_ms']} ms**")
+    if t.get("max_vram_gb") is not None:
+        speed_parts.append(f"peak VRAM <= **{t['max_vram_gb']} GiB**")
     speed_str = (", ".join(speed_parts) + ", ") if speed_parts else ""
 
     winner_model = run_summary.get("winner_model")
@@ -115,6 +119,21 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
         f"**{lsum['total_inquisitor_probes']}** Inquisitor probes -> **{lsum['total_inquisitor_pairs']}** hard DPO pairs)"
     )
 
+    hist = run_summary.get("history", [])
+    show_ttft = any(float(r.get("p95_ttft_ms", 0.0) or 0.0) > 0 for r in hist)
+    show_vram = any(float(r.get("peak_vram_gb", 0.0) or 0.0) > 0 for r in hist)
+
+    hdr_cols = ["Model", "Params", "Quant", "Loop (Type)", "Pass Rate (95% CI)", "Gate-1 %", "Gate-2 %", "Speed", "P95 Latency"]
+    align_cols = [":---", ":---:", ":---:", ":---:", ":---:", ":---:", ":---:", ":---:", ":---:"]
+    if show_ttft:
+        hdr_cols.append("P95 TTFT")
+        align_cols.append(":---:")
+    if show_vram:
+        hdr_cols.append("Peak VRAM")
+        align_cols.append(":---:")
+    hdr_cols.extend(["Weights", "Δ vs Prev (McNemar p)", "Status"])
+    align_cols.extend([":---:", ":---:", ":---"])
+
     lines = [
         f"# {run_summary['name']} — Model Sizing Leaderboard",
         "",
@@ -126,10 +145,10 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
         winner_line,
         loops_line,
         "",
-        "| Model | Params | Quant | Loop (Type) | Pass Rate (95% CI) | Gate-1 % | Gate-2 % | Speed | P95 Latency | Weights | Δ vs Prev (McNemar p) | Status |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+        "| " + " | ".join(hdr_cols) + " |",
+        "| " + " | ".join(align_cols) + " |",
     ]
-    for rec in run_summary.get("history", []):
+    for rec in hist:
         ci = f"{rec['pass_rate_pct']}% [{rec['ci_low_pct']}–{rec['ci_high_pct']}%]"
         delta_str = "-"
         if rec.get("mcnemar"):
@@ -139,11 +158,25 @@ def render_leaderboard_md(run_summary: dict[str, Any]) -> str:
         tps = f"{rec.get('avg_tokens_per_sec', 0.0)} tok/s"
         tp_b = rec.get("total_params_b")
         params_str = f"{rec['params_b']}B ({tp_b}B)" if (tp_b and tp_b != rec["params_b"]) else f"{rec['params_b']}B"
-        lines.append(
-            f"| `{rec['model_key']}` | {params_str} | `{rec['quant']}` | {_format_loop_cell(rec)} | "
-            f"**{ci}** | {rec['gate1_pct']}% | {rec['gate2_pct']}% | {tps} | {rec['p95_latency_ms']} ms | "
-            f"{rec['weights_gb']} GB | {delta_str} | `{rec['decision']}` |"
-        )
+        row_cols = [
+            f"`{rec['model_key']}`",
+            params_str,
+            f"`{rec['quant']}`",
+            _format_loop_cell(rec),
+            f"**{ci}**",
+            f"{rec['gate1_pct']}%",
+            f"{rec['gate2_pct']}%",
+            tps,
+            f"{rec['p95_latency_ms']} ms",
+        ]
+        if show_ttft:
+            t_val = float(rec.get("p95_ttft_ms", 0.0) or 0.0)
+            row_cols.append(f"{t_val} ms" if t_val > 0 else "-")
+        if show_vram:
+            v_val = float(rec.get("peak_vram_gb", 0.0) or 0.0)
+            row_cols.append(f"{v_val} GiB" if v_val > 0 else "-")
+        row_cols.extend([f"{rec['weights_gb']} GiB", delta_str, f"`{rec['decision']}`"])
+        lines.append("| " + " | ".join(row_cols) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -188,14 +221,32 @@ def render_research_report_md(run_summary: dict[str, Any]) -> str:
 
     lt = run_summary.get("locked_test_record")
     if lt:
+        lt_hdr = ["Model", "Loop", "Locked Test Pass Rate (95% CI)", "Gate-1 %", "Gate-2 %", "Avg Prompt / Gen Tok", "Speed", "P95 Latency"]
+        lt_sep = [":---", ":---:", ":---:", ":---:", ":---:", ":---:", ":---:", ":---:"]
+        lt_row = [
+            f"`{lt['model_key']}`",
+            f"`{lt['loop']}`",
+            f"**{lt['pass_rate_pct']}% [{lt['ci_low_pct']}–{lt['ci_high_pct']}%]**",
+            f"{lt['gate1_pct']}%",
+            f"{lt['gate2_pct']}%",
+            f"{lt.get('avg_prompt_tokens', 0.0)} / {lt.get('avg_completion_tokens', 0.0)}",
+            f"{lt.get('avg_tokens_per_sec', 0.0)} tok/s",
+            f"{lt['p95_latency_ms']} ms",
+        ]
+        if float(lt.get("p95_ttft_ms", 0.0) or 0.0) > 0:
+            lt_hdr.append("P95 TTFT")
+            lt_sep.append(":---:")
+            lt_row.append(f"{lt['p95_ttft_ms']} ms")
+        if float(lt.get("peak_vram_gb", 0.0) or 0.0) > 0:
+            lt_hdr.append("Peak VRAM")
+            lt_sep.append(":---:")
+            lt_row.append(f"{lt['peak_vram_gb']} GiB")
         lines.extend([
             "## 2B. Final Locked Test Evaluation (Single-Shot, Unseen Split)",
             "",
-            "| Model | Loop | Locked Test Pass Rate (95% CI) | Gate-1 % | Gate-2 % | Avg Prompt / Gen Tok | Speed | P95 Latency |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-            f"| `{lt['model_key']}` | `{lt['loop']}` | **{lt['pass_rate_pct']}% [{lt['ci_low_pct']}–{lt['ci_high_pct']}%]** | "
-            f"{lt['gate1_pct']}% | {lt['gate2_pct']}% | {lt.get('avg_prompt_tokens', 0.0)} / {lt.get('avg_completion_tokens', 0.0)} | "
-            f"{lt.get('avg_tokens_per_sec', 0.0)} tok/s | {lt['p95_latency_ms']} ms |",
+            "| " + " | ".join(lt_hdr) + " |",
+            "| " + " | ".join(lt_sep) + " |",
+            "| " + " | ".join(lt_row) + " |",
             "",
         ])
 
