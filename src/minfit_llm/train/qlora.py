@@ -587,7 +587,16 @@ def build_imatrix_calibration_text(
             text = "\n".join(part for part in (p, a) if part)
         if text:
             meta = obj.get("meta") or obj.get("metadata") or {}
-            cat = str((meta.get("category") if isinstance(meta, dict) else None) or obj.get("category") or "general").strip() or "general"
+            raw_cat = (meta.get("category") if isinstance(meta, dict) else None) or obj.get("category")
+            raw_role = meta.get("role") if isinstance(meta, dict) else None
+            cat = (
+                str(
+                    raw_role
+                    if (not raw_cat or str(raw_cat).strip().lower() == "general") and raw_role
+                    else (raw_cat or "general")
+                ).strip()
+                or "general"
+            )
             buckets[cat].append(text)
 
     rng = random.Random(seed)

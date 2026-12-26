@@ -15,6 +15,22 @@ from minfit_llm.task import TaskSample, TaskSpec
 
 _JSON_ARRAY_RE = re.compile(r"\[[\s\S]*\]")
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_PROMPT_DATE_PREFIX_RE = re.compile(r"^(\[)(\d{4}-\d{2}-\d{2})([ T]\d{2}:\d{2}:\d{2}\])")
+_SYS_TODAY_DATE_RE = re.compile(r"\bToday:\s*(\d{4}-\d{2}-\d{2})\b")
+
+
+def _sync_probe_date_prefix(prompt: str, sys_prompt: str | None) -> str:
+    """Align a timestamped probe's leading date with the picked system prompt's `Today:` date."""
+    if not prompt or not sys_prompt:
+        return prompt
+    m_sys = _SYS_TODAY_DATE_RE.search(sys_prompt)
+    if not m_sys:
+        return prompt
+    m_p = _PROMPT_DATE_PREFIX_RE.match(prompt)
+    if not m_p:
+        return prompt
+    today_date = m_sys.group(1)
+    return f"{m_p.group(1)}{today_date}{m_p.group(3)}{prompt[m_p.end():]}"
 
 
 @dataclass
@@ -80,6 +96,14 @@ _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _SYS_LANG_RE = re.compile(r"\b(?:user)?lang(?:uage)?\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_SYS_TARGET_LANG_RE = re.compile(r"\btargetlang(?:uage)?\s*:\s*([A-Za-z]+)", re.IGNORECASE)
+_TARGET_LANG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("japanese", ("japanese", "일본어", "nihongo")),
+    ("spanish", ("spanish", "스페인어", "español", "espanol")),
+    ("french", ("french", "프랑스어", "français", "francais")),
+    ("korean", ("korean", "한국어")),
+    ("english", ("english", "영어")),
+)
 _TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
 _STOPWORDS = frozenset(
     {
@@ -186,6 +210,32 @@ def _sys_prompt_lang(sys_txt: str) -> str | None:
     return _LANG_ALIASES.get(raw, raw)
 
 
+def _sys_target_lang(sys_txt: str) -> str | None:
+    m = _SYS_TARGET_LANG_RE.search(sys_txt or "")
+    if not m:
+        return None
+    raw = m.group(1).strip().lower()
+    return _LANG_ALIASES.get(raw, raw)
+
+
+def _detect_target_lang_from_text(query_txt: str, user_lang: str | None) -> str | None:
+    low = (query_txt or "").lower()
+    for canonical, kws in _TARGET_LANG_KEYWORDS:
+        if user_lang and canonical == user_lang:
+            continue
+        if any(kw in low for kw in kws):
+            return canonical
+    return None
+
+
+def _resolve_meta_category(meta: dict[str, Any]) -> str:
+    raw_cat = str(meta.get("category") or "").strip()
+    raw_role = str(meta.get("role") or "").strip()
+    if (not raw_cat or raw_cat.lower() == "general") and raw_role:
+        return raw_role
+    return raw_cat or "general"
+
+
 def _pick_system_prompt(
     prompt: str,
     category: str,
@@ -214,6 +264,21 @@ def _pick_system_prompt(
                 fallback_exact = [s for s in all_sys if _sys_prompt_lang(s) == p_lang]
                 if fallback_exact:
                     pool = fallback_exact
+
+    # 1b. Target-language affinity filter (e.g., prevent KO->JA probes from getting KO->FR headers)
+    query_txt_pre = f"{category} {target_error} {prompt}".lower()
+    tgt_lang = _detect_target_lang_from_text(query_txt_pre, p_lang)
+    if tgt_lang is not None and any(_sys_target_lang(s) is not None for s in pool):
+        tgt_matches = [s for s in pool if _sys_target_lang(s) == tgt_lang]
+        if tgt_matches:
+            pool = tgt_matches
+        elif all_sys:
+            fb_tgt = [
+                s for s in all_sys
+                if _sys_target_lang(s) == tgt_lang and (p_lang is None or _sys_prompt_lang(s) in (None, p_lang))
+            ]
+            if fb_tgt:
+                pool = fb_tgt
 
     # 2. Keyword / domain-root / tone affinity scoring against each candidate's header line
     query_txt = f"{category} {target_error} {prompt}".lower()
@@ -272,7 +337,7 @@ def generate_inquisitor_probes(
                 p = str(msgs[-1].get("content") or "").strip()
         if p:
             eval_prompts.append(p)
-    guard = LeakageGuard(eval_prompts, char_ngram_threshold=0.75, char_ngram_n=3)
+    guard = LeakageGuard(eval_prompts, char_ngram_threshold=0.55, char_ngram_n=4)
 
     # Collect prompt conventions & per-sample system prompts (plus richer teacher prompts) from train_rows
     by_cat_sys: dict[str, list[str]] = {}
@@ -282,7 +347,7 @@ def generate_inquisitor_probes(
     for r in train_rows:
         msgs = r.get("messages") or []
         meta = r.get("meta") or {}
-        cat = str(meta.get("category") or "general")
+        cat = _resolve_meta_category(meta)
         if msgs and msgs[0].get("role") == "system" and msgs[0].get("content"):
             sys_txt = str(msgs[0]["content"])
             by_cat_sys.setdefault(cat, []).append(sys_txt)
@@ -363,13 +428,14 @@ def generate_inquisitor_probes(
             sys_p = _pick_system_prompt(
                 p, spec["category"], spec["target_error"], by_cat_sys, all_sys, default_sys, rng
             )
+            p_synced = _sync_probe_date_prefix(p, sys_p)
             meta_sample = (
                 {"teacher_system_prompt": teacher_sys_by_student_sys[sys_p]}
                 if (sys_p and sys_p in teacher_sys_by_student_sys)
                 else {}
             )
             sample = TaskSample(
-                prompt=p,
+                prompt=p_synced,
                 answer=None,
                 category=spec["category"],
                 metadata=meta_sample,

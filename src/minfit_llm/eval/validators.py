@@ -168,13 +168,17 @@ def evaluate_two_gate(
                 "reason": num_detail,
             },
         )
+    ref_ctx = task.get_reference_context(sample)
     if num_checked and num_passed and num_detail:
         rubric = (
             f"{rubric}\n\n[DETERMINISTIC PYTHON ARITHMETIC VERIFIED: {num_detail}. "
-            "Do NOT fail on numeric arithmetic; evaluate tone, language, persona, schema compliance, "
-            "and ungrounded items.]"
+            "Do NOT fail on numeric/calorie/macro/duration arithmetic; evaluate ONLY tone, language, "
+            "persona, schema compliance, completeness, and ungrounded items.]"
         )
-    ref_ctx = task.get_reference_context(sample)
+        # Omit raw reference numbers once deterministic Python verified In-KB values within tolerance
+        judge_ref_ctx = ""
+    else:
+        judge_ref_ctx = ref_ctx
     if include_reference_answer is not None:
         inc_ref = include_reference_answer
     elif task.config.validation.include_reference_answer_in_judge is not None:
@@ -185,7 +189,7 @@ def evaluate_two_gate(
         sample,
         student_reply,
         rubric,
-        reference_context=ref_ctx,
+        reference_context=judge_ref_ctx,
         include_reference_answer=inc_ref,
     )
     max_attempts = 1 + max(0, int(getattr(task.config.validation, "judge_parse_retries", 2)))

@@ -1501,3 +1501,112 @@ def test_export_to_gguf_keeps_f16_and_imatrix_scratch_in_tmpdir(tmp_path: Path, 
     ]
     assert list(scratch_dir.iterdir()) == []
     assert "FROM ./gemma-4-E2B-it-imatrix-q4_k_m.gguf" in (out_dir / "Modelfile").read_text(encoding="utf-8")
+
+
+def test_v26_qwen_think_off_fallback(monkeypatch):
+    from minfit_llm.config import EndpointConfig
+    from minfit_llm.llm.client import LLMClient
+
+    seen_thinks: list[object] = []
+
+    class _Resp:
+        def __init__(self, code: int, body: dict, text: str = ""):
+            self.status_code = code
+            self._body = body
+            self.text = text
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    def _fake_post(_url, json=None, **_kw):
+        seen_thinks.append(json.get("think") if json else None)
+        if json and json.get("think") is False:
+            return _Resp(400, {}, "think must be one of xhigh/high/low/off")
+        return _Resp(200, {"message": {"content": '{"pass": true}'}, "eval_count": 5, "eval_duration": 1_000_000})
+
+    cli = LLMClient(EndpointConfig(provider="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen4"))
+    monkeypatch.setattr(cli._client, "post", _fake_post)
+    res = cli.chat([{"role": "user", "content": "hi"}], disable_thinking=True)
+    assert res.text == '{"pass": true}'
+    assert seen_thinks == [False, "off"]
+
+
+def test_v26_evaluate_two_gate_omits_ref_context_when_numeric_verified():
+    from minfit_llm.config import ExperimentConfig
+    from minfit_llm.eval.validators import evaluate_two_gate
+    from minfit_llm.task import TaskSample, TaskSpec
+
+    class _NumTask(TaskSpec):
+        def get_reference_context(self, sample):
+            return "RAW_NUMERIC_TABLE: 100kcal"
+
+        def verify_numeric_facts(self, reply, sample):
+            return True, True, "Verified within ±20%"
+
+    captured: list[list[dict[str, str]]] = []
+
+    def _judge(msgs):
+        captured.append(msgs)
+        return '{"pass": true, "factual_ok": true, "instruction_ok": true, "reason": "ok"}'
+
+    task = _NumTask(ExperimentConfig())
+    v = evaluate_two_gate(task, TaskSample(prompt="ran 20m", answer=None), "ok", judge_fn=_judge, use_semantic_judge=True)
+    assert v.passed is True
+    assert captured and "RAW_NUMERIC_TABLE" not in captured[0][1]["content"]
+    assert "DETERMINISTIC PYTHON ARITHMETIC VERIFIED" in captured[0][0]["content"]
+
+
+def test_v26_imatrix_stratification_uses_meta_role_when_category_general(tmp_path: Path):
+    from minfit_llm.train.qlora import build_imatrix_calibration_text
+
+    src = tmp_path / "train.jsonl"
+    rows = []
+    for role in ("secrets", "travel", "assistant", "workout"):
+        for i in range(10):
+            rows.append(json.dumps({"messages": [{"role": "user", "content": f"{role}_prompt_{i}"}, {"role": "assistant", "content": f"{role}_ans_{i}"}], "meta": {"category": "general", "role": role}}))
+    src.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    out_txt = tmp_path / "cal.txt"
+    build_imatrix_calibration_text(src, out_txt, max_rows=8, seed=42)
+    txt = out_txt.read_text(encoding="utf-8")
+    for role in ("secrets", "travel", "assistant", "workout"):
+        assert f"{role}_prompt_" in txt
+
+
+def test_v26_inquisitor_target_lang_matching_and_failure_weighted_mining():
+    import random
+
+    from minfit_llm.engine.inquisitor import _pick_system_prompt, _resolve_meta_category
+
+    assert _resolve_meta_category({"category": "general", "role": "secrets"}) == "secrets"
+    pool = [
+        "Role: multilingual | UserLang: Korean | TargetLang: French\nUser: 민수",
+        "Role: multilingual | UserLang: Korean | TargetLang: Japanese\nUser: 민수",
+        "Role: multilingual | UserLang: Korean | TargetLang: Spanish\nUser: 민수",
+    ]
+    picked = _pick_system_prompt("일본어로 길 묻는 표현 알려줘", "multilingual", "", {"multilingual": pool}, pool, "", random.Random(1))
+    assert "TargetLang: Japanese" in (picked or "")
+
+    rows = [{"meta": {"category": "general", "role": "easy", "i": i}} for i in range(100)] + [
+        {"meta": {"category": "general", "role": "hard", "i": i}} for i in range(100)
+    ]
+    sub = _select_stratified_mining_subset(rows, limit=40, loop_idx=1, category_failure_weights={"easy": 0.1, "hard": 0.9})
+    hard_n = sum(1 for r in sub if r["meta"]["role"] == "hard")
+    easy_n = sum(1 for r in sub if r["meta"]["role"] == "easy")
+    assert hard_n > easy_n * 2
+
+
+def test_v26_inquisitor_syncs_probe_date_prefix_to_system_today():
+    from minfit_llm.engine.inquisitor import _sync_probe_date_prefix
+
+    sys_p = "Role: assistant | Tone: concise | Lang: English\nUser: Alex | Today: 2025-11-03 (Mon) | Tomorrow: 2025-11-04"
+    synced = _sync_probe_date_prefix("[2027-08-14 09:30:00] Schedule dentist tomorrow at 3pm", sys_p)
+    assert synced == "[2025-11-03 09:30:00] Schedule dentist tomorrow at 3pm"
+
+    # Unchanged when prompt has no leading timestamp or system prompt has no Today:
+    assert _sync_probe_date_prefix("Schedule dentist tomorrow at 3pm", sys_p) == "Schedule dentist tomorrow at 3pm"
+    assert _sync_probe_date_prefix("[2027-08-14 09:30:00] Hello", "Role: casual | Lang: English") == "[2027-08-14 09:30:00] Hello"
+

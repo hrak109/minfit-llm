@@ -32,28 +32,70 @@ from minfit_llm.task import TaskSample, TaskSpec, load_task_spec
 from minfit_llm.train.qlora import run_in_subprocess
 
 
+def _resolve_row_category(meta: dict[str, Any] | None) -> str:
+    m = meta or {}
+    raw_cat = str(m.get("category") or "").strip()
+    raw_role = str(m.get("role") or "").strip()
+    if (not raw_cat or raw_cat.lower() == "general") and raw_role:
+        return raw_role
+    return raw_cat or "general"
+
+
 def _select_stratified_mining_subset(
     train_rows: list[dict],
     limit: int,
     loop_idx: int,
+    category_failure_weights: dict[str, float] | None = None,
 ) -> list[dict]:
-    """Select up to `limit` training rows via deterministic round-robin across categories."""
+    """Select up to `limit` training rows stratified across categories, optionally weighted by failure rate."""
     if limit <= 0:
         return list(train_rows)
     if len(train_rows) <= limit:
         return list(train_rows[:limit])
     buckets: dict[str, list[dict]] = defaultdict(list)
     for r in train_rows:
-        cat = str((r.get("meta") or {}).get("category") or "general")
+        cat = _resolve_row_category(r.get("meta"))
         buckets[cat].append(r)
     cat_keys = sorted(buckets.keys())
     step = max(1, limit // max(1, len(cat_keys)))
-    rotated: list[list[dict]] = []
+    rotated_map: dict[str, list[dict]] = {}
     for k in cat_keys:
         items = buckets[k]
         off = ((max(1, loop_idx) - 1) * step) % len(items)
-        rotated.append(items[off:] + items[:off])
-    out: list[dict] = []
+        rotated_map[k] = items[off:] + items[:off]
+
+    if category_failure_weights:
+        weights = {k: max(0.05, float(category_failure_weights.get(k, 0.25))) for k in cat_keys}
+        total_w = sum(weights.values())
+        floor_q = max(1, int(0.05 * limit / max(1, len(cat_keys))))
+        quotas: dict[str, int] = {}
+        for k in cat_keys:
+            q = max(floor_q, int(round(limit * (weights[k] / total_w))))
+            quotas[k] = min(q, len(rotated_map[k]))
+        out: list[dict] = []
+        used: dict[str, int] = {k: 0 for k in cat_keys}
+        # Fill failure-weighted quotas first
+        for k in sorted(cat_keys, key=lambda c: -weights[c]):
+            take = min(quotas[k], max(0, limit - len(out)))
+            out.extend(rotated_map[k][:take])
+            used[k] = take
+        # Top up any remaining budget via round-robin across non-exhausted buckets
+        while len(out) < limit:
+            added = False
+            for k in cat_keys:
+                u = used[k]
+                if u < len(rotated_map[k]):
+                    out.append(rotated_map[k][u])
+                    used[k] = u + 1
+                    added = True
+                    if len(out) >= limit:
+                        break
+            if not added:
+                break
+        return out
+
+    rotated = [rotated_map[k] for k in cat_keys]
+    out = []
     idx = 0
     while len(out) < limit:
         added = False
@@ -448,7 +490,9 @@ class AdaptiveSizingEngine:
         self._teacher_client = None if teacher_fn else LLMClient(config.teacher)
         self._judge_client = None if judge_fn else LLMClient(config.effective_judge())
         self.teacher_fn = teacher_fn or (lambda msgs: self._teacher_client.chat(msgs).text)  # type: ignore[union-attr]
-        self.judge_fn = judge_fn or (lambda msgs: self._judge_client.chat(msgs, temperature=0.0).text)  # type: ignore[union-attr]
+        self.judge_fn = judge_fn or (
+            lambda msgs: self._judge_client.chat(msgs, temperature=0.0, seed=config.training.seed).text
+        )  # type: ignore[union-attr]
         self.progress = progress_cb or print
         self.run_dir = Path(config.output_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -645,9 +689,12 @@ class AdaptiveSizingEngine:
         inquisitor_probes: list[InquisitorProbe] | None = None,
         loop_idx: int = 1,
         leakage_guard_rows: list[dict] | None = None,
+        category_failure_weights: dict[str, float] | None = None,
     ) -> DpoMiningStats:
         limit = self.config.training.dpo_mine_max_prompts if max_prompts is None else max_prompts
-        subset = _select_stratified_mining_subset(train_rows, limit, loop_idx)
+        subset = _select_stratified_mining_subset(
+            train_rows, limit, loop_idx, category_failure_weights=category_failure_weights
+        )
         combined: list[tuple[dict, str]] = [(r, "train_mine") for r in subset]
         probe_list = list(inquisitor_probes or [])
         for probe in probe_list:
@@ -1079,10 +1126,15 @@ class AdaptiveSizingEngine:
                             with inq_path.open("w", encoding="utf-8") as ipf:
                                 for pr in inq_probes:
                                     ipf.write(json.dumps(asdict(pr), ensure_ascii=False) + "\n")
-                        if self._teacher_client:
-                            self._teacher_client.unload_model(self.config.teacher.model)
-                            time.sleep(0.5)
+                        # Evict both teacher and judge (e.g. large cross-family judge) before DPO mining
+                        self._free_ollama_vram(extra_tag=best_tag or None)
 
+                    cat_weights = None
+                    if best_rec is not None and best_rec.by_category:
+                        cat_weights = {
+                            cat: max(0.10, 1.0 - float(d.get("pass_rate_pct", 100.0)) / 100.0)
+                            for cat, d in best_rec.by_category.items()
+                        }
                     dpo_stats = self._mine_dpo_pairs(
                         best_tag,
                         train_rows,
@@ -1090,6 +1142,7 @@ class AdaptiveSizingEngine:
                         inquisitor_probes=inq_probes,
                         loop_idx=loop_idx,
                         leakage_guard_rows=guard_rows,
+                        category_failure_weights=cat_weights,
                     )
                     loop_type = "dpo+inquisitor" if dpo_stats.inquisitor_probes > 0 else "dpo"
                     if dpo_stats.total_pairs == 0:
