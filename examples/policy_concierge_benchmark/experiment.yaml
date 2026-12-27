@@ -1,0 +1,100 @@
+name: policy-concierge-closed-book
+output_dir: runs/policy-concierge-closed-book
+system_prompt: You are NovaStack's accurate enterprise pricing, policy, SLA, and compliance concierge.
+task_plugin: examples/policy_concierge_benchmark/concierge_task.py:PolicyConciergeTask
+workers: 1
+judge_workers: 2
+
+teacher:
+  provider: ollama
+  base_url: http://127.0.0.1:11434/v1
+  model: gemma4:31b
+  timeout_sec: 240.0
+  num_ctx: 4096
+  max_tokens: 1024
+
+judge:
+  provider: ollama
+  base_url: http://127.0.0.1:11434/v1
+  model: qwen4
+  timeout_sec: 240.0
+  num_ctx: 4096
+  max_tokens: 1024
+
+student_inference:
+  provider: ollama
+  base_url: http://127.0.0.1:11434/v1
+  api_key: EMPTY
+  model: auto
+  timeout_sec: 240.0
+  num_ctx: 4096
+  max_tokens: 1024
+
+students:
+  - gemma4-e2b
+  - gemma4-e4b
+
+data:
+  mode: direct_dataset
+  train_path: data/policy_concierge/sft_train.jsonl
+  val_path: data/policy_concierge/val_set.jsonl
+  eval_path: data/policy_concierge/test_set.jsonl
+  reference_knowledge_path: data/policy_concierge/policy_kb.json
+  reference_knowledge_note: NovaStack 18-SKU pricing catalog, 12 SLA/return/RMA policies, and compliance facts
+  has_per_sample_system: true
+  group_split_by_prompt: true
+  seed: 42
+
+validation:
+  check_repetition: true
+  check_special_tokens: true
+  check_garbled: true
+  check_prompt_echo: true
+  check_balanced_fences: true
+  auto_json: false
+  max_length_ratio: 6.0
+  require_json: false
+  semantic_judge: true
+  eval_temperature: 0.0
+  include_reference_answer_in_judge: false
+  numeric_tolerance_pct: 10.0
+  semantic_rubric: >-
+    Verify: Factual accuracy (pricing, discounts, refund windows, SLA minutes/credits, and
+    compliance tier eligibility match the NovaStack Reference Knowledge and User Prompt);
+    Instruction following (role schema, no premature processed/issued claims, no JSON in
+    compliance_advisor); Completeness; and Tone matching.
+
+training:
+  load_in_4bit: true
+  lora_r: 64
+  lora_alpha: 128
+  max_seq_length: 2048
+  sft_epochs: 3
+  dpo_epochs: 1
+  dpo_max_epochs: 2
+  dpo_lr: 8.0e-6
+  dpo_beta: 0.15
+  dpo_rpo_alpha: 0.25
+  dpo_min_steps: 25
+  dpo_allow_synthetic_negatives: false
+  extra_dpo_path: data/policy_concierge/extra_dpo.jsonl
+  extra_dpo_repeat: 1
+  quants:
+    - q4_k_m
+  imatrix_enabled: true
+  imatrix_process_output: true
+  imatrix_max_rows: 300
+  inquisitor_enabled: true
+  inquisitor_probes_per_loop: 30
+  inquisitor_verify_with_judge: true
+  dpo_mine_max_prompts: 300
+  train_final_turn_only: true
+
+targets:
+  min_accuracy_pct: 90.0
+  min_tokens_per_sec: 30.0
+  max_params_b: 8.0
+  search_strategy: ascending
+  max_loops_per_model: 3
+  min_marginal_gain_pct: 1.0
+  patience: 1
