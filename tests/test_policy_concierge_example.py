@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import yaml
 
-from examples.policy_concierge_benchmark.concierge_task import (
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from examples.policy_concierge_benchmark.concierge_task import (  # noqa: E402
     PolicyConciergeTask,
     build_compact_system_prompt,
     build_teacher_system_prompt,
 )
-from examples.policy_concierge_benchmark.eval_benchmark import (
+from examples.policy_concierge_benchmark.eval_benchmark import (  # noqa: E402
     bootstrap_rate_ci,
     cohens_kappa,
     exact_mcnemar_two_sided,
@@ -20,10 +25,14 @@ from examples.policy_concierge_benchmark.eval_benchmark import (
     paired_bootstrap_delta_ci,
     render_report_md,
 )
-from examples.policy_concierge_benchmark.policy_kb import SKU_DB, compute_quote_option, lookup_sku_references
-from examples.policy_concierge_benchmark.prepare_benchmark import prepare_benchmark
-from minfit_llm.config import ExperimentConfig, ValidationConfig
-from minfit_llm.task import TaskSample
+from examples.policy_concierge_benchmark.policy_kb import (  # noqa: E402
+    SKU_DB,
+    compute_quote_option,
+    lookup_sku_references,
+)
+from examples.policy_concierge_benchmark.prepare_benchmark import prepare_benchmark  # noqa: E402
+from minfit_llm.config import ExperimentConfig, ValidationConfig  # noqa: E402
+from minfit_llm.task import TaskSample  # noqa: E402
 
 
 def test_prepare_benchmark_zero_leakage_and_clean_drills(tmp_path: Path) -> None:
