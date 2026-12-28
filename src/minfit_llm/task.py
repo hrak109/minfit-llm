@@ -1,9 +1,11 @@
 """Task specification interface and plugin loader."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -241,10 +243,12 @@ def load_task_spec(config: ExperimentConfig) -> TaskSpec:
     if not plugin_path.exists():
         raise FileNotFoundError(f"Task plugin file not found: {plugin_path}")
 
-    mod_spec = importlib.util.spec_from_file_location("minfit_llm_user_plugin", plugin_path)
+    mod_name = f"minfit_llm_user_plugin_{hashlib.sha256(str(plugin_path).encode()).hexdigest()[:12]}"
+    mod_spec = importlib.util.spec_from_file_location(mod_name, plugin_path)
     if mod_spec is None or mod_spec.loader is None:
         raise ImportError(f"Could not load task plugin module from {plugin_path}")
     module = importlib.util.module_from_spec(mod_spec)
+    sys.modules[mod_name] = module
     mod_spec.loader.exec_module(module)
 
     cls = getattr(module, cls_name, None)

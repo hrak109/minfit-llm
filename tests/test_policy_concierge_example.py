@@ -335,3 +335,47 @@ def test_audit_fixes_locked_down(tmp_path: Path) -> None:
     full_judge_prompt = "\n".join(m["content"] for m in captured_msgs[0])
     assert "DETERMINISTIC PYTHON ARITHMETIC VERIFIED" in full_judge_prompt
     assert "VERIFIED NOVASTACK SKU CATALOG" not in full_judge_prompt
+
+
+def test_load_task_spec_plugin_pydantic_validation(monkeypatch) -> None:
+    from minfit_llm.task import load_task_spec
+
+    repo_root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo_root)
+    cfg = ExperimentConfig.load(repo_root / "examples" / "policy_concierge_benchmark" / "experiment.yaml")
+    plugin_task = load_task_spec(cfg)
+
+    sku = SKU_DB[1]
+    opts = sorted(
+        [
+            compute_quote_option(sku, 10, "monthly"),
+            compute_quote_option(sku, 10, "annual"),
+            compute_quote_option(sku, 15, "annual"),
+        ],
+        key=lambda d: d["total_usd"],
+    )
+    quote_reply = (
+        f"Acme, draft options below.\n\n```json\n"
+        f"{json.dumps([{'type': 'quote_event', 'sku': sku.name, 'seats': 10, 'billing': 'annual', 'options': opts}])}\n```"
+    )
+    policy_reply = (
+        'Acme, draft assessment below.\n\n```json\n'
+        '[{"type":"policy_action","action":"refund","policy_code":"POL-RET-HW","eligible":true,"amount_usd":509.15,"window_days":30}]\n```'
+    )
+    ticket_reply = (
+        'Acme, draft triage below.\n\n```json\n'
+        '[{"type":"ticket_event","queue":"security","priority":"p1","sla_response_min":15,"summary":"breach"}]\n```'
+    )
+
+    for role, reply in (
+        ("pricing_quote", quote_reply),
+        ("policy_action", policy_reply),
+        ("ticket_triage", ticket_reply),
+    ):
+        smp = TaskSample(
+            prompt=f"Check {role}",
+            category=role,
+            system_prompt=build_compact_system_prompt(role, "executive_concise", "Acme"),
+        )
+        res = plugin_task.validate_deterministic(reply, smp)
+        assert res.ok is True, f"Dynamic plugin failed {role}: {res.errors}"
