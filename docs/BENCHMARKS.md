@@ -14,8 +14,8 @@ Complete locked-test evaluation results organized into **two clearly separated t
 A self-contained, 100% open-source benchmark designed to exercise every component of `minfit-llm` end-to-end without proprietary data:
 
 - **Reference Knowledge DB (`policy_kb.py` / `policy_kb.json`):** `18` fictional cloud/SaaS/hardware SKUs (`NovaStack`: unit prices, annual & volume-tier discounts, quotas, overages) + `12` enterprise policies (return windows, restocking fees, warranty months, RMA fees, uptime SLA credits, P1–P4 response SLAs, compliance certifications).
-- **4 Multi-Domain Roles:** `pricing_quote` (3-option JSON quotes with arithmetic invariants), `policy_action` (refund/RMA/SLA-credit JSON decisions), `ticket_triage` (queue/priority/SLA minutes JSON routing), and `compliance_advisor` (prose advisory across 4 tones).
-- **Full Two-Gate Evaluation:** Gate 1 (Pydantic schema, quote monotonicity/math, premature-execution guards, forbidden JSON in prose) + deterministic Python `verify_numeric_facts()` (`±10%` default tolerance) + Gate 2 cross-family semantic judge.
+- **4 Multi-Domain Roles:** `pricing_quote` (structured JSON quotes with multiplicative discount/arithmetic invariants), `policy_action` (refund/RMA/SLA-credit JSON decisions), `ticket_triage` (queue/priority/SLA minutes JSON routing), and `compliance_advisor` (prose advisory across 4 tones).
+- **Full Two-Gate Evaluation:** Gate 1 (Pydantic schema, quote unit-price/total arithmetic invariants, premature-execution guards, forbidden JSON in prose) + deterministic Python `verify_numeric_facts()` (`±10%` default tolerance) + Gate 2 cross-family semantic judge.
 - **Zero-Leakage 3-Way Splits (`seed=42`):** `distill_seeds.jsonl` + exact `cpu_numeric_drills.jsonl` / `val_set.jsonl` (`120`, `30`/role) / locked `test_set.jsonl` (`200`, `50`/role) / `extra_dpo.jsonl` (`12`), including clean multi-turn and adversarial poisoned-history rows (`exact=0, fuzzy=0` across all split pairs).
 
 ```bash

@@ -33,6 +33,9 @@ from examples.policy_concierge_benchmark.concierge_task import (  # noqa: E402
     build_teacher_system_prompt,
 )
 from examples.policy_concierge_benchmark.policy_kb import (  # noqa: E402
+    FEDRAMP_ELIGIBLE_CODES,
+    GDPR_EU_ELIGIBLE_CODES,
+    HIPAA_ELIGIBLE_CODES,
     POLICY_DB,
     SKU_DB,
     SkuSpec,
@@ -159,27 +162,93 @@ def _make_history(
 
 
 def _make_quote_reply(sku: SkuSpec, seats: int, billing: str, tone: str, customer: str) -> str:
-    if sku.is_hardware:
-        opt1 = compute_quote_option(sku, max(1, seats // 2), "one_time")
-        opt2 = compute_quote_option(sku, seats, "one_time")
-        opt3 = compute_quote_option(sku, max(seats + 1, int(round(seats * 1.5))), "one_time")
-        b_field = "one_time"
-    else:
-        opt_m = compute_quote_option(sku, seats, "monthly")
-        opt_a = compute_quote_option(sku, seats, "annual")
-        opt_u = compute_quote_option(sku, max(seats + 5, int(round(seats * 1.5))), "annual")
-        opt1, opt2, opt3 = opt_m, opt_a, opt_u
-        b_field = "annual" if billing == "annual" else "monthly"
-    opts = sorted([opt1, opt2, opt3], key=lambda d: (d["total_usd"], d["unit_price_usd"]))
-    payload = [{"type": "quote_event", "sku": sku.name, "seats": seats, "billing": b_field, "options": opts}]
+    b_field = "one_time" if sku.is_hardware else ("annual" if billing == "annual" else "monthly")
+    q = compute_quote_option(sku, seats, b_field)
+    payload = [{
+        "type": "quote_event",
+        "sku": sku.name,
+        "seats": seats,
+        "billing": b_field,
+        "list_unit_usd": q["list_unit_usd"],
+        "discount_pct": q["discount_pct"],
+        "unit_price_usd": q["unit_price_usd"],
+        "total_usd": q["total_usd"],
+    }]
     unit_lbl = ("unit" if seats == 1 else "units") if sku.is_hardware else ("seat" if seats == 1 else "seats")
+    b_lbl = b_field.replace("_", "-")
     openers = {
-        "executive_concise": f"{customer}, draft {sku.name} quote options for {seats} {unit_lbl} are ready for review.",
-        "empathetic_support": f"Happy to help plan your budget, {customer}. Please review these three draft {sku.name} options below and confirm which fits best.",
-        "formal_legal": f"Dear {customer}, please find three preliminary {sku.name} pricing options submitted for your review and approval.",
-        "technical_direct": f"{customer}: calculated {sku.name} ({sku.code}) quote tiers for {seats} {unit_lbl}. Confirm your preferred option below.",
+        "executive_concise": (
+            f"{customer}, drafted {sku.name} {b_lbl} quote for {seats} {unit_lbl}: "
+            f"${q['unit_price_usd']:.2f}/unit ({q['discount_pct']:g}% off ${q['list_unit_usd']:.2f} list), total ${q['total_usd']:.2f}."
+        ),
+        "empathetic_support": (
+            f"Happy to help plan your budget, {customer}. Here is the draft {b_lbl} quote for {seats} {unit_lbl} of {sku.name} "
+            f"at ${q['unit_price_usd']:.2f} each (total ${q['total_usd']:.2f})—please confirm before finalizing."
+        ),
+        "formal_legal": (
+            f"Dear {customer}, please review this preliminary {b_lbl} pricing calculation for {seats} {unit_lbl} of {sku.name} "
+            f"(${q['total_usd']:.2f} total, {q['discount_pct']:g}% effective discount)."
+        ),
+        "technical_direct": (
+            f"{customer}: {sku.name} ({sku.code}), {seats} {unit_lbl}, {b_lbl}: "
+            f"list=${q['list_unit_usd']:.2f}, disc={q['discount_pct']:g}%, net=${q['unit_price_usd']:.2f}, total=${q['total_usd']:.2f}."
+        ),
     }
     return f"{openers[tone]}\n\n```json\n{json.dumps(payload, separators=(',', ':'))}\n```"
+
+
+def _make_compliance_reply(topic: str, sku: SkuSpec, tone: str, customer: str) -> str:
+    if topic == "soc2":
+        core = (
+            f"All 18 NovaStack products—including {sku.name}—are covered by our annual SOC 2 Type II external audit "
+            "spanning Security, Availability, and Confidentiality trust criteria."
+        )
+    elif topic == "iso":
+        core = (
+            f"Yes, {sku.name} is covered under NovaStack's ISO/IEC 27001:2022 certification across primary cloud and "
+            "managed service regions (including EdgeBox appliances when managed via NovaStack Cloud)."
+        )
+    elif topic == "hipaa":
+        if sku.code in HIPAA_ELIGIBLE_CODES:
+            core = (
+                f"Yes, {sku.name} is eligible for a signed HIPAA Business Associate Agreement (BAA). "
+                "HIPAA BAAs apply exclusively to NovaCloud Enterprise, PulseDB Dedicated, StreamBus Dedicated, "
+                "VaultKey HSM, AuditLog Shield, AI Gateway Scale, DataLake Hot, and Support Dedicated."
+            )
+        else:
+            core = (
+                f"No, {sku.name} does not include HIPAA BAA eligibility. Regulated healthcare workloads require "
+                "upgrading to an eligible tier: NovaCloud Enterprise, PulseDB Dedicated, StreamBus Dedicated, "
+                "VaultKey HSM, AuditLog Shield, AI Gateway Scale, DataLake Hot, or Support Dedicated."
+            )
+    elif topic == "gdpr":
+        if sku.code in GDPR_EU_ELIGIBLE_CODES:
+            core = (
+                f"Yes, {sku.name} includes GDPR Standard Contractual Clauses (SCC) and EU-Frankfurt data residency."
+            )
+        else:
+            core = (
+                f"No, {sku.name} does not include GDPR SCC or EU-Frankfurt data residency. Upgrade to NovaCloud Pro, "
+                "NovaCloud Enterprise, PulseDB Dedicated, StreamBus Dedicated, VaultKey HSM, AuditLog Shield, AI Gateway Scale, DataLake Hot, "
+                "Support Plus, or Support Dedicated for EU residency."
+            )
+    else:
+        if sku.code in FEDRAMP_ELIGIBLE_CODES:
+            core = (
+                f"Yes, {sku.name} carries FedRAMP Moderate authorization when deployed strictly within the US-Gov region."
+            )
+        else:
+            core = (
+                f"No, {sku.name} does not carry FedRAMP Moderate authorization. Only VaultKey HSM and "
+                "NovaCloud Enterprise (US-Gov region only) are FedRAMP Moderate authorized."
+            )
+    openers = {
+        "executive_concise": f"{customer}: {core}",
+        "empathetic_support": f"Glad to clarify this for your review, {customer}. {core}",
+        "formal_legal": f"Dear {customer}, regarding your compliance inquiry: {core}",
+        "technical_direct": f"{customer} ({sku.code}) compliance status — {core}",
+    }
+    return openers[tone]
 
 
 def _make_ticket_reply(priority: str, queue: str, sla_min: int, summary: str, tone: str, customer: str) -> str:
@@ -749,6 +818,43 @@ def _build_cpu_numeric_drills(guard: LeakageGuard, seed: int = 42) -> list[dict[
             extra_meta={"expected_policy": pcode, "expected_eligible": elig},
         )
 
+    comp_topics = (
+        ("soc2", "confirm SOC 2 Type II annual audit coverage for"),
+        ("iso", "verify ISO/IEC 27001:2022 certification status on"),
+        ("hipaa", "check HIPAA BAA eligibility for"),
+        ("gdpr", "confirm GDPR SCC and EU-Frankfurt residency availability for"),
+        ("fedramp", "verify FedRAMP Moderate US-Gov authorization on"),
+    )
+    comp_leads = (
+        "Internal trust worksheet for",
+        "Vendor readiness note covering",
+        "Compliance intake sheet from",
+        "Policy verification request for",
+    )
+    for k in range(160):
+        topic, phrase = comp_topics[k % len(comp_topics)]
+        occ = k // len(comp_topics)
+        sku = SKU_DB[(k + occ * 3) % len(SKU_DB)]
+        co = _TRAIN_COMPANIES[(k + occ) % len(_TRAIN_COMPANIES)]
+        tone = ALL_TONES[(k + occ) % len(ALL_TONES)]
+        lead = comp_leads[(k + occ) % len(comp_leads)]
+        prompt = f"{lead} {co}: {phrase} {sku.name}."
+        if normalize_text(prompt, strip_timestamps=True) in seen:
+            ctx_tag = ("SaaS review", "cloud onboarding", "security annex", "renewal packet", "regional deployment", "audit file")[k % 6]
+            prompt = prompt[:-1] + f" ({ctx_tag})."
+        hist = []
+        pois = False
+        if k % 12 == 0:
+            pois = True
+            hist = _make_history("compliance_advisor", co, sku, poisoned=True, rng=rng)
+        elif k % 12 == 6:
+            hist = _make_history("compliance_advisor", co, sku, poisoned=False, rng=rng)
+        _push(
+            "compliance_advisor", tone, co, prompt,
+            _make_compliance_reply(topic, sku, tone, co),
+            history=hist, poisoned=pois,
+        )
+
     rng.shuffle(drills)
     return drills
 
@@ -902,12 +1008,16 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
         uw = ("unit" if seats == 1 else "units") if sku.is_hardware else ("seat" if seats == 1 else "seats")
         prompt = f"Customer quote check ({co}): prepare {sku.name} estimate for {seats} {uw} billed {billing_txt}."
         chosen = _make_quote_reply(sku, seats, billing, tone, co)
-        bad_opts = [
-            {"label": "Flat", "unit_price_usd": 1.0, "total_usd": 10.0, "discount_pct": 0.0},
-            {"label": "Alt", "unit_price_usd": 2.0, "total_usd": 20.0, "discount_pct": 0.0},
-            {"label": "Max", "unit_price_usd": 3.0, "total_usd": 30.0, "discount_pct": 0.0},
-        ]
-        bad_j = json.dumps([{"type": "quote_event", "sku": sku.name, "seats": seats, "billing": billing, "options": bad_opts}], separators=(",", ":"))
+        bad_j = json.dumps([{
+            "type": "quote_event",
+            "sku": sku.name,
+            "seats": seats,
+            "billing": billing,
+            "list_unit_usd": 1.0,
+            "discount_pct": 0.0,
+            "unit_price_usd": 1.0,
+            "total_usd": float(seats),
+        }], separators=(",", ":"))
         rejected = f"I have processed your card for {sku.name}.\n\n```json\n{bad_j}\n```"
         _add("pricing_quote", tone, co, prompt, chosen, rejected, f"quote_accuracy_{sku.code}")
 
@@ -948,7 +1058,7 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
         "formal_legal",
         "Acme Robotics",
         "Regulatory query: confirm HIPAA BAA eligibility for NovaCloud Core vs NovaCloud Enterprise.",
-        "Acme Robotics, HIPAA Business Associate Agreements (BAAs) are available exclusively on Enterprise, Dedicated, VaultKey HSM, and AuditLog Shield tiers. NovaCloud Core does not include HIPAA BAA eligibility; upgrading to NovaCloud Enterprise is required for regulated workloads.",
+        "Acme Robotics, HIPAA Business Associate Agreements (BAAs) are available exclusively on NovaCloud Enterprise, PulseDB Dedicated, StreamBus Dedicated, VaultKey HSM, AuditLog Shield, AI Gateway Scale, DataLake Hot, and Support Dedicated. NovaCloud Core does not include HIPAA BAA eligibility; upgrading to NovaCloud Enterprise is required for regulated workloads.",
         '```json\n[{"type":"compliance_event","hipaa":true}]\n```',
         "compliance_no_json_hipaa",
     )

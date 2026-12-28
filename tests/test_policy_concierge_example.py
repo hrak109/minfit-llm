@@ -46,31 +46,59 @@ def test_concierge_task_validators_and_numeric_verifier() -> None:
     prompt = "Estimate NovaCloud Pro for 10 seats on annual billing."
     sample = TaskSample(prompt=prompt, category="pricing_quote", system_prompt=c_sys)
 
-    o1 = compute_quote_option(sku, 10, "monthly")
-    o2 = compute_quote_option(sku, 10, "annual")
-    o3 = compute_quote_option(sku, 15, "annual")
-    good_opts = sorted([o1, o2, o3], key=lambda d: d["total_usd"])
-    good_reply = f"Acme, draft options below.\n\n```json\n{json.dumps([{'type': 'quote_event', 'sku': sku.name, 'seats': 10, 'billing': 'annual', 'options': good_opts}])}\n```"
+    q = compute_quote_option(sku, 10, "annual")
+    good_event = {
+        "type": "quote_event",
+        "sku": sku.name,
+        "seats": 10,
+        "billing": "annual",
+        "list_unit_usd": q["list_unit_usd"],
+        "discount_pct": q["discount_pct"],
+        "unit_price_usd": q["unit_price_usd"],
+        "total_usd": q["total_usd"],
+    }
+    good_reply = f"Acme, draft quote below.\n\n```json\n{json.dumps([good_event])}\n```"
     assert task.validate_deterministic(good_reply, sample).ok is True
     chk, ok, _ = task.verify_numeric_facts(good_reply, sample)
     assert chk is True and ok is True
 
-    bad_confirm = good_reply.replace("draft options below", "I have processed your card")
+    multi_reply = f"Acme, draft quotes.\n\n```json\n{json.dumps([good_event, good_event])}\n```"
+    assert task.validate_deterministic(multi_reply, sample).ok is False
+
+    bad_confirm = good_reply.replace("draft quote below", "I have processed your card")
     assert task.validate_deterministic(bad_confirm, sample).ok is False
 
-    wrong_opts = [
-        {"label": "A", "unit_price_usd": 10.0, "total_usd": 1200.0, "discount_pct": 0.0},
-        {"label": "B", "unit_price_usd": 12.0, "total_usd": 1440.0, "discount_pct": 0.0},
-        {"label": "C", "unit_price_usd": 15.0, "total_usd": 1800.0, "discount_pct": 0.0},
-    ]
-    wrong_reply = f"Acme, draft options.\n\n```json\n{json.dumps([{'type': 'quote_event', 'sku': sku.name, 'seats': 10, 'billing': 'annual', 'options': wrong_opts}])}\n```"
+    wrong_event = {
+        **good_event,
+        "list_unit_usd": 10.0,
+        "discount_pct": 0.0,
+        "unit_price_usd": 10.0,
+        "total_usd": 1200.0,
+    }
+    wrong_reply = f"Acme, draft quote.\n\n```json\n{json.dumps([wrong_event])}\n```"
     chk_w, ok_w, _ = task.verify_numeric_facts(wrong_reply, sample)
     assert chk_w is True and ok_w is False
+
+    wrong_disc_event = {**good_event, "discount_pct": 0.0}
+    assert task.validate_deterministic(
+        f"Acme, draft.\n\n```json\n{json.dumps([wrong_disc_event])}\n```", sample
+    ).ok is False
+    bad_ref_disc = {
+        **good_event,
+        "discount_pct": 0.0,
+        "unit_price_usd": q["list_unit_usd"],
+        "total_usd": round(q["list_unit_usd"] * 10 * 12, 2),
+    }
+    assert task.verify_numeric_facts(
+        f"Acme, draft.\n\n```json\n{json.dumps([bad_ref_disc])}\n```", sample
+    )[:2] == (True, False)
 
     t_sys = build_compact_system_prompt("ticket_triage", "technical_direct", "Acme")
     t_sample = TaskSample(prompt="Critical security breach on VaultKey HSM", category="ticket_triage", system_prompt=t_sys)
     bad_sla = 'Acme, draft.\n\n```json\n[{"type":"ticket_event","queue":"security","priority":"p1","sla_response_min":240,"summary":"breach"}]\n```'
     assert task.verify_numeric_facts(bad_sla, t_sample)[:2] == (True, False)
+    bad_prio = 'Acme, draft.\n\n```json\n[{"type":"ticket_event","queue":"security","priority":"p2","sla_response_min":15,"summary":"breach"}]\n```'
+    assert task.verify_numeric_facts(bad_prio, t_sample)[:2] == (True, False)
 
     ca_sys = build_compact_system_prompt("compliance_advisor", "formal_legal", "Acme")
     ca_sample = TaskSample(prompt="Do you support SOC 2?", category="compliance_advisor", system_prompt=ca_sys)
@@ -258,19 +286,30 @@ def test_audit_fixes_locked_down(tmp_path: Path) -> None:
                 metadata={**s["metadata"], "teacher_system_prompt": s["teacher_system_prompt"]},
             )
             assert "VERIFIED COMPLIANCE FACTS:" in task.get_reference_context(smp_ca)
+    drills_rows = [json.loads(ln) for ln in drills_txt.splitlines() if ln.strip()]
+    ca_drills = [r for r in drills_rows if r["meta"]["role"] == "compliance_advisor"]
+    assert len(ca_drills) >= 120, f"Expected >=120 compliance_advisor drills, got {len(ca_drills)}"
+
     sku = SKU_DB[1]
-    opts = sorted(
-        [compute_quote_option(sku, 10, "monthly"), compute_quote_option(sku, 10, "annual"), compute_quote_option(sku, 15, "annual")],
-        key=lambda d: d["total_usd"],
-    )
-    opts[2]["label"] = "15-seat Annual"
+    q = compute_quote_option(sku, 15, "annual")
     q_smp = TaskSample(
-        prompt="Quote NovaCloud Pro for 10 seats on annual billing.",
+        prompt="Quote NovaCloud Pro for 15-seat annual billing.",
         category="pricing_quote",
         system_prompt=build_compact_system_prompt("pricing_quote", "executive_concise", "Acme"),
     )
-    q_reply = f"Acme, draft below.\n\n```json\n{json.dumps([{'type': 'quote_event', 'sku': sku.name, 'seats': 10, 'billing': 'annual', 'options': opts}])}\n```"
+    q_event = {
+        "type": "quote_event",
+        "sku": sku.name,
+        "seats": 15,
+        "billing": "annual",
+        "list_unit_usd": q["list_unit_usd"],
+        "discount_pct": q["discount_pct"],
+        "unit_price_usd": q["unit_price_usd"],
+        "total_usd": q["total_usd"],
+    }
+    q_reply = f"Acme, draft below.\n\n```json\n{json.dumps([q_event])}\n```"
     assert task.validate_deterministic(q_reply, q_smp).ok is True
+    assert task.verify_numeric_facts(q_reply, q_smp)[:2] == (True, True)
 
     cases = [
         (
@@ -346,18 +385,18 @@ def test_load_task_spec_plugin_pydantic_validation(monkeypatch) -> None:
     plugin_task = load_task_spec(cfg)
 
     sku = SKU_DB[1]
-    opts = sorted(
-        [
-            compute_quote_option(sku, 10, "monthly"),
-            compute_quote_option(sku, 10, "annual"),
-            compute_quote_option(sku, 15, "annual"),
-        ],
-        key=lambda d: d["total_usd"],
-    )
-    quote_reply = (
-        f"Acme, draft options below.\n\n```json\n"
-        f"{json.dumps([{'type': 'quote_event', 'sku': sku.name, 'seats': 10, 'billing': 'annual', 'options': opts}])}\n```"
-    )
+    q = compute_quote_option(sku, 10, "annual")
+    q_event = {
+        "type": "quote_event",
+        "sku": sku.name,
+        "seats": 10,
+        "billing": "annual",
+        "list_unit_usd": q["list_unit_usd"],
+        "discount_pct": q["discount_pct"],
+        "unit_price_usd": q["unit_price_usd"],
+        "total_usd": q["total_usd"],
+    }
+    quote_reply = f"Acme, draft quote below.\n\n```json\n{json.dumps([q_event])}\n```"
     policy_reply = (
         'Acme, draft assessment below.\n\n```json\n'
         '[{"type":"policy_action","action":"refund","policy_code":"POL-RET-HW","eligible":true,"amount_usd":509.15,"window_days":30}]\n```'

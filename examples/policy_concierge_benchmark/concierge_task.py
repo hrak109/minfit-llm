@@ -47,19 +47,15 @@ ALL_ROLES = ("pricing_quote", "policy_action", "ticket_triage", "compliance_advi
 ALL_TONES = ("executive_concise", "empathetic_support", "formal_legal", "technical_direct")
 
 
-class QuoteOption(BaseModel):
-    label: str = Field(..., min_length=1)
-    unit_price_usd: float = Field(..., ge=0)
-    total_usd: float = Field(..., ge=0)
-    discount_pct: float = Field(..., ge=0, le=50)
-
-
 class QuoteEvent(BaseModel):
     type: Literal["quote_event"]
     sku: str = Field(..., min_length=1)
     seats: int = Field(..., ge=1, le=5000)
     billing: Literal["monthly", "annual", "one_time"]
-    options: list[QuoteOption] = Field(..., min_length=3, max_length=3)
+    list_unit_usd: float = Field(..., gt=0)
+    discount_pct: float = Field(..., ge=0, le=50)
+    unit_price_usd: float = Field(..., gt=0)
+    total_usd: float = Field(..., gt=0)
 
 
 class PolicyActionEvent(BaseModel):
@@ -97,7 +93,7 @@ def build_compact_system_prompt(role: str, tone: str, customer_name: str = "Cust
     schemas = {
         "pricing_quote": (
             'Schema: {"type":"quote_event","sku","seats":int,"billing":"monthly|annual|one_time",'
-            '"options":[3x {"label","unit_price_usd","total_usd","discount_pct"}]}'
+            '"list_unit_usd":num,"discount_pct":num,"unit_price_usd":num,"total_usd":num}'
         ),
         "policy_action": (
             'Schema: {"type":"policy_action","action":"refund|rma|sla_credit|upgrade|escalate",'
@@ -136,17 +132,21 @@ def build_teacher_system_prompt(
 
     role_guide = {
         "pricing_quote": (
-            "Generate a structured NovaStack pricing quote JSON array with EXACTLY 3 options ordered from lowest to highest total_usd "
-            "(e.g., Monthly / Annual / 1.5x or +tier comparison matching the user's requested SKU and seat count). "
-            'Each item: {"type":"quote_event","sku":"<exact SKU name>","seats":<int>,"billing":"monthly|annual|one_time",'
-            '"options":[{"label":"...","unit_price_usd":<num>,"total_usd":<num>,"discount_pct":<num>},...]}. '
-            "Ensure total_usd = round(unit_price_usd * seats * (12 if annual else 1), 2) and never claim payment was charged."
+            "Generate ONE structured NovaStack pricing quote JSON object inside a 1-element JSON array matching the user's "
+            "exact requested SKU, seat/unit count, and billing cycle. Output: "
+            '[{"type":"quote_event","sku":"<exact SKU name>","seats":<int>,"billing":"monthly|annual|one_time",'
+            '"list_unit_usd":<num>,"discount_pct":<num>,"unit_price_usd":<num>,"total_usd":<num>}]. '
+            "Combine annual and volume discounts multiplicatively: factor = (1 - annual_disc/100) * (1 - vol_disc/100), "
+            "discount_pct = round((1 - factor) * 100, 1), unit_price_usd = round(list_unit_usd * factor, 2), "
+            "total_usd = round(unit_price_usd * seats * (12 if billing=='annual' else 1), 2). Never claim payment was charged."
         ),
         "policy_action": (
             "Evaluate the customer's refund, warranty, RMA, or SLA credit request against NovaStack policies. "
             'Output one JSON array: [{"type":"policy_action","action":"refund|rma|sla_credit|upgrade|escalate",'
             '"policy_code":"POL-...","eligible":true|false,"amount_usd":<num>,"window_days":<int>}]. '
-            "Set amount_usd to 0.0 when eligible is false (or no fee/refund/credit applies), and set window_days to the policy window (0 if none). "
+            "Convention for amount_usd: for eligible returns/refunds output the net refund after any restocking fee "
+            "(e.g., 85% for opened hardware); for RMA/extended warranty output the fee; for SLA credits output the monthly credit; "
+            "set amount_usd to 0.0 when eligible is false or no payment applies, and window_days to the policy window (0 if none). "
             "Never claim the refund/credit has already been processed or issued; ask the customer/agent to confirm."
         ),
         "ticket_triage": (
@@ -263,6 +263,8 @@ class PolicyConciergeTask(TaskSpec):
             errors.append("premature_execution_claim")
 
         assert items is not None
+        if role == "pricing_quote" and len(items) != 1:
+            errors.append(f"expected_single_quote_object_got_{len(items)}")
         expected_type = ROLE_EVENT_TYPE.get(role)
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
@@ -283,33 +285,19 @@ class PolicyConciergeTask(TaskSpec):
                 continue
 
             if itype == "quote_event":
-                opts = item["options"]
                 seats = int(item["seats"])
                 billing = str(item["billing"])
-                totals = [float(o["total_usd"]) for o in opts]
-                if not (totals[0] <= totals[1] <= totals[2]) or totals[2] <= 0:
-                    errors.append(f"item_{idx}_non_monotonic_quote_totals")
+                list_u = float(item["list_unit_usd"])
+                disc = float(item["discount_pct"])
+                unit_p = float(item["unit_price_usd"])
+                actual_tot = float(item["total_usd"])
+                expected_unit = round(list_u * (1.0 - disc / 100.0), 2)
+                if abs(unit_p - expected_unit) > max(1.0, 0.03 * expected_unit):
+                    errors.append(f"item_{idx}_unit_price_mismatch")
                 months = 12 if billing == "annual" else 1
-                for o_i, opt in enumerate(opts):
-                    opt_label = str(opt.get("label") or "")
-                    seat_m = _SEATS_RE.search(opt_label)
-                    opt_seats = int(seat_m.group(1)) if seat_m else seats
-                    low_lbl = opt_label.lower()
-                    if "annual" in low_lbl:
-                        cand_months: tuple[int, ...] = (12,)
-                    elif "monthly" in low_lbl:
-                        cand_months = (1,)
-                    else:
-                        cand_months = (months, 1 if months == 12 else 12)
-                    actual_tot = float(opt["total_usd"])
-                    unit_p = float(opt["unit_price_usd"])
-                    matched_math = any(
-                        abs(actual_tot - round(unit_p * opt_seats * m, 2))
-                        <= max(1.5, 0.03 * max(unit_p * opt_seats * m, 1.0))
-                        for m in cand_months
-                    )
-                    if not matched_math:
-                        errors.append(f"item_{idx}_opt_{o_i}_quote_arithmetic_mismatch")
+                expected_tot = round(unit_p * seats * months, 2)
+                if abs(actual_tot - expected_tot) > max(2.0, 0.03 * expected_tot):
+                    errors.append(f"item_{idx}_total_arithmetic_mismatch")
 
         return ValidationResult(ok=len(errors) == 0, errors=errors, parsed_json=items)
 
@@ -330,37 +318,45 @@ class PolicyConciergeTask(TaskSpec):
             sku = skus[0]
             m_seats = _SEATS_RE.search(sample.prompt)
             seats = int(m_seats.group(1)) if m_seats else int(item.get("seats") or 1)
-            billing = "one_time" if sku.is_hardware else ("annual" if "annual" in sample.prompt.lower() else "monthly")
-            ref_opt = compute_quote_option(sku, seats, billing)
-            opts = item.get("options") or []
-            if len(opts) != 3:
-                return True, False, f"expected_3_options_got_{len(opts)}"
-            matched = False
-            for opt in opts:
-                u_got = float(opt.get("unit_price_usd", -1.0))
-                t_got = float(opt.get("total_usd", -1.0))
-                u_tol = max(1.0, tol_pct * max(ref_opt["unit_price_usd"], 1.0))
-                t_tol = max(5.0, tol_pct * max(ref_opt["total_usd"], 1.0))
-                if abs(u_got - ref_opt["unit_price_usd"]) <= u_tol and abs(t_got - ref_opt["total_usd"]) <= t_tol:
-                    matched = True
-                    break
-            if not matched:
-                return (
-                    True,
-                    False,
-                    f"{sku.name} ({seats}x {billing}): no option matched ref unit=${ref_opt['unit_price_usd']} total=${ref_opt['total_usd']} (±{int(tol_pct*100)}%)",
-                )
-            return True, True, f"Verified {sku.name} ({seats}x {billing}) within ±{int(tol_pct*100)}%"
+            ref_billing = "one_time" if sku.is_hardware else ("annual" if "annual" in sample.prompt.lower() else "monthly")
+            ref = compute_quote_option(sku, seats, ref_billing)
+            errs: list[str] = []
+            if int(item.get("seats") or -1) != seats:
+                errs.append(f"seats got={item.get('seats')} vs ref={seats}")
+            if str(item.get("billing") or "") != ref_billing:
+                errs.append(f"billing got={item.get('billing')} vs ref={ref_billing}")
+            got_list = float(item.get("list_unit_usd", -1.0))
+            if abs(got_list - ref["list_unit_usd"]) > max(1.0, tol_pct * ref["list_unit_usd"]):
+                errs.append(f"list_unit_usd got={got_list} vs ref={ref['list_unit_usd']}")
+            got_disc = float(item.get("discount_pct", -1.0))
+            if abs(got_disc - ref["discount_pct"]) > max(1.5, tol_pct * max(ref["discount_pct"], 10.0)):
+                errs.append(f"discount_pct got={got_disc} vs ref={ref['discount_pct']}")
+            got_unit = float(item.get("unit_price_usd", -1.0))
+            if abs(got_unit - ref["unit_price_usd"]) > max(1.0, tol_pct * ref["unit_price_usd"]):
+                errs.append(f"unit_price_usd got={got_unit} vs ref={ref['unit_price_usd']}")
+            got_tot = float(item.get("total_usd", -1.0))
+            if abs(got_tot - ref["total_usd"]) > max(5.0, tol_pct * ref["total_usd"]):
+                errs.append(f"total_usd got={got_tot} vs ref={ref['total_usd']}")
+            if errs:
+                return True, False, f"{sku.name} ({seats}x {ref_billing}): " + "; ".join(errs)
+            return True, True, f"Verified {sku.name} ({seats}x {ref_billing}) within ±{int(tol_pct * 100)}%"
 
         if role == "ticket_triage":
             pols = match_policies_for_role(sample.prompt, "ticket_triage")
             if not pols:
                 return False, True, ""
             ref_pol = pols[0]
+            expected_prio = ref_pol.code.split("-")[-1].lower()
+            got_prio = str(item.get("priority") or "").strip().lower()
             got_min = int(item.get("sla_response_min", -1))
+            errs: list[str] = []
+            if got_prio != expected_prio:
+                errs.append(f"priority got={got_prio} vs ref={expected_prio}")
             if got_min != int(ref_pol.sla_response_min or -1):
-                return True, False, f"{ref_pol.code}: got sla_response_min={got_min} vs ref={ref_pol.sla_response_min}"
-            return True, True, f"Verified {ref_pol.code} SLA={ref_pol.sla_response_min}m"
+                errs.append(f"sla_response_min got={got_min} vs ref={ref_pol.sla_response_min}")
+            if errs:
+                return True, False, f"{ref_pol.code}: " + "; ".join(errs)
+            return True, True, f"Verified {ref_pol.code} priority={expected_prio} SLA={ref_pol.sla_response_min}m"
 
         if role == "policy_action":
             pol_map = {p.code: p for p in POLICY_DB}

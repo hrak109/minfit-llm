@@ -81,12 +81,20 @@ POLICY_DB: tuple[PolicySpec, ...] = (
     PolicySpec("POL-RSP-P4", "P4 Low Response SLA", "response_sla", ("p4", "sev4", "feature request", "billing question", "documentation"), sla_response_min=1440, summary="P4 low-priority requests receive 1440-minute (24-hour) response."),
 )
 
+HIPAA_ELIGIBLE_CODES: frozenset[str] = frozenset({
+    "NS-CE-03", "NS-DB-02", "NS-SB-02", "NS-VK-01", "NS-AL-01", "NS-AG-02", "NS-DL-02", "NS-SP-02",
+})
+GDPR_EU_ELIGIBLE_CODES: frozenset[str] = frozenset({
+    "NS-CP-02", "NS-CE-03", "NS-DB-02", "NS-SB-02", "NS-VK-01", "NS-AL-01", "NS-AG-02", "NS-DL-02", "NS-SP-01", "NS-SP-02",
+})
+FEDRAMP_ELIGIBLE_CODES: frozenset[str] = frozenset({"NS-VK-01", "NS-CE-03"})
+
 COMPLIANCE_FACTS: tuple[str, ...] = (
-    "SOC 2 Type II certified (annual audit covering Security, Availability, Confidentiality).",
-    "ISO/IEC 27001:2022 certified across all primary cloud regions.",
-    "HIPAA BAA available exclusively on Enterprise, Dedicated, VaultKey HSM, and AuditLog Shield tiers.",
-    "GDPR Standard Contractual Clauses (SCC) and EU-Frankfurt data residency included on Pro and above.",
-    "FedRAMP Moderate authorization applies to VaultKey HSM and NovaCloud Enterprise (US-Gov region only).",
+    "SOC 2 Type II certified (annual external audit covering Security, Availability, and Confidentiality across all 18 NovaStack products).",
+    "ISO/IEC 27001:2022 certified across all primary cloud and managed service regions (applies to all 18 NovaStack products, including EdgeBox appliances when managed via NovaStack Cloud).",
+    "HIPAA BAA available exclusively on NovaCloud Enterprise, PulseDB Dedicated, StreamBus Dedicated, VaultKey HSM, AuditLog Shield, AI Gateway Scale, DataLake Hot, and Support Dedicated (NOT available on Core, Pro, Serverless, Standard, Starter, Cold, NetMesh VPN, Support Plus, or EdgeBox hardware).",
+    "GDPR Standard Contractual Clauses (SCC) and EU-Frankfurt data residency included on NovaCloud Pro, NovaCloud Enterprise, PulseDB Dedicated, StreamBus Dedicated, VaultKey HSM, AuditLog Shield, AI Gateway Scale, DataLake Hot, Support Plus, and Support Dedicated (NOT included on NovaCloud Core, PulseDB Serverless, StreamBus Standard, AI Gateway Starter, NetMesh VPN, DataLake Cold, or EdgeBox hardware).",
+    "FedRAMP Moderate authorization applies strictly to VaultKey HSM and NovaCloud Enterprise in the US-Gov region (no other NovaStack SKU carries FedRAMP authorization).",
 )
 
 
@@ -125,6 +133,7 @@ def compute_quote_option(sku: SkuSpec, seats: int, billing: str) -> dict[str, An
         label = f"{'Annual' if bill_lower == 'annual' else 'Monthly'} ({seats} {s_lbl})"
     return {
         "label": label,
+        "list_unit_usd": round(sku.monthly_price_usd, 2),
         "unit_price_usd": unit,
         "total_usd": total,
         "discount_pct": eff_disc,
