@@ -173,7 +173,6 @@ def init(
         )
         students = [s.strip() for s in students_raw.split(",") if s.strip()]
 
-    # Load pre-validated dataset spec from Step 4 if provided
     spec: dict[str, Any] | None = None
     if dataset_spec_path and Path(dataset_spec_path).exists():
         spec = json.loads(Path(dataset_spec_path).read_text(encoding="utf-8"))
@@ -451,7 +450,6 @@ def init(
             pass
         console.print("[yellow]Please enter an integer >= 1 (recommended: 2).[/yellow]")
 
-    # Standard defaults (or preserved values from existing experiment config)
     task_plugin: str | None = prev_cfg.task_plugin if prev_cfg else None
     strategy = prev_cfg.targets.search_strategy if prev_cfg else "ascending"
     load_in_4bit = prev_cfg.training.load_in_4bit if prev_cfg else True
@@ -679,7 +677,6 @@ def doctor(
         else:
             _row("Teacher endpoint", False, f"{ping_url} unreachable ({type(exc).__name__})")
 
-    # Optional dependency & auth checks
     hf_tok_set = bool(os.environ.get(cfg.training.hf_token_env) or os.environ.get("HF_TOKEN"))
     table.add_row(
         "HuggingFace token",
@@ -930,7 +927,6 @@ def setup_ollama(
         elif env.get("OLLAMA_MODELS"):
             console.print(f"[dim]Using pre-defined OLLAMA_MODELS: {env['OLLAMA_MODELS']}[/dim]")
 
-        # Start a temporary local ollama serve if no server is reachable
         host = env.get("OLLAMA_HOST", "127.0.0.1:11434")
         base_url = host if host.startswith("http") else f"http://{host}"
         temp_proc: subprocess.Popen | None = None

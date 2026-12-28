@@ -1,4 +1,4 @@
-"""TaskSpec plugin for the open-source Enterprise Policy & Pricing Concierge benchmark (Build #1)."""
+"""TaskSpec plugin for the open-source Enterprise Policy & Pricing Concierge benchmark."""
 from __future__ import annotations
 
 import json
@@ -110,7 +110,7 @@ def build_compact_system_prompt(role: str, tone: str, customer_name: str = "Cust
         "compliance_advisor": "No JSON.",
     }
     if role == "compliance_advisor":
-        tail = "No JSON. Answer accurately in character and tone."
+        tail = "No JSON. Answer accurately in character and tone.\n"
     else:
         tail = (
             f"{schemas[role]}\n"
@@ -146,6 +146,7 @@ def build_teacher_system_prompt(
             "Evaluate the customer's refund, warranty, RMA, or SLA credit request against NovaStack policies. "
             'Output one JSON array: [{"type":"policy_action","action":"refund|rma|sla_credit|upgrade|escalate",'
             '"policy_code":"POL-...","eligible":true|false,"amount_usd":<num>,"window_days":<int>}]. '
+            "Set amount_usd to 0.0 when eligible is false (or no fee/refund/credit applies), and set window_days to the policy window (0 if none). "
             "Never claim the refund/credit has already been processed or issued; ask the customer/agent to confirm."
         ),
         "ticket_triage": (
@@ -334,7 +335,6 @@ class PolicyConciergeTask(TaskSpec):
             opts = item.get("options") or []
             if len(opts) != 3:
                 return True, False, f"expected_3_options_got_{len(opts)}"
-            # Check that at least one option (typically middle or first) matches the verified reference price & total
             matched = False
             for opt in opts:
                 u_got = float(opt.get("unit_price_usd", -1.0))

@@ -17,8 +17,8 @@ class ModelSpec:
     use_vision_model: bool = False
     est_train_vram_gb: float = 12.0
     est_q4_size_gb: float = 2.0
-    recommended_role: str = "student"  # "student", "teacher", or "both"
-    total_params_b: float | None = None  # Total footprint including Per-Layer Embeddings (when > params_b)
+    recommended_role: str = "student"
+    total_params_b: float | None = None
 
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {

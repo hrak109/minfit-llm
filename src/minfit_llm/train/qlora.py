@@ -52,13 +52,11 @@ def _build_trl_config(cfg_cls: Any, kwargs: dict[str, Any]) -> Any:
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     filtered = dict(kwargs)
 
-    # transformers>=5 / trl>=0.15 removed warmup_ratio in favor of warmup_steps
     if "warmup_ratio" in filtered and "warmup_ratio" not in params and not accepts_var_kw:
         filtered.pop("warmup_ratio")
         if "warmup_steps" in params and "warmup_steps" not in filtered:
             filtered["warmup_steps"] = 10
 
-    # Older TRL used max_seq_length instead of max_length
     if "max_length" in filtered and "max_length" not in params and "max_seq_length" in params:
         filtered["max_seq_length"] = filtered.pop("max_length")
 
@@ -326,9 +324,6 @@ def attach_frozen_sft_ref_adapter(
     params = inspect.signature(cfg_cls.__init__).parameters
     has_cfg_ref_param = "ref_adapter_name" in params
     has_trl_native_ref = _trainer_supports_named_ref_adapter(trainer_cls)
-    # TRL 1.20.0+ / Unsloth automatically clones the active "default" adapter into "ref" inside
-    # DPOTrainer.__init__ and runs `_unsloth_complete_reference_adapter(model)`. Pre-loading "ref"
-    # raises ValueError("Adapter with name 'ref' already exists."), so defer creation to DPOTrainer.
     if not has_cfg_ref_param and has_trl_native_ref and hasattr(model, "load_adapter"):
         return out, "trl_native_ref_pending"
     if hasattr(model, "load_adapter") and has_cfg_ref_param:
@@ -509,7 +504,6 @@ def run_dpo_training(
             active_adapter = str(raw_act or "default")
         trainer.train()
 
-        # Remove frozen reference adapter before saving so final_dir holds only the trained adapter
         if (peft_ref_loaded or ref_mode == "frozen_sft_adapter") and hasattr(model, "delete_adapter"):
             with contextlib.suppress(Exception):
                 model.delete_adapter(REF_ADAPTER_NAME)
@@ -752,8 +746,6 @@ def export_to_gguf(
     imatrix_used = False
     keep_f16 = ("f16" in quant_list) or ("bf16" in quant_list)
     mmproj_files: list[Path] = []
-    # Keep ALL merge / F16 / Q8 / imatrix scratch inside gguf_tmp_dir (local NVMe when MINFIT_GGUF_TMPDIR is set)
-    # so large intermediate GGUFs never thrash or exhaust remote filesystems (e.g., Google Drive FUSE).
     with tempfile.TemporaryDirectory(prefix="minfit_gguf_", dir=gguf_tmp_dir) as tmp_s:
         tmp_root = Path(tmp_s)
         stage_dir = tmp_root / "_stage"
@@ -774,7 +766,6 @@ def export_to_gguf(
         finally:
             _release_torch_vram(model, tokenizer)
 
-        # Collect any .gguf files & Unsloth's Modelfile into local stage_dir (never onto out_dir yet)
         for candidate_dir in (tmp_root, out_dir.parent / f"{out_dir.name}_gguf"):
             if candidate_dir.exists() and candidate_dir.is_dir():
                 for gf in candidate_dir.rglob("*.gguf"):
@@ -826,7 +817,6 @@ def export_to_gguf(
                     if cal_txt.exists():
                         cal_txt.unlink()
             if not imatrix_used:
-                # Fallback: quantize directly from F16 without imatrix
                 q_bin = find_llama_binary("llama-quantize")
                 if q_bin:
                     stem = _strip_f16_suffix(f16_src.stem)
@@ -839,7 +829,6 @@ def export_to_gguf(
                             if rc == 0 and dest.exists():
                                 exported[q] = str(dest)
 
-        # Move ONLY final selected GGUF(s) + mmproj from local stage_dir into out_dir
         for mp in mmproj_files:
             mp_dest = out_dir / mp.name
             if mp_dest.exists():
@@ -865,7 +854,6 @@ def export_to_gguf(
                     moved_map[chosen_res] = final_dest
                 exported[q] = str(final_dest)
                 if unsloth_modelfile_text:
-                    # Preserve Unsloth's model-specific TEMPLATE & stop tokens, pointing FROM at the rescued GGUF
                     mf_lines = []
                     replaced_from = False
                     for line in unsloth_modelfile_text.splitlines():

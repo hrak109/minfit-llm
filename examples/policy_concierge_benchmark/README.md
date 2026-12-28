@@ -1,4 +1,4 @@
-# Enterprise Product & Policy Concierge Benchmark *(Build #1 — Apache-2.0)*
+# Enterprise Product & Policy Concierge Benchmark *(Apache-2.0)*
 
 A 100% open-source, self-contained benchmark exercising the full **`minfit-llm`** stack end-to-end:
 

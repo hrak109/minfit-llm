@@ -290,7 +290,6 @@ def train_and_export_router(
     with contextlib.suppress(OSError):
         fp32_path.unlink()
 
-    # Calibrate temperature & threshold on the quantized INT8 ONNX model directly (zero FP32->INT8 drift)
     sess_kwargs: dict[str, Any] = {"providers": ["CPUExecutionProvider"]}
     if hasattr(ort, "SessionOptions"):
         opts = ort.SessionOptions()
@@ -321,7 +320,6 @@ def train_and_export_router(
         cloud_quality_pct=cloud_quality_pct,
     )
 
-    # Benchmark CPU P95 latency
     lat_ms = []
     feed = {"input_ids": dummy["input_ids"].numpy(), "attention_mask": dummy["attention_mask"].numpy()}
     for _ in range(30):

@@ -59,7 +59,6 @@ def _parse_probe_specs(raw: str) -> list[dict[str, str]]:
             arr = None
 
     if arr is None:
-        # Recover individual complete JSON objects when the array closing bracket is truncated
         decoder = json.JSONDecoder()
         arr = []
         pos = 0
@@ -161,31 +160,6 @@ _LANG_ALIASES = {
     "zho": "chinese",
     "chinese": "chinese",
 }
-_KEYWORD_HINTS = (
-    ("calorie", ("cal_tracker", "calorie", "nutrition", "macro")),
-    ("kcal", ("cal_tracker", "calorie", "nutrition")),
-    ("nutrition", ("cal_tracker", "calorie", "nutrition")),
-    ("macro", ("cal_tracker", "calorie", "macro")),
-    ("protein", ("cal_tracker", "calorie", "macro")),
-    ("carb", ("cal_tracker", "calorie", "macro")),
-    ("fat", ("cal_tracker", "calorie", "macro")),
-    ("meal", ("cal_tracker", "calorie")),
-    ("food", ("cal_tracker", "calorie")),
-    ("workout", ("workout", "exercise", "fitness")),
-    ("exercise", ("workout", "exercise", "fitness")),
-    ("met", ("workout", "exercise", "met")),
-    ("cardio", ("workout", "exercise")),
-    ("fitness", ("workout", "exercise")),
-    ("travel", ("travel", "flight", "itinerary")),
-    ("flight", ("travel", "flight")),
-    ("credential", ("secrets", "credential", "password")),
-    ("password", ("secrets", "credential")),
-    ("secret", ("secrets", "credential")),
-    ("diary", ("romantic", "diary")),
-    ("note", ("notes", "note")),
-    ("calendar", ("assistant", "calendar", "task")),
-    ("task", ("assistant", "task")),
-)
 
 
 def _detect_prompt_lang(text: str) -> str | None:
@@ -249,7 +223,6 @@ def _pick_system_prompt(
     if not pool:
         return default_sys or None
 
-    # 1. Hard language-script affinity filter so Korean prompts never get English headers (and vice versa)
     p_lang = _detect_prompt_lang(prompt)
     if p_lang is not None:
         exact_lang = [s for s in pool if _sys_prompt_lang(s) == p_lang]
@@ -260,12 +233,10 @@ def _pick_system_prompt(
             if compatible:
                 pool = compatible
             elif all_sys:
-                # Fallback across all categories if the requested category only had a mismatched language
                 fallback_exact = [s for s in all_sys if _sys_prompt_lang(s) == p_lang]
                 if fallback_exact:
                     pool = fallback_exact
 
-    # 1b. Target-language affinity filter (e.g., prevent KO->JA probes from getting KO->FR headers)
     query_txt_pre = f"{category} {target_error} {prompt}".lower()
     tgt_lang = _detect_target_lang_from_text(query_txt_pre, p_lang)
     if tgt_lang is not None and any(_sys_target_lang(s) is not None for s in pool):
@@ -280,22 +251,26 @@ def _pick_system_prompt(
             if fb_tgt:
                 pool = fb_tgt
 
-    # 2. Keyword / domain-root / tone affinity scoring against each candidate's header line
     query_txt = f"{category} {target_error} {prompt}".lower()
     query_tokens = {t for t in _TOKEN_RE.findall(query_txt) if t not in _STOPWORDS}
-    for root, aliases in _KEYWORD_HINTS:
-        if root in query_txt:
-            query_tokens.update(aliases)
+    query_subtokens = {
+        sub for qt in query_tokens for sub in qt.split("_") if len(sub) >= 3 and sub not in _STOPWORDS
+    }
+    query_all = query_tokens | query_subtokens
 
-    if query_tokens and len(pool) > 1:
+    if query_all and len(pool) > 1:
         best_score = -1
         best_candidates: list[str] = []
         for cand in pool:
             header = next((ln.strip().lower() for ln in cand.splitlines() if ln.strip()), "")
             cand_tokens = set(_TOKEN_RE.findall(header))
-            score = len(query_tokens & cand_tokens)
-            for qt in query_tokens:
-                if qt in header and qt not in cand_tokens:
+            cand_subtokens = {sub for tok in cand_tokens for sub in tok.split("_") if len(sub) >= 3}
+            cand_all = cand_tokens | cand_subtokens
+            score = 2 * len(query_all & cand_all)
+            for qt in query_all:
+                if qt in cand_all:
+                    continue
+                if any(qt.startswith(sub) or sub.startswith(qt) for sub in cand_subtokens):
                     score += 1
             if score > best_score:
                 best_score = score
@@ -339,7 +314,6 @@ def generate_inquisitor_probes(
             eval_prompts.append(p)
     guard = LeakageGuard(eval_prompts, char_ngram_threshold=0.55, char_ngram_n=4)
 
-    # Collect prompt conventions & per-sample system prompts (plus richer teacher prompts) from train_rows
     by_cat_sys: dict[str, list[str]] = {}
     all_sys: list[str] = []
     teacher_sys_by_student_sys: dict[str, str] = {}
@@ -451,7 +425,6 @@ def generate_inquisitor_probes(
     if not candidate_samples:
         return []
 
-    # Stage A: Solve all candidate probes with teacher while teacher stays loaded in VRAM
     def _solve_teacher(item: tuple[int, TaskSample, str]) -> tuple[int, TaskSample, str, str] | None:
         idx, sample, target_err = item
         try:
@@ -460,11 +433,9 @@ def generate_inquisitor_probes(
             return None
         if not chosen:
             return None
-        # sample.answer is None so auto_json won't reject non-JSON teacher answers, while safety/format guards still run
         v_res = task.validate_deterministic(chosen, sample)
         if not v_res.ok:
             return None
-        # Reject teacher answers that fail deterministic numeric checks against reference knowledge
         num_checked, num_passed, _ = task.verify_numeric_facts(chosen, sample)
         if num_checked and not num_passed:
             return None
@@ -485,7 +456,6 @@ def generate_inquisitor_probes(
     if not survivors:
         return []
 
-    # Stage B: Verify all survivors with blind Gate-2 judge in a single model swap (avoids 2*N reloads)
     if verify_with_judge and judge_fn is not None:
         def _verify_judge(item: tuple[int, TaskSample, str, str]) -> tuple[int, TaskSample, str, str] | None:
             idx, sample, target_err, chosen = item

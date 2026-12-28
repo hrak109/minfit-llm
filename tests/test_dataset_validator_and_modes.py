@@ -103,9 +103,7 @@ def test_reference_knowledge_addon_context_distillation_and_gate2(tmp_path: Path
 
     verdict = evaluate_two_gate(task, sample, "105 kcal", judge_fn=fake_judge, use_semantic_judge=True)
     assert verdict.passed is True
-    # Zero-circularity default hides teacher Reference Answer whenever Grounded Domain Reference is present
     assert any("Grounded Domain Reference:" in pr and "Reference Answer" not in pr for pr in seen_judge_prompts)
-    # Explicit override keeps both when requested
     seen_judge_prompts.clear()
     verdict_inc = evaluate_two_gate(
         task, sample, "105 kcal", judge_fn=fake_judge, use_semantic_judge=True, include_reference_answer=True
@@ -155,7 +153,6 @@ def test_minify_json_blocks_on_load(tmp_path: Path):
 
 
 def test_record_aware_json_dict_csv_and_text_chunking(tmp_path: Path):
-    # 1. JSON array of records: never slices mid-object, multi-item meal retrieves all 4 hits
     arr_path = tmp_path / "foods.json"
     items = [
         {"kind": "food", "name_en": "Avocado Toast", "aliases": ["avocado toast"], "calories": 260},
@@ -176,7 +173,6 @@ def test_record_aware_json_dict_csv_and_text_chunking(tmp_path: Path):
     for food in ("Avocado Toast", "Eggs", "Bacon", "Orange Juice"):
         assert food in meal_hit
 
-    # 2. Dict-of-dicts (tool catalog style)
     cat_path = tmp_path / "catalog.json"
     cat_path.write_text(
         json.dumps(
@@ -191,7 +187,6 @@ def test_record_aware_json_dict_csv_and_text_chunking(tmp_path: Path):
     assert cat_rep.ok and len(cat_rep.chunks) == 2
     assert "convert_currency" in retrieve_reference_context("convert USD currency", cat_rep.chunks)
 
-    # 3. CSV rows preserve column headers on every record
     csv_path = tmp_path / "prices.csv"
     csv_path.write_text("item,price_usd\nWidget,19.99\nGadget,49.50\n", encoding="utf-8")
     csv_rep = load_domain_knowledge(csv_path)
@@ -199,7 +194,6 @@ def test_record_aware_json_dict_csv_and_text_chunking(tmp_path: Path):
     g_hit = retrieve_reference_context("How much is a Gadget?", csv_rep.chunks)
     assert "item=Gadget" in g_hit and "price_usd=49.50" in g_hit
 
-    # 4. Plain markdown prose still chunks cleanly with zero format requirements
     md_path = tmp_path / "notes.md"
     md_path.write_text("Refund Policy\n\nCustomers may request a full refund within 30 days of purchase.\n", encoding="utf-8")
     md_rep = load_domain_knowledge(md_path)

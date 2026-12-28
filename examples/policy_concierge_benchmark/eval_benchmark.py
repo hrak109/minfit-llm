@@ -1,4 +1,4 @@
-"""Self-contained same-runner baselines and cross-family blind Gate-2 judge for Build #1.
+"""Self-contained same-runner baselines and cross-family blind Gate-2 judge for the Policy Concierge benchmark.
 
 Two CLI subcommands:
   1. `baselines` — evaluates an open-book or closed-book Ollama/OpenAI model on `test_set.jsonl`
@@ -99,7 +99,6 @@ def exact_mcnemar_two_sided(b: int, c: int) -> float:
     if n <= 0:
         return 1.0
     k = min(b, c)
-    # Sum P(X <= k) for X ~ Binomial(n, 0.5)
     log_terms = [_log_binom_pmf(i, n, 0.5) for i in range(k + 1)]
     m = max(log_terms)
     p_tail = math.exp(m) * sum(math.exp(lt - m) for lt in log_terms)
@@ -225,7 +224,6 @@ def run_baselines(args: argparse.Namespace) -> None:
 
     with LLMClient(ep) as cli:
         try:
-            # Excluded warmup so cold disk-to-VRAM load does not pollute steady-state TTFT/latency
             for w_i in range(max(0, int(args.warmup))):
                 try:
                     w_row = eval_rows[w_i % len(eval_rows)]
@@ -691,7 +689,7 @@ def run_judge(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build #1 baselines & cross-family blind judge")
+    parser = argparse.ArgumentParser(description="Policy Concierge baselines & cross-family blind judge")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     pb = sub.add_parser("baselines", help="Run open-book or closed-book baseline evaluation")

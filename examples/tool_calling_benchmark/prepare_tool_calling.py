@@ -108,7 +108,6 @@ def cluster_by_jaccard(
         for j in candidates:
             lts = leader_tok_sets[j]
             len_l = len(lts)
-            # Necessary bound: |A∩B|/|A∪B| <= min(|A|,|B|)/max(|A|,|B|)
             if min(len_i, len_l) < threshold * max(len_i, len_l):
                 continue
             inter = len(ts & lts)
@@ -172,11 +171,9 @@ def split_tool_clusters(
         for cl in train_clusters:
             rng.shuffle(cl)
 
-        # Keep cl[0] as the true greedy leader (pairwise Jaccard < threshold across all eval & val)
         eval_pool[t] = [cl[0] for cl in eval_clusters]
         val_pool[t] = [cl[0] for cl in val_clusters]
 
-        # Round-robin across train clusters up to max_train_per_tool
         t_items: list[dict[str, Any]] = []
         idx = 0
         while len(t_items) < max_train_per_tool and train_clusters:
@@ -310,7 +307,6 @@ def _balanced_take_by_tool(
         k = min(per_tool, len(items))
         taken.extend(items[:k])
         leftover[t] = items[k:]
-    # Round-robin top-up if target_total wasn't met cleanly
     while len(taken) < target_total:
         progressed = False
         for t in tools:

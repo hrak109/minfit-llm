@@ -56,16 +56,14 @@ class DataConfig(BaseModel):
 class ValidationConfig(BaseModel):
     """Gate-1 deterministic rules (all toggleable) + optional Gate-2 semantic LLM judge."""
 
-    # Universal generic Gate-1 sanity checks (all on by default; disable individually if needed)
     check_repetition: bool = True
     check_special_tokens: bool = True
     check_garbled: bool = True
     check_prompt_echo: bool = True
     check_balanced_fences: bool = True
-    auto_json: bool = True  # Enforce valid JSON only on rows whose expected answer contains JSON
-    max_length_ratio: float | None = 6.0  # Guard against runaway rambling vs expected answer (None = disable)
+    auto_json: bool = True
+    max_length_ratio: float | None = 6.0
 
-    # Strict / custom YAML Gate-1 rules
     require_json: bool = False
     json_required_keys: list[str] = Field(default_factory=list)
     forbidden_patterns: list[str] = Field(default_factory=list)
@@ -73,18 +71,13 @@ class ValidationConfig(BaseModel):
     max_response_chars: int | None = None
     min_response_chars: int = 1
 
-    # Optional Gate-2 semantic LLM judge
     semantic_judge: bool = False
     semantic_rubric: str = (
         "Verify factual accuracy, instruction following, completeness, and natural tone."
     )
-    # Evaluation decoding temperature (0.0 = greedy deterministic eval to avoid jitter across loops/quants)
     eval_temperature: float = 0.0
-    # None = auto (False when reference_context is non-empty to prevent teacher-answer circularity)
     include_reference_answer_in_judge: bool | None = None
-    # Optional tolerance (%) passed to TaskSpec.verify_numeric_facts() domain plugins
     numeric_tolerance_pct: float = Field(default=20.0, ge=0.0, le=100.0)
-    # Retry malformed/non-JSON Gate-2 judge responses before failing the row
     judge_parse_retries: int = Field(default=2, ge=0, le=5)
 
 
@@ -143,9 +136,7 @@ class SizingTargets(BaseModel):
     max_loops_per_model: int = 5
     min_marginal_gain_pct: float = 1.0
     patience: int = 2
-    # Require statistically significant paired McNemar improvement (p<0.05) to replace best checkpoint
     require_significant_promotion: bool = False
-    # Skip DPO refinement loops if Loop-0 SFT is below (min_accuracy_pct - early_escalate_gap_pct)
     early_escalate_gap_pct: float = 25.0
     preflight_latency_check: bool = True
     preflight_probe_max_tokens: int = Field(default=64, ge=16, le=512)
@@ -170,9 +161,9 @@ class ExperimentConfig(BaseModel):
     name: str = "my-distillation-run"
     output_dir: str = "runs/my-distillation-run"
     system_prompt: str = "You are a helpful, concise assistant."
-    student_system_prompt: str | None = None  # Optional compact prompt for context distillation
+    student_system_prompt: str | None = None
     teacher: EndpointConfig = Field(default_factory=EndpointConfig)
-    judge: EndpointConfig | None = None  # Defaults to teacher if omitted
+    judge: EndpointConfig | None = None
     student_inference: EndpointConfig = Field(
         default_factory=lambda: EndpointConfig(
             provider="ollama",
@@ -187,7 +178,7 @@ class ExperimentConfig(BaseModel):
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     targets: SizingTargets = Field(default_factory=SizingTargets)
     router: RouterConfig = Field(default_factory=RouterConfig)
-    task_plugin: str | None = None  # Optional path to custom Python TaskSpec file (e.g. "my_task.py:MyTask")
+    task_plugin: str | None = None
     workers: int = 4
     judge_workers: int | None = None
 

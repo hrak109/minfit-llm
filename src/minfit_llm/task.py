@@ -159,7 +159,6 @@ class TaskSpec:
         if vcfg.max_response_chars is not None and len(text) > vcfg.max_response_chars:
             errors.append("exceeds_max_chars")
 
-        # Universal generic Gate-1 checks (individually toggleable in ValidationConfig)
         if vcfg.check_garbled and _GARBLED_CTRL_RE.search(text):
             errors.append("garbled_or_control_chars")
         if vcfg.check_special_tokens and _LEAKED_SPECIAL_TOKEN_RE.search(text):

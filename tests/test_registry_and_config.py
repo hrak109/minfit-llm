@@ -79,7 +79,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     ds = tmp_path / "train.jsonl"
     ds.write_text('{"messages":[]}\n' * 1600, encoding="utf-8")
 
-    # 1. Tiny workload (small teacher, 1B student, Gate-1 only)
     cfg_small = ExperimentConfig(
         teacher=EndpointConfig(provider="ollama", model="qwen2.5:7b"),
         students=["llama3.2-1b"],
@@ -93,7 +92,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     assert est_small.est_minutes < 90
     assert est_small.total_rows == 1600
 
-    # Manifest folder row count is auto-detected
     ag_dir = tmp_path / "ag_folder"
     ag_dir.mkdir()
     (ag_dir / "dataset.jsonl").write_text('{"messages":[]}\n' * 900, encoding="utf-8")
@@ -105,7 +103,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     )
     assert estimate_slurm_resources(cfg_ag).total_rows == 900
 
-    # 2. Medium workload (31B teacher + Gate-2 judge + 4.5B student, 1600 rows)
     cfg_med = ExperimentConfig(
         teacher=EndpointConfig(provider="ollama", model="gemma4:31b"),
         students=["llama3.2-1b", "gemma4-e2b", "gemma4-e4b"],
@@ -120,7 +117,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     assert est_med.cpus_rec == 8
     assert est_med.est_minutes > est_small.est_minutes
 
-    # Stale low RAM/time get bumped up; higher user RAM/time are preserved
     mem_bumped, mem_note = pick_safe_default_mem("32G", est_med)
     assert mem_note is not None and int(mem_bumped.rstrip("G")) >= est_med.min_ram_gb
     mem_kept, mem_kept_note = pick_safe_default_mem("128G", est_med)
@@ -129,7 +125,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     time_bumped, time_note = pick_safe_default_time("01:00:00", est_med)
     assert time_note is not None and time_bumped == est_med.rec_time_str
 
-    # 3. 70B teacher + 16-bit LoRA scales RAM & CPUs up; multi-GPU reduces min_vram_gb per GPU
     cfg_big = ExperimentConfig(
         teacher=EndpointConfig(provider="ollama", model="llama3.3:70b"),
         students=["gemma4-e4b"],
@@ -144,7 +139,6 @@ def test_estimate_slurm_resources_adapts_to_workload(tmp_path: Path):
     assert est_1g.cpus_rec == 12
     assert est_2g.min_vram_gb < est_1g.min_vram_gb
 
-    # 4. API teacher uses zero local Ollama mmap/VRAM
     cfg_api = ExperimentConfig(
         teacher=EndpointConfig(provider="openai_compat", model="gpt-4o"),
         students=["llama3.2-1b"],

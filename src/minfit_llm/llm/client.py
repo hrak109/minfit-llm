@@ -174,7 +174,6 @@ class LLMClient:
                         payload["think"] = False
                     resp = self._client.post(f"{self._ollama_root()}/api/chat", json=payload)
                     if resp.status_code == 400 and "think" in payload and "think" in resp.text.lower():
-                        # Some models (e.g. Qwen 4) accept string effort levels ("off") rather than boolean False
                         payload["think"] = "off"
                         resp = self._client.post(f"{self._ollama_root()}/api/chat", json=payload)
                         if resp.status_code == 400 and "think" in resp.text.lower():

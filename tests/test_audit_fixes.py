@@ -121,13 +121,11 @@ def test_evaluate_two_gate_auto_hides_reference_answer_when_ref_context_present(
         seen_prompts.append(msgs[1]["content"])
         return '{"pass": true, "factual_ok": true, "instruction_ok": true, "reason": "ok"}'
 
-    # Reference context present -> Reference Answer hidden automatically
     s_ref = TaskSample(prompt="oatmeal", answer="190 kcal teacher phrasing", category="food")
     evaluate_two_gate(task, s_ref, "190 kcal", judge_fn=_judge, use_semantic_judge=True)
     assert "Grounded Domain Reference:\nOatmeal = 190 kcal" in seen_prompts[-1]
     assert "Reference Answer" not in seen_prompts[-1]
 
-    # No reference context -> Reference Answer included
     s_noref = TaskSample(prompt="hello", answer="Hi there!", category="chat")
     evaluate_two_gate(task, s_noref, "Hello!", judge_fn=_judge, use_semantic_judge=True)
     assert "Reference Answer" in seen_prompts[-1]
@@ -162,7 +160,6 @@ def test_router_grouped_split_cloud_quality_and_default_max_length():
     va_n = {normalize_text(prompts[i]) for i in va_idx}
     assert tr_n.isdisjoint(va_n)
 
-    # Non-oracle cloud caps E2E quality realistically
     probs = np.array([0.2, 0.4, 0.8, 0.9])
     labels = np.array([0, 0, 1, 1])
     tau, offload, e2e = sweep_routing_threshold(probs, labels, target_e2e_quality_pct=90.0, cloud_quality_pct=85.0)
@@ -291,7 +288,6 @@ def test_three_way_locked_test_and_extra_dpo_leakage_audit(tmp_path: Path):
     assert "3-Way Locked Test" in render_research_report_md(summary)
     assert "Final Locked Test Evaluation" in render_research_report_md(summary)
 
-    # Verify extra_dpo filtering removes timestamped locked-test overlap
     stats = engine._mine_dpo_pairs(
         "fake-tag",
         [json.loads(ln) for ln in (tmp_path / "run" / "data" / "sft_train.jsonl").read_text().splitlines()],
@@ -320,7 +316,6 @@ def test_binary_search_moves_smaller_when_hardware_infeasible(tmp_path: Path):
             max_loops_per_model=1,
         ),
     )
-    # Middle model (llama3.2-1b) fails latency preflight -> must step SMALLER to qwen2.5-0.5b, NOT qwen2.5-1.5b
     backend = _ThreeWayFakeBackend(slow_keys={"llama3.2-1b"})
     engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "OK", progress_cb=lambda _: None)
     summary = engine.run()
@@ -343,7 +338,6 @@ def test_resume_dpo_recovers_inquisitor_pair_count(tmp_path: Path):
         validation=ValidationConfig(required_patterns=["^OK$"], semantic_judge=False),
         targets=SizingTargets(min_accuracy_pct=95.0, max_p95_latency_ms=5000.0, max_loops_per_model=2),
     )
-    # Seed dataset + Loop 0 + pre-saved Loop 1 DPO adapter and dpo_pairs.jsonl
     bundle = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=run_dir)
     l0_sft = run_dir / "models" / "llama3.2-1b" / "loop_0" / "sft" / "final"
     l1_dpo = run_dir / "models" / "llama3.2-1b" / "loop_1" / "dpo" / "final"
@@ -404,7 +398,6 @@ def test_tool_calling_rejects_off_catalog_inquisitor_tools_and_dedups_punctuatio
     cfg = ExperimentConfig(name="tc-audit", data=DataConfig(reference_knowledge_path=str(cat_path)))
     task = t_mod.ToolCallingTask(cfg)
 
-    # sample.answer=None simulates Inquisitor target validation
     s_inq = TaskSample(prompt="Check weather", answer=None, category="get_weather")
     bad_tool = task.validate_deterministic('{"name":"invented_weather_api","arguments":{"city":"LA"}}', s_inq)
     assert bad_tool.ok is False and any("unknown_tool_outside_catalog" in e for e in bad_tool.errors)
@@ -415,7 +408,6 @@ def test_tool_calling_rejects_off_catalog_inquisitor_tools_and_dedups_punctuatio
     good = task.validate_deterministic('{"name":"get_weather","arguments":{"city":"LA"}}', s_inq)
     assert good.ok is True
 
-    # Punctuation-only duplicates must collapse during prepare_tool_calling dedup
     import sys
 
     if str(tc_dir) not in sys.path:
@@ -507,7 +499,6 @@ def test_locked_test_posthoc_loop0_eval_and_delta(tmp_path: Path):
     va_p.write_text(_row("validation item gamma") + "\n", encoding="utf-8")
     te_p.write_text(_row("locked test item omega") + "\n" + _row("locked test item sigma") + "\n", encoding="utf-8")
 
-    # Loop 0 returns BAD (0%), Loop 1 returns OK (100%)
     backend = _ThreeWayFakeBackend(scores={"-l0": ("BAD", 100.0), "-l1": ("OK", 100.0)})
     cfg = ExperimentConfig(
         name="locked-posthoc",
@@ -563,7 +554,6 @@ def test_dataset_builder_cache_hit_preserves_val_path(tmp_path: Path):
     b1 = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=run_dir)
     assert b1.has_locked_test is True and b1.val_path is not None and b1.val_path.exists()
 
-    # Second call simulates --resume cache hit
     b2 = build_or_load_dataset(cfg, TaskSpec(cfg), work_dir=run_dir)
     assert b2.has_locked_test is True
     assert b2.val_path == b1.val_path and b2.val_path is not None and b2.val_path.exists()
@@ -642,7 +632,6 @@ def test_resume_completed_model_calls_ensure_tag_before_locked_test(tmp_path: Pa
     first_gen_calls = backend.gen_calls
     assert first_gen_calls == 1
 
-    # Second resume reuses completed locked-test output without re-running eval
     s2 = engine.run(resume=True)
     assert s2["locked_test_record"]["pass_rate_pct"] == 100.0
     assert backend.gen_calls == first_gen_calls
@@ -755,7 +744,6 @@ def test_strict_tie_break_keeps_loop0_when_dpo_ties(tmp_path: Path):
 
     class _FlatBackend(_ThreeWayFakeBackend):
         def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
-            # Both Loop 0 and Loop 1 score identically (50% = 1/2), so Loop 1 must NOT overwrite Loop 0
             last_u = messages[-1]["content"]
             return ("OK" if "item 0" in last_u else "NO"), 50.0
 
@@ -782,13 +770,11 @@ def test_strict_tie_break_keeps_loop0_when_dpo_ties(tmp_path: Path):
 def test_imatrix_calibration_text_and_quantization(tmp_path: Path, monkeypatch):
     from minfit_llm.train import qlora as qlora_mod
 
-    # Defaults on TrainingConfig
     tcfg = TrainingConfig()
     assert tcfg.imatrix_enabled is False
     assert tcfg.imatrix_chunks == 48
     assert tcfg.imatrix_ctx == 512
 
-    # Build calibration text from JSONL and TXT
     jl = tmp_path / "train.jsonl"
     jl.write_text(
         "\n".join([
@@ -802,21 +788,18 @@ def test_imatrix_calibration_text_and_quantization(tmp_path: Path, monkeypatch):
     txt = out_txt.read_text(encoding="utf-8")
     assert "Ate apple" in txt and "95 kcal" in txt and "Ran 30m" in txt
 
-    # Missing binaries cleanly fall back with warning
     monkeypatch.setattr(qlora_mod, "find_llama_binary", lambda _name: None)
     exp_miss, warn_miss = qlora_mod.apply_imatrix_quantization(
         tmp_path / "model-f16.gguf", tmp_path / "out", ["q4_k_m"], out_txt
     )
     assert exp_miss == {} and "imatrix_binaries_not_found_fallback_standard" in warn_miss
 
-    # Mocked llama-quantize / llama-imatrix invocations wire --imatrix cleanly
     f16 = tmp_path / "model-f16.gguf"
     f16.write_bytes(b"GGUF")
     calls: list[list[str]] = []
 
     def _fake_run(cmd, check=False):
         calls.append(list(cmd))
-        # Create expected output file for each step
         if cmd[0] == "mock-q" and len(cmd) == 4:
             Path(cmd[2]).write_bytes(b"Q8")
         elif cmd[0] == "mock-i" and "-o" in cmd:
@@ -852,7 +835,6 @@ def test_imatrix_calibration_text_and_quantization(tmp_path: Path, monkeypatch):
 def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     from minfit_llm.train.qlora import attach_frozen_sft_ref_adapter, compute_effective_dpo_schedule
 
-    # 1. Frozen sft_ref adapter path
     class _CfgWithRefAdapter:
         def __init__(self, ref_adapter_name=None, model_adapter_name=None):
             pass
@@ -882,7 +864,6 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     assert kw["ref_adapter_name"] == "ref" and kw["model_adapter_name"] == "default"
     assert m.active == "default" and m._p.requires_grad is False
 
-    # 1b. TRL 1.20.0+ path (DPOTrainer.__init__ auto-clones active "default" adapter -> "ref")
     class _CfgTRL1:
         def __init__(self, beta=0.1):
             pass
@@ -896,10 +877,9 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
         m_trl1, tmp_path / "sft", {}, _CfgTRL1, trainer_cls=_TrainerTRL1
     )
     assert mode_trl1 == "trl_native_ref_pending"
-    assert m_trl1.loaded == []  # Must NOT pre-load "ref" and collide with DPOTrainer.__init__
+    assert m_trl1.loaded == []
     assert "ref_adapter_name" not in kw_trl1
 
-    # 2. Config without ref_adapter_name honestly warns (precompute_ref_log_probs still uses disable_adapter() on PEFT)
     class _CfgPrecompute:
         def __init__(self, precompute_ref_log_probs=False):
             pass
@@ -907,7 +887,6 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     kw2, mode2 = attach_frozen_sft_ref_adapter(object(), tmp_path / "sft", {}, _CfgPrecompute)
     assert mode2 == "peft_base_fallback_warning" and "precompute_ref_log_probs" not in kw2
 
-    # 3. Warning fallback when neither supported
     class _CfgBare:
         def __init__(self, beta=0.1):
             pass
@@ -915,7 +894,6 @@ def test_attach_frozen_sft_ref_adapter_and_dpo_max_epochs(tmp_path: Path):
     _kw3, mode3 = attach_frozen_sft_ref_adapter(object(), tmp_path / "sft", {}, _CfgBare)
     assert mode3 == "peft_base_fallback_warning"
 
-    # 4. Epoch cap respected by compute_effective_dpo_schedule
     cfg = TrainingConfig(dpo_epochs=1, dpo_max_epochs=2, dpo_batch_size=2, dpo_grad_accum=4, dpo_min_steps=50)
     ep, ga = compute_effective_dpo_schedule(10, cfg)
     assert ep <= 2 and ga == 1
@@ -1060,15 +1038,13 @@ def test_llm_client_captures_ttft_and_memory_gb(monkeypatch):
 
 
 def test_leakage_guard_char_ngrams_and_embeddings():
-    # Minor morphological / spacing paraphrase caught by char 3-gram Jaccard
     g = LeakageGuard(["아침에 오트밀이랑 딸기 먹었어 칼로리 알려줘"], char_ngram_threshold=0.75, char_ngram_n=3)
     hit, kind = g.is_overlap("아침에 오트밀이랑 딸기 먹었어요 칼로리 알려줘")
     assert hit is True and kind == "fuzzy"
 
-    # Semantic embedding cosine check catches zero-lexical-overlap paraphrase
     vecs = {
         "best restaurant nearby": [1.0, 0.0],
-        "good place to eat close by": [0.96, 0.28],  # cos = 0.96 >= 0.88
+        "good place to eat close by": [0.96, 0.28],
         "quarterly tax filing deadline": [0.0, 1.0],
     }
     g_emb = LeakageGuard(
@@ -1099,8 +1075,8 @@ def test_promotion_gate_rejects_subthreshold_dpo_gain(tmp_path: Path):
             q = messages[-1]["content"]
             idx = int(q.split()[-1]) if q.startswith("eval query ") else -1
             if served_tag.endswith("-l0"):
-                return ("OK" if idx < 10 else "NO"), 50.0  # 50% (10/20)
-            return ("OK" if idx < 11 else "NO"), 50.0      # 55% (11/20, +5% but p=1.0 -> not sig!)
+                return ("OK" if idx < 10 else "NO"), 50.0
+            return ("OK" if idx < 11 else "NO"), 50.0
 
     cfg = ExperimentConfig(
         name="sig-gate",
@@ -1120,7 +1096,6 @@ def test_promotion_gate_rejects_subthreshold_dpo_gain(tmp_path: Path):
     )
     eng = AdaptiveSizingEngine(cfg, backend=_SmallGainBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None)
     summary = eng.run()
-    # +5% (11/20 vs 10/20, McNemar p=1.0) is NOT significant, so Loop 0 must remain best_record!
     assert summary["best_record"]["loop"] == 0
     assert summary["best_record"]["pass_rate_pct"] == 50.0
 
@@ -1130,7 +1105,6 @@ def test_imatrix_stratification_process_output_retry_and_subprocess_timeout(tmp_
 
     from minfit_llm.train import qlora as qlora_mod
 
-    # 1. Stratified calibration text picks across ALL categories even when cat_a dominates file head
     jl = tmp_path / "im.jsonl"
     rows = (
         [{"prompt": f"a_{i}", "answer": "ans", "category": "cat_a"} for i in range(20)]
@@ -1142,7 +1116,6 @@ def test_imatrix_stratification_process_output_retry_and_subprocess_timeout(tmp_
     txt = out_txt.read_text(encoding="utf-8")
     assert "a_" in txt and "b_" in txt
 
-    # 2. --process-output unsupported -> auto-retries once without --process-output
     f16 = tmp_path / "m-f16.gguf"
     f16.write_bytes(b"GGUF")
     calls: list[list[str]] = []
@@ -1171,7 +1144,6 @@ def test_imatrix_stratification_process_output_retry_and_subprocess_timeout(tmp_
     assert "q4_k_m" in exp and "imatrix_process_output_unsupported_retried" in warns
     assert sum(1 for c in calls if c[0] == "mi") == 2
 
-    # 3. run_in_subprocess enforces timeout and kills child process group
     class _SlowProc:
         pid = 99999
 
@@ -1198,7 +1170,6 @@ def test_dynamic_active_adapter_resume_promotion_and_report_telemetry(tmp_path: 
     from minfit_llm.reporting.report import render_leaderboard_md
     from minfit_llm.train.qlora import attach_frozen_sft_ref_adapter
 
-    # 1. Dynamic active_adapter preserved when loading frozen sft_ref
     class _Cfg:
         def __init__(self, ref_adapter_name=None, model_adapter_name=None):
             pass
@@ -1220,7 +1191,6 @@ def test_dynamic_active_adapter_resume_promotion_and_report_telemetry(tmp_path: 
     assert mode == "frozen_sft_adapter"
     assert kw["model_adapter_name"] == "custom_sft" and m.selected == "custom_sft"
 
-    # 2. _select_best_prior_train keeps Loop 0 on sub-threshold Loop 1 gain
     def _rec(loop: int, pct: float, sig: int = 0) -> LoopRecord:
         return LoopRecord(
             model_key="m", params_b=1.0, quant="q4_k_m", loop=loop,
@@ -1238,7 +1208,6 @@ def test_dynamic_active_adapter_resume_promotion_and_report_telemetry(tmp_path: 
     best_sig = _select_best_prior_train([r0, _rec(1, 85.0, sig=0)], SizingTargets(min_marginal_gain_pct=1.0, require_significant_promotion=True))
     assert best_sig.loop == 0
 
-    # 3. Leaderboard surfaces P95 TTFT, Peak VRAM, and GiB when populated
     md = render_leaderboard_md({
         "name": "tel-test",
         "teacher": "t",
@@ -1267,8 +1236,8 @@ def test_rejected_dpo_loop_does_not_overwrite_eval_outputs(tmp_path: Path):
             q = messages[-1]["content"]
             idx = int(q.split()[-1]) if q.startswith("ev item ") else -1
             if served_tag.endswith("-l0"):
-                return ("OK" if idx < 10 else "NO"), 50.0  # 50% (10/20)
-            return ("OK" if idx < 11 else "NO"), 50.0      # 55% (not significant!)
+                return ("OK" if idx < 10 else "NO"), 50.0
+            return ("OK" if idx < 11 else "NO"), 50.0
 
     cfg = ExperimentConfig(
         name="no-overwrite",
@@ -1309,13 +1278,12 @@ def test_resume_reloads_best_outcomes_for_mcnemar_and_promotion(tmp_path: Path):
         def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
             q = messages[-1]["content"]
             if q.startswith("tr prompt "):
-                return "NO", 50.0  # Real on-policy failure so Loop 1 mines DPO pairs cleanly
+                return "NO", 50.0
             idx = int(q.split()[-1]) if q.startswith("ev prompt ") else -1
             if served_tag.endswith("-l0"):
                 return ("OK" if idx < 10 else "NO"), 50.0
-            return ("OK" if idx < 11 else "NO"), 50.0  # +5%, McNemar p=1.0 (not sig!)
+            return ("OK" if idx < 11 else "NO"), 50.0
 
-    # Run Loop 0 only first
     cfg0 = ExperimentConfig(
         name="res-mc",
         output_dir=str(run_dir),
@@ -1334,13 +1302,11 @@ def test_resume_reloads_best_outcomes_for_mcnemar_and_promotion(tmp_path: Path):
     )
     AdaptiveSizingEngine(cfg0, backend=_ResumeBackend(), teacher_fn=lambda _: "OK", progress_cb=lambda _: None).run()
 
-    # Simulate resume with max_loops_per_model=2 and clear terminal status on loop 0
     s_path = run_dir / "run_summary.json"
     saved = json.loads(s_path.read_text(encoding="utf-8"))
     saved["history"][0]["decision"] = "continue"
     s_path.write_text(json.dumps(saved), encoding="utf-8")
 
-    # Create dummy adapter marker so resume treats loop 0 adapter as present
     l0_final = run_dir / "models" / "llama3.2-1b" / "loop_0" / "sft" / "final"
     l0_final.mkdir(parents=True, exist_ok=True)
     (l0_final / "adapter_config.json").write_text("{}", encoding="utf-8")
@@ -1351,7 +1317,6 @@ def test_resume_reloads_best_outcomes_for_mcnemar_and_promotion(tmp_path: Path):
     assert len(s1["history"]) == 2
     assert s1["history"][1]["mcnemar"] is not None
     assert s1["history"][1]["mcnemar"]["improved"] == 1
-    # Because require_significant_promotion=True and p=1.0, resumed Loop 1 must NOT replace Loop 0!
     assert s1["best_record"]["loop"] == 0
 
 
@@ -1606,7 +1571,6 @@ def test_v26_inquisitor_syncs_probe_date_prefix_to_system_today():
     synced = _sync_probe_date_prefix("[2027-08-14 09:30:00] Schedule dentist tomorrow at 3pm", sys_p)
     assert synced == "[2025-11-03 09:30:00] Schedule dentist tomorrow at 3pm"
 
-    # Unchanged when prompt has no leading timestamp or system prompt has no Today:
     assert _sync_probe_date_prefix("Schedule dentist tomorrow at 3pm", sys_p) == "Schedule dentist tomorrow at 3pm"
     assert _sync_probe_date_prefix("[2027-08-14 09:30:00] Hello", "Role: casual | Lang: English") == "[2027-08-14 09:30:00] Hello"
 

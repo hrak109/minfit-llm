@@ -65,10 +65,6 @@ class _DemoReceiptBackend:
             '```json\n{"merchant": "Corner Bakery", "total": 12.5, "currency": "USD", "date": "2026-08-01"}\n```',
         )
 
-        # Simulate realistic progression:
-        #   - 0.5B Loop 0 -> 0% on eval (negative total & bad ISO date -> early_escalate_too_far)
-        #   - 1.5B Loop 0 -> 50% on eval (bad ISO date on alternate rows -> triggers DPO + Inquisitor)
-        #   - 1.5B Loop 1 -> 100% on eval (SLA_MET!)
         if "qwen2.5-0.5b" in served_tag:
             return (
                 '```json\n{"merchant": "Unknown", "total": -5.0, "currency": "USD", "date": "03/14/2026"}\n```',
@@ -116,7 +112,7 @@ def main() -> None:
     cfg.workers = 1
     cfg.training.inquisitor_enabled = True
     cfg.training.inquisitor_probes_per_loop = 2
-    cfg.targets.early_escalate_gap_pct = 45.0  # 0.5B (0%) early-escalates; 1.5B (50%) refines via DPO+Inquisitor
+    cfg.targets.early_escalate_gap_pct = 45.0
 
     gold_lookup = _load_gold_lookup()
     backend = _DemoReceiptBackend(gold_lookup)

@@ -1,4 +1,4 @@
-"""Enterprise SKU & SLA/Policy reference knowledge database for Build #1 (Apache-2.0).
+"""Enterprise SKU & SLA/Policy reference knowledge database (Apache-2.0).
 
 Fictional vendor `NovaStack` providing 18 cloud/SaaS/hardware SKUs and 12 enterprise
 support, return, RMA, SLA-credit, and compliance policies for reproducible closed-book
@@ -112,7 +112,8 @@ def compute_quote_option(sku: SkuSpec, seats: int, billing: str) -> dict[str, An
         unit = round(sku.monthly_price_usd * (1.0 - vol_disc / 100.0), 2)
         total = round(unit * seats, 2)
         eff_disc = round(vol_disc, 1)
-        label = f"One-time ({seats} units)"
+        u_lbl = "unit" if seats == 1 else "units"
+        label = f"One-time ({seats} {u_lbl})"
     else:
         ann_disc = sku.annual_discount_pct if bill_lower == "annual" else 0.0
         eff_factor = (1.0 - ann_disc / 100.0) * (1.0 - vol_disc / 100.0)
@@ -120,7 +121,8 @@ def compute_quote_option(sku: SkuSpec, seats: int, billing: str) -> dict[str, An
         unit = round(sku.monthly_price_usd * eff_factor, 2)
         months = 12 if bill_lower == "annual" else 1
         total = round(unit * seats * months, 2)
-        label = f"{'Annual' if bill_lower == 'annual' else 'Monthly'} ({seats} seats)"
+        s_lbl = "seat" if seats == 1 else "seats"
+        label = f"{'Annual' if bill_lower == 'annual' else 'Monthly'} ({seats} {s_lbl})"
     return {
         "label": label,
         "unit_price_usd": unit,
@@ -164,7 +166,6 @@ def match_policies(text: str) -> list[PolicySpec]:
         if pol.code.lower() in low or any(_alias_in_text(a, low) for a in pol.aliases):
             _add(pol)
 
-    # Contextual fallbacks so natural phrasings never miss their policy
     sku_hits = match_skus(text)
     has_hw_sku = any(s.is_hardware for s in sku_hits) or any(k in low for k in ("hardware", "edgebox", "appliance"))
     has_saas_sku = any(not s.is_hardware for s in sku_hits) or any(
@@ -236,7 +237,9 @@ def lookup_policy_references(prompt: str, role: str | None = None) -> str:
         for p in hits[:5]:
             lines.append(f"- [{p.code}] {p.title}: {p.summary}")
     low = (prompt or "").lower()
-    if any(kw in low for kw in ("soc", "iso", "hipaa", "gdpr", "fedramp", "compliance", "audit", "baa", "residency")):
+    if (role or "").strip().lower() == "compliance_advisor" or any(
+        kw in low for kw in ("soc", "iso", "hipaa", "gdpr", "fedramp", "compliance", "audit", "baa", "residency")
+    ):
         lines.append("VERIFIED COMPLIANCE FACTS:")
         lines.extend(f"- {fact}" for fact in COMPLIANCE_FACTS)
     return "\n".join(lines)

@@ -40,7 +40,6 @@ class _MockBackend:
         return tag, spec.est_q4_size_gb
 
     def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
-        # Extract model key and loop from tag "<name>-<model_key>-l<loop>"
         base, loop_part = served_tag.rsplit("-l", 1)
         loop_idx = int(loop_part)
         model_key = next(k for k in self.latency_by_model if base.endswith(k))
@@ -48,7 +47,6 @@ class _MockBackend:
 
         idx = self.eval_call_counts.get(served_tag, 0)
         self.eval_call_counts[served_tag] = idx + 1
-        # Deterministic pass/fail matching target_acc over 10 eval prompts
         passes = (idx % 10) < int(round(target_acc * 10))
         reply = '```json\n{"ok": true}\n```' if passes else "invalid non-json output"
         return reply, self.latency_by_model[model_key]
@@ -84,12 +82,12 @@ def test_ascending_sizing_early_escalates_and_finds_smallest_winner(tmp_path: Pa
     )
     backend = _MockBackend(
         acc_schedule={
-            ("qwen2.5-0.5b", 0): 0.4,  # 40% -> early_escalate_too_far!
-            ("qwen2.5-1.5b", 0): 0.7,  # 70% -> continue
-            ("qwen2.5-1.5b", 1): 0.7,  # +0% -> marginal_continue
-            ("qwen2.5-1.5b", 2): 0.7,  # +0% -> marginal_stop!
-            ("llama3.2-3b", 0): 0.8,   # 80% -> continue
-            ("llama3.2-3b", 1): 1.0,   # 100% -> SLA_MET!
+            ("qwen2.5-0.5b", 0): 0.4,
+            ("qwen2.5-1.5b", 0): 0.7,
+            ("qwen2.5-1.5b", 1): 0.7,
+            ("qwen2.5-1.5b", 2): 0.7,
+            ("llama3.2-3b", 0): 0.8,
+            ("llama3.2-3b", 1): 1.0,
         },
         latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 400.0, "llama3.2-3b": 800.0, "qwen2.5-7b": 1500.0},
     )
@@ -99,12 +97,11 @@ def test_ascending_sizing_early_escalates_and_finds_smallest_winner(tmp_path: Pa
     assert summary["winner_model"] == "llama3.2-3b"
     assert summary["winner_loop"] == 1
     assert any(h["model_key"] == "qwen2.5-0.5b" and h["decision"] == "early_escalate_too_far" for h in summary["history"])
-    assert not any(h["model_key"] == "qwen2.5-7b" for h in summary["history"])  # Never wasted GPU on 7B!
+    assert not any(h["model_key"] == "qwen2.5-7b" for h in summary["history"])
     assert (tmp_path / "run_asc" / "REPORT.md").exists()
     assert (tmp_path / "run_asc" / "LEADERBOARD.md").exists()
     assert (tmp_path / "run_asc" / "eval_outputs.jsonl").exists()
 
-    # Verify --resume skips completed models cleanly without re-evaluating
     prev_len = len(summary["history"])
     resumed = engine.run(resume=True)
     assert resumed["winner_model"] == "llama3.2-3b"
@@ -131,7 +128,7 @@ def test_binary_search_finds_smallest_passing_student(tmp_path: Path):
     backend = _MockBackend(
         acc_schedule={
             ("qwen2.5-0.5b", 0): 0.5,
-            ("qwen2.5-1.5b", 0): 0.9,  # Smallest passing!
+            ("qwen2.5-1.5b", 0): 0.9,
             ("llama3.2-3b", 0): 1.0,
             ("qwen2.5-7b", 0): 1.0,
         },
@@ -149,7 +146,6 @@ def test_stats_and_router_calibration():
     mc = mcnemar_test([False] * 10 + [True] * 10, [True] * 20)
     assert mc["improved"] == 10 and mc["regressed"] == 0 and mc["significant_05"] == 1
 
-    # Overconfident logits (high magnitude with ~25% label noise) calibrated by temperature scaling
     rng = np.random.default_rng(7)
     labels = rng.integers(0, 2, size=300).astype(np.float64)
     logits = (labels * 2.0 - 1.0) * 4.0 + rng.normal(0, 6.0, size=300)
@@ -198,9 +194,6 @@ def test_cli_doctor_inspect_and_slurm_gen(tmp_path: Path):
 def test_final_turn_only_loss_masking_excludes_poisoned_prior_turns():
     from minfit_llm.train.qlora import mask_to_final_response_only
 
-    # Simulate a 2-turn conversation with response header [99, 100]:
-    # Turn 1 (poisoned assistant): [1, 2, 99, 100, 10, 11]
-    # Turn 2 (clean final assistant): [3, 4, 99, 100, 20, 21]
     input_ids = [1, 2, 99, 100, 10, 11, 3, 4, 99, 100, 20, 21]
     labels = [-100, -100, -100, -100, 10, 11, -100, -100, -100, -100, 20, 21]
     masked = mask_to_final_response_only(input_ids, labels, response_token_ids=[99, 100])
@@ -265,7 +258,6 @@ def test_inquisitor_probe_generation_filters_leakage_and_invalid_outputs():
     assert "#99" in probes[0].prompt
     assert all("record #0" not in p.prompt for p in probes)
 
-    # Graceful empty return on unparseable teacher output
     assert (
         generate_inquisitor_probes(
             task=task,
@@ -310,9 +302,9 @@ def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
     backend = _MockBackend(
         acc_schedule={
             ("qwen2.5-0.5b", 0): 0.8,
-            ("qwen2.5-0.5b", 1): 0.9,  # < 95.0 -> max_loops_reached (also exercises winner=None report)
+            ("qwen2.5-0.5b", 1): 0.9,
             ("qwen2.5-1.5b", 0): 0.8,
-            ("qwen2.5-1.5b", 1): 0.7,  # worse than Loop 0 -> must not overwrite best eval_outputs.jsonl
+            ("qwen2.5-1.5b", 1): 0.7,
         },
         latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 400.0},
     )
@@ -348,7 +340,6 @@ def test_orchestrator_inquisitor_loop_tracking_and_reports(tmp_path: Path):
     assert (run_dir / "models" / "qwen2.5-0.5b" / "loop_1" / "eval_outputs.jsonl").exists()
     assert (run_dir / "models" / "qwen2.5-1.5b" / "loop_1" / "eval_outputs.jsonl").exists()
 
-    # Best checkpoint across models (qwen2.5-0.5b Loop 1 @ 90%) must remain in root eval_outputs.jsonl
     root_rows = [json.loads(ln) for ln in (run_dir / "eval_outputs.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert root_rows and all(r["model_key"] == "qwen2.5-0.5b" and r["loop"] == 1 for r in root_rows)
 
@@ -384,9 +375,9 @@ def test_final_candidate_runs_dpo_instead_of_early_escalate(tmp_path: Path):
     )
     backend = _MockBackend(
         acc_schedule={
-            ("qwen2.5-0.5b", 0): 0.4,  # 40% (< 65%) -> HAS larger model -> early_escalate_too_far
-            ("qwen2.5-1.5b", 0): 0.4,  # 40% (< 65%) -> FINAL model -> must NOT early escalate, runs DPO Loop 1!
-            ("qwen2.5-1.5b", 1): 0.9,  # 90% -> SLA_MET via DPO!
+            ("qwen2.5-0.5b", 0): 0.4,
+            ("qwen2.5-1.5b", 0): 0.4,
+            ("qwen2.5-1.5b", 1): 0.9,
         },
         latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 300.0},
     )
@@ -403,7 +394,6 @@ def test_inquisitor_truncation_recovery_and_teacher_system_prompt_preservation()
     from minfit_llm.engine.inquisitor import _parse_probe_specs, generate_inquisitor_probes
     from minfit_llm.task import TaskSpec
 
-    # 1. Truncated JSON array still recovers all completed probe objects before cutoff
     truncated = (
         '[{"prompt": "Edge case #1", "category": "cal", "target_error": "json"}, '
         '{"prompt": "Edge case #2", "category": "cal", "target_error": "tone"}, '
@@ -413,7 +403,6 @@ def test_inquisitor_truncation_recovery_and_teacher_system_prompt_preservation()
     assert len(recovered) == 2
     assert recovered[1]["prompt"] == "Edge case #2"
 
-    # 2. Inquisitor uses teacher_system_prompt from train meta for teacher_fn while keeping compact prompt for student
     cfg = ExperimentConfig(name="inq-ctx-distill")
     task = TaskSpec(cfg)
     train_rows = [
@@ -462,14 +451,13 @@ def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: P
     from minfit_llm.config import EndpointConfig, TrainingConfig
     from minfit_llm.llm.client import LLMClient
 
-    # 1. Exact Ollama eval_count / eval_duration telemetry in LLMClient.chat
     client = LLMClient(EndpointConfig(provider="ollama", model="gemma4:e2b"))
     mock_post_resp = MagicMock(status_code=200)
     mock_post_resp.json.return_value = {
         "message": {"content": "hello world"},
         "prompt_eval_count": 10,
         "eval_count": 50,
-        "eval_duration": 500_000_000,  # 0.5s -> 100.0 tok/s
+        "eval_duration": 500_000_000,
     }
     mock_post_resp.raise_for_status = MagicMock()
     client._client.post = MagicMock(return_value=mock_post_resp)
@@ -477,7 +465,6 @@ def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: P
     assert res.tokens_per_sec == 100.0
     client.close()
 
-    # 2. Warmup called before eval, exact tok/s & expected saved, and losing/superseded tags pruned
     class _DetailedMockBackend(_MockBackend):
         def __init__(self, acc_schedule, latency_by_model):
             super().__init__(acc_schedule, latency_by_model)
@@ -515,8 +502,8 @@ def test_warmup_exact_tps_expected_output_and_superseded_tag_pruning(tmp_path: P
     backend = _DetailedMockBackend(
         acc_schedule={
             ("qwen2.5-0.5b", 0): 0.7,
-            ("qwen2.5-0.5b", 1): 0.8,  # beats l0 -> prunes l0, loses to 1.5b -> pruned later
-            ("qwen2.5-1.5b", 0): 1.0,  # winner!
+            ("qwen2.5-0.5b", 1): 0.8,
+            ("qwen2.5-1.5b", 0): 1.0,
         },
         latency_by_model={"qwen2.5-0.5b": 200.0, "qwen2.5-1.5b": 300.0},
     )
@@ -545,7 +532,6 @@ def test_gate2_gt_alignment_prompt_and_stale_resume_sha256_invalidation(tmp_path
     data_path = _make_sample_dataset(tmp_path, n=20)
     run_dir = tmp_path / "run_sha"
     run_dir.mkdir(parents=True, exist_ok=True)
-    # Seed a stale run_summary.json claiming qwen2.5-0.5b already completed under an OLD dataset_sha256
     (run_dir / "run_summary.json").write_text(
         json.dumps(
             {
@@ -645,7 +631,6 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
 
         def __call__(self, **enc):
             n = len(enc["input_ids"].arr)
-            # Deliberately return flat logits in FP32 so the test proves INT8 ONNX logits drive calibration
             return types.SimpleNamespace(logits=_FakeTensor(np.zeros(n, dtype=np.float32)))
 
     class _FakeTokenizer:
@@ -653,7 +638,6 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
             (Path(out_dir) / "tokenizer.json").write_text("{}", encoding="utf-8")
 
         def __call__(self, texts, return_tensors="pt", **_kwargs):
-            # Mark odd/even prompts in first token so fake INT8 ORT can separate them cleanly
             arr = np.ones((len(texts), 4), dtype=np.int64)
             for idx, txt in enumerate(texts):
                 if any(ch in txt for ch in ("1", "3", "5", "7", "9")):
@@ -713,7 +697,6 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
 
     def _fake_ort_run(_output_names, feed):
         ids = feed["input_ids"]
-        # Return strongly separated INT8 logits: token 2 -> +3.0 (pass), token 1 -> -3.0 (fail)
         out = np.where(ids[:, 0] == 2, 3.0, -3.0).astype(np.float32).reshape(-1, 1)
         return [out]
 
@@ -741,7 +724,6 @@ def test_train_and_export_router_passes_dynamo_false_when_supported(tmp_path: Pa
     assert not (out_dir / "router_fp32.onnx").exists()
     assert (out_dir / "calibration.json").exists()
     assert metrics.onnx_path.endswith("router_int8.onnx")
-    # Separated INT8 logits (vs flat FP32) should allow >=50% offload while hitting 100% E2E on val
     assert metrics.estimated_local_offload_pct >= 50.0
     assert metrics.estimated_e2e_quality_pct == 100.0
 
@@ -780,9 +762,9 @@ def test_dpo_regression_rolls_back_to_best_adapter(tmp_path: Path):
     )
     backend = _TrackingBackend(
         acc_schedule={
-            ("qwen2.5-1.5b", 0): 0.8,  # Loop 0 = 80% (best)
-            ("qwen2.5-1.5b", 1): 0.7,  # Loop 1 = 70% (regression!)
-            ("qwen2.5-1.5b", 2): 0.9,  # Loop 2 = 90% -> SLA_MET
+            ("qwen2.5-1.5b", 0): 0.8,
+            ("qwen2.5-1.5b", 1): 0.7,
+            ("qwen2.5-1.5b", 2): 0.9,
         },
         latency_by_model={"qwen2.5-1.5b": 250.0},
     )
@@ -791,7 +773,6 @@ def test_dpo_regression_rolls_back_to_best_adapter(tmp_path: Path):
 
     assert summary["winner_model"] == "qwen2.5-1.5b"
     assert len(backend.dpo_base_adapters) == 2
-    # Both Loop 1 and Loop 2 must branch off Loop 0's SFT adapter (not Loop 1's regressed DPO adapter)
     assert "loop_0/sft" in str(backend.dpo_base_adapters[0])
     assert "loop_0/sft" in str(backend.dpo_base_adapters[1])
 
@@ -813,7 +794,6 @@ def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
                 self.mined_prompts_by_call[-1].append(messages[-1]["content"])
             return super().generate_reply(served_tag, messages)
 
-    # Check rotating window directly on _mine_dpo_pairs
     data_path = _make_sample_dataset(tmp_path, n=20)
     cfg = ExperimentConfig(
         name="rotate-win",
@@ -828,7 +808,7 @@ def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
             max_params_b=4.0,
             max_loops_per_model=2,
             min_marginal_gain_pct=5.0,
-            patience=3,  # Patience > remaining loops so final non-improving loop becomes max_loops_reached
+            patience=3,
             preflight_latency_check=False,
         ),
         workers=1,
@@ -840,7 +820,6 @@ def test_strip_thoughts_rotating_dpo_window_and_max_loops_label(tmp_path: Path):
     engine = AdaptiveSizingEngine(cfg, backend=backend, teacher_fn=lambda _: "", judge_fn=lambda _: "", progress_cb=lambda _: None)
     summary = engine.run()
 
-    # Final loop ended with flat delta and patience=3 -> decision must be max_loops_reached, not marginal_continue
     assert summary["history"][-1]["loop"] == 1
     assert summary["history"][-1]["decision"] == "max_loops_reached"
 
@@ -912,10 +891,8 @@ def test_inquisitor_preserves_language_and_role_header():
 def test_format_router_input_includes_metadata_and_stays_backwards_compatible():
     from minfit_llm.router.onnx_router import format_router_input
 
-    # Backwards-compatible default
     assert format_router_input("general", "  hello world  ") == "[cat:general] hello world"
 
-    # Metadata-conditioned format uses first header line & history turn count
     enriched = format_router_input(
         "general",
         "log lunch",
@@ -923,6 +900,5 @@ def test_format_router_input_includes_metadata_and_stays_backwards_compatible():
         num_history_turns=3,
     )
     assert enriched == "[cat:general] [sys:Role: cal_tracker | Tone: roast | Lang: English] [turns:3] log lunch"
-
 
 

@@ -20,7 +20,7 @@ SUPPORTED_DOC_EXTS = {".txt", ".md", ".markdown", ".json", ".jsonl", ".csv", ".t
 class DatasetValidationReport:
     path: str
     ok: bool
-    detected_format: str  # "openai_chat" | "prompt_response" | "prompts_only" | "unknown"
+    detected_format: str
     total_rows: int
     valid_rows: int
     duplicate_prompts: int
@@ -176,7 +176,6 @@ def validate_dataset_file(
             errors=errors[:20],
         )
 
-    # Auto-detect format from first valid dict row
     first_dict = next((r for _, r in raw_rows if isinstance(r, dict)), None)
     if first_dict is None:
         return DatasetValidationReport(
@@ -320,7 +319,6 @@ def _read_single_doc(path: Path) -> tuple[str, str | None]:
         document = docx.Document(str(path))
         paras = [p.text.strip() for p in document.paragraphs if p.text.strip()]
         return "\n\n".join(paras), None
-    # Flexible fallback: read any other text-based file (.yaml, .tsv, .xml, .log, etc.) as UTF-8
     try:
         return path.read_text(encoding="utf-8", errors="replace"), None
     except Exception as exc:
@@ -351,7 +349,7 @@ def _chunk_text(text: str, source: str, chunk_chars: int = 1800, overlap: int = 
 
 
 _KEY_FIELD_NAMES: tuple[str, ...] = (
-    "name", "name_en", "name_ko", "title", "id", "key", "code", "term", "food", "exercise", "service", "aliases", "alias", "tags", "keywords",
+    "name", "name_en", "name_ko", "title", "id", "key", "code", "term", "item", "product", "entity", "service", "aliases", "alias", "tags", "keywords",
 )
 
 
@@ -442,7 +440,6 @@ def _chunk_structured_doc(path: Path, chunk_chars: int = 1800) -> tuple[list[dic
                 _emit(_format_record_text(obj), _extract_record_key_text(obj))
         return chunks, len(raw_text)
 
-    # .csv -> one labeled key=value row per chunk (headers preserved on every row)
     reader = csv.DictReader(raw_text.splitlines())
     if not reader.fieldnames:
         return None
@@ -528,16 +525,15 @@ _RETRIEVER_STOPWORDS: frozenset[str] = frozenset(
         "during", "without", "within", "but", "per", "via", "now", "today", "time", "date",
         "message", "messages", "assistant", "reply", "answer", "context", "session", "block",
         "line", "compact", "single", "active", "character", "strictly", "mention", "call",
-        "exact", "english", "korean", "casual", "formal", "loving", "roast", "hype", "concise",
-        "supportive", "small", "medium", "large", "regular", "details", "below", "verify",
+        "exact", "english", "korean", "casual", "formal", "concise",
+        "small", "medium", "large", "regular", "details", "below", "verify",
         "check", "confirm", "item", "items", "option", "options", "label", "value", "values",
         "number", "count", "total", "unit", "piece", "pieces", "half", "full", "size", "type",
         "action", "create", "title", "content", "body", "topic", "memory", "location",
         "service", "username", "secret", "event",
-        # JSON / schema boilerplate tokens (prevent spurious matches on structured records)
         "label_en", "label_ko", "multiplier", "kind", "aliases", "portions", "parameters",
         "properties", "required", "description", "string", "integer", "boolean", "object",
-        "array", "null", "true", "false", "kcal", "30min", "light", "moderate", "intense",
+        "array", "null", "true", "false",
     }
 )
 
@@ -598,7 +594,6 @@ def retrieve_reference_context(
                 if key_ascii and matched_tok in key_ascii:
                     ascii_score += 1.5 * tok_idf
 
-        # Boost exact multi-word phrase matches (e.g., "avocado toast", "orange juice", "chicken breast")
         for bg in q_bigrams:
             if (key_lower and bg in key_lower) or bg in txt_lower:
                 ascii_score += 2.0
@@ -622,7 +617,6 @@ def retrieve_reference_context(
         scored.append((score, hits, ch))
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    # For compact structured records (avg <= 500 chars), allow up to 5 records so multi-item queries fit
     avg_len = sum(len(c["text"]) for c in chunks) / max(1, len(chunks))
     effective_top_k = max(top_k, 5) if (top_k == 3 and avg_len <= 500) else top_k
     picked = [ch for _, _, ch in scored[:effective_top_k]]

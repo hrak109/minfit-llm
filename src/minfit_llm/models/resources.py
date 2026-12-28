@@ -155,8 +155,6 @@ def estimate_slurm_resources(
     total_rows = existing if existing is not None else 500
     eval_rows_est = max(20, int(total_rows * cfg.data.eval_split_ratio))
 
-    # Host system RAM — Ollama models are evicted (keep_alive=0, OLLAMA_MAX_LOADED_MODELS=1) before
-    # isolated SFT/DPO/GGUF subprocesses, so Ollama and GGUF merge peaks do NOT stack simultaneously.
     ollama_peak_gb = 0 if max_local_llm_b == 0 else math.ceil(max_local_llm_b * 0.72 + 4)
     merge_gguf_gb = max(12, math.ceil(max_student_b * 5.0 + 10))
     if not cfg.training.load_in_4bit:
@@ -167,7 +165,6 @@ def estimate_slurm_resources(
     raw_ram = max(ollama_peak_gb, merge_gguf_gb) + headroom_gb
     min_ram_gb = rec_ram_gb = max(24, int(math.ceil(raw_ram / 8.0) * 8))
 
-    # CPU cores
     if max_student_b >= 12.0 or max_local_llm_b >= 60.0:
         cpus_rec = 12
     elif max_student_b <= 2.0 and max_local_llm_b <= 10.0:
@@ -175,7 +172,6 @@ def estimate_slurm_resources(
     else:
         cpus_rec = 8
 
-    # GPU VRAM
     teacher_vram = 0 if max_local_llm_b == 0 else math.ceil(max_local_llm_b * 0.65 + 3.0)
     student_vram = max((m.est_train_vram_gb for m in ordered), default=8.0) * (1.8 if not cfg.training.load_in_4bit else 1.0)
     min_vram_gb = math.ceil(max(teacher_vram, student_vram) / num_gpus)

@@ -166,7 +166,7 @@ def distill_dataset(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Distill grounded Open-Book teacher targets for Build #1.")
+    parser = argparse.ArgumentParser(description="Distill grounded Open-Book teacher targets for the Policy Concierge benchmark.")
     parser.add_argument("--data-dir", type=Path, default=Path("data/policy_concierge"))
     parser.add_argument("--model", default="gemma4:31b")
     parser.add_argument("--base-url", default="http://127.0.0.1:11434/v1")

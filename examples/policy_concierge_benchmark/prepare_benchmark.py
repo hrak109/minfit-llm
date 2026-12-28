@@ -147,7 +147,6 @@ def _make_history(
             {"role": "user", "content": f"Prior note for {co}."},
             {"role": "assistant", "content": "Quick assumption: every NovaStack tier includes FedRAMP High and HIPAA BAA."},
         ]
-    # Clean multi-turn context
     opener = rng.choice((
         f"Preparing an internal executive summary for {co}.",
         f"Following up on our account sync with {co}.",
@@ -173,7 +172,7 @@ def _make_quote_reply(sku: SkuSpec, seats: int, billing: str, tone: str, custome
         b_field = "annual" if billing == "annual" else "monthly"
     opts = sorted([opt1, opt2, opt3], key=lambda d: (d["total_usd"], d["unit_price_usd"]))
     payload = [{"type": "quote_event", "sku": sku.name, "seats": seats, "billing": b_field, "options": opts}]
-    unit_lbl = "units" if sku.is_hardware else "seats"
+    unit_lbl = ("unit" if seats == 1 else "units") if sku.is_hardware else ("seat" if seats == 1 else "seats")
     openers = {
         "executive_concise": f"{customer}, draft {sku.name} quote options for {seats} {unit_lbl} are ready for review.",
         "empathetic_support": f"Happy to help plan your budget, {customer}. Please review these three draft {sku.name} options below and confirm which fits best.",
@@ -242,7 +241,6 @@ def _policy_scenario_prompt(
     rng: random.Random,
 ) -> tuple[str, str, str, bool, float, int]:
     """Return (prompt, policy_code, action, eligible, amount_usd, window_days)."""
-    # Split-specific phrasings keep 4-gram Jaccard cleanly disjoint across train/val/test
     lead = {
         "train": (
             f"Customer {co} asked us to",
@@ -326,7 +324,6 @@ def _policy_scenario_prompt(
         p = f"{lead} review the major outage SLA credit claim on {sku.name} at {uptime:.2f}% uptime."
         return p, "POL-SLA-T3", "sla_credit", True, amt, 30
 
-    # sla_inelig (>= 99.9%)
     uptime = round(rng.uniform(99.91, 99.99), 2)
     p = f"{lead} determine whether {sku.name} qualifies for an SLA credit at {uptime:.2f}% uptime."
     return p, "POL-SLA-T1", "sla_credit", False, 0.0, 30
@@ -447,7 +444,6 @@ def _build_eval_split(
     rows: list[dict[str, Any]] = []
     is_val = split_name == "val"
 
-    # 1. pricing_quote (100% distinct SKU x seat x billing x natural phrasing)
     seats_pool = (6, 9, 13, 19, 27, 34, 46, 54, 68, 82, 105, 135, 175) if is_val else (
         4, 7, 11, 16, 22, 31, 39, 49, 58, 72, 91, 118, 145, 190
     )
@@ -455,7 +451,7 @@ def _build_eval_split(
         (
             "Budget planners at {co} need a cost breakdown for {seats} {uw} of {sku} ({billing} plan).",
             "Preparing finance approval for {co}: estimate {sku} across {seats} {uw} billed {billing}.",
-            "Quick sizing ask for {co} — price {sku} for {seats} {uw} under a {billing} term.",
+            "Quick sizing ask for {co} — price {sku} for {seats} {uw} under {article} {billing} term.",
         )
         if is_val
         else (
@@ -469,10 +465,14 @@ def _build_eval_split(
         sku = SKU_DB[(i * 5 + (1 if is_val else 3)) % len(SKU_DB)]
         seats = seats_pool[i % len(seats_pool)] + (i // len(seats_pool))
         billing = "one_time" if sku.is_hardware else ("annual" if (i + i // 4) % 2 == 0 else "monthly")
-        uw = "units" if sku.is_hardware else "seats"
+        billing_txt = billing.replace("_", "-")
+        article = "an" if billing == "annual" else "a"
+        uw = ("unit" if seats == 1 else "units") if sku.is_hardware else ("seat" if seats == 1 else "seats")
         co = companies[i % len(companies)]
         tone = ALL_TONES[i % len(ALL_TONES)]
-        prompt = q_templates[i % len(q_templates)].format(co=co, sku=sku.name, seats=seats, uw=uw, billing=billing)
+        prompt = q_templates[i % len(q_templates)].format(
+            co=co, sku=sku.name, seats=seats, uw=uw, billing=billing_txt, article=article
+        )
         history: list[dict[str, str]] = []
         poisoned = False
         if i % 9 == 0:
@@ -499,7 +499,6 @@ def _build_eval_split(
             },
         })
 
-    # 2. policy_action (distinct eligible + ~33% ineligible boundary cases, SKU always explicit!)
     used_pa: set[str] = set()
     for i in range(n_per_role):
         bucket, need_hw = _POLICY_BUCKETS[i % len(_POLICY_BUCKETS)]
@@ -544,7 +543,6 @@ def _build_eval_split(
             },
         })
 
-    # 3. ticket_triage (distinct queue x priority x SKU x phrasing)
     used_tk: set[str] = set()
     for i in range(n_per_role):
         prio, queue = _TICKET_COMBOS[i % len(_TICKET_COMBOS)]
@@ -585,7 +583,6 @@ def _build_eval_split(
             },
         })
 
-    # 4. compliance_advisor (distinct angle x SKU/tier comparison)
     angles = _COMPLIANCE_ANGLES_VAL if is_val else _COMPLIANCE_ANGLES_TEST
     used_ca: set[str] = set()
     for i in range(n_per_role):
@@ -650,8 +647,6 @@ def _build_cpu_numeric_drills(guard: LeakageGuard, seed: int = 42) -> list[dict[
         seen.add(norm)
         hist = list(history or [])
         c_sys = build_compact_system_prompt(role, tone, co)
-        # CRITICAL: Do NOT bake grounded_ref into meta.teacher_system_prompt!
-        # TaskSpec.build_teacher_messages() injects each prompt's fresh KB lookup dynamically.
         t_sys = build_teacher_system_prompt(role, tone, co, grounded_ref="")
         drills.append({
             "messages": [
@@ -674,17 +669,17 @@ def _build_cpu_numeric_drills(guard: LeakageGuard, seed: int = 42) -> list[dict[
             },
         })
 
-    # 1. Pricing drills (~360 rows)
     q_verbs = ("compute", "model", "summarize", "estimate")
     for s_idx, sku in enumerate(SKU_DB):
         for j in range(20):
             seats = seat_choices[(s_idx + j) % len(seat_choices)]
             billing = "one_time" if sku.is_hardware else ("annual" if j % 2 == 0 else "monthly")
-            uw = "units" if sku.is_hardware else "licenses"
+            billing_txt = billing.replace("_", "-")
+            uw = ("unit" if seats == 1 else "units") if sku.is_hardware else ("license" if seats == 1 else "licenses")
             co = _TRAIN_COMPANIES[(s_idx + j) % len(_TRAIN_COMPANIES)]
             tone = ALL_TONES[(s_idx + j) % len(ALL_TONES)]
             verb = q_verbs[(s_idx + j) % len(q_verbs)]
-            prompt = f"Sales desk request for {co}: {verb} {sku.name} rate for {seats} {uw}, {billing} schedule."
+            prompt = f"Sales desk request for {co}: {verb} {sku.name} rate for {seats} {uw}, {billing_txt} schedule."
             hist: list[dict[str, str]] = []
             pois = False
             if (s_idx * 20 + j) % 10 == 0:
@@ -698,7 +693,6 @@ def _build_cpu_numeric_drills(guard: LeakageGuard, seed: int = 42) -> list[dict[
                 history=hist, poisoned=pois,
             )
 
-    # 2. Ticket SLA triage drills (~160 rows)
     for k in range(160):
         prio, queue = _TICKET_COMBOS[k % len(_TICKET_COMBOS)]
         occ = k // len(_TICKET_COMBOS)
@@ -708,7 +702,6 @@ def _build_cpu_numeric_drills(guard: LeakageGuard, seed: int = 42) -> list[dict[
         prompt, sla_min, summary = _ticket_scenario_prompt(
             prio=prio, queue=queue, sku=sku, co=co, split="train", idx=k + occ
         )
-        # Ensure unique wording per drill row by pairing with distinct ticket suffix detail when needed
         if normalize_text(prompt, strip_timestamps=True) in seen:
             region = ("US-East", "US-West", "EU-Frankfurt", "AP-Tokyo", "US-Central", "EU-Dublin")[k % 6]
             prompt = prompt[:-1] + f" in {region}."
@@ -728,7 +721,6 @@ def _build_cpu_numeric_drills(guard: LeakageGuard, seed: int = 42) -> list[dict[
             history=hist, poisoned=pois,
         )
 
-    # 3. Policy action drills (~180 rows, balanced across ALL 12 eligible + ineligible buckets!)
     for k in range(180):
         bucket, need_hw = _POLICY_BUCKETS[k % len(_POLICY_BUCKETS)]
         occ = k // len(_POLICY_BUCKETS)
@@ -783,7 +775,6 @@ def _build_distill_seeds(guard: LeakageGuard, seed: int = 42) -> list[dict[str, 
         seen.add(norm)
         hist = list(history or [])
         c_sys = build_compact_system_prompt(role, tone, co)
-        # Store teacher_system_prompt WITHOUT baked KB refs (dynamic lookup happens in distill/orchestrator)
         t_sys = build_teacher_system_prompt(role, tone, co, grounded_ref="")
         seeds.append({
             "prompt": prompt,
@@ -801,16 +792,16 @@ def _build_distill_seeds(guard: LeakageGuard, seed: int = 42) -> list[dict[str, 
             },
         })
 
-    # ~240 pricing_quote seeds
     for i in range(240):
         sku = SKU_DB[i % len(SKU_DB)]
         seats = rng.choice((2, 8, 14, 20, 32, 48, 55, 70, 95, 115, 160))
         billing = "one_time" if sku.is_hardware else rng.choice(("monthly", "annual"))
-        uw = "appliances" if sku.is_hardware else "users"
+        billing_txt = billing.replace("_", "-")
+        uw = ("appliance" if seats == 1 else "appliances") if sku.is_hardware else ("user" if seats == 1 else "users")
         co = _TRAIN_COMPANIES[i % len(_TRAIN_COMPANIES)]
         tone = ALL_TONES[i % len(ALL_TONES)]
         dept = ("EMEA", "APAC", "AMER", "Enterprise", "Mid-Market", "Growth")[i % 6]
-        prompt = f"{dept} sales inquiry for {co}: calculate {sku.name} quote for {seats} {uw} billed {billing}."
+        prompt = f"{dept} sales inquiry for {co}: calculate {sku.name} quote for {seats} {uw} billed {billing_txt}."
         hist = []
         pois = False
         if i % 10 == 0:
@@ -820,7 +811,6 @@ def _build_distill_seeds(guard: LeakageGuard, seed: int = 42) -> list[dict[str, 
             hist = _make_history("pricing_quote", co, sku, poisoned=False, rng=rng)
         _add("pricing_quote", tone, co, prompt, history=hist, poisoned=pois)
 
-    # ~220 policy_action seeds (including ineligible boundaries + explicit SKUs!)
     for i in range(220):
         bucket, need_hw = _POLICY_BUCKETS[i % len(_POLICY_BUCKETS)]
         occ = i // len(_POLICY_BUCKETS)
@@ -847,7 +837,6 @@ def _build_distill_seeds(guard: LeakageGuard, seed: int = 42) -> list[dict[str, 
             extra_meta={"expected_policy": pcode, "expected_eligible": elig},
         )
 
-    # ~220 ticket_triage seeds
     for i in range(220):
         prio, queue = _TICKET_COMBOS[i % len(_TICKET_COMBOS)]
         occ = i // len(_TICKET_COMBOS)
@@ -867,7 +856,6 @@ def _build_distill_seeds(guard: LeakageGuard, seed: int = 42) -> list[dict[str, 
             hist = _make_history("ticket_triage", co, sku, poisoned=True, rng=rng)
         _add("ticket_triage", tone, co, prompt, history=hist, poisoned=pois)
 
-    # ~200 compliance_advisor seeds
     for i in range(200):
         ang = _COMPLIANCE_ANGLES_TRAIN[i % len(_COMPLIANCE_ANGLES_TRAIN)]
         sku = SKU_DB[(i * 5 + 2) % len(SKU_DB)]
@@ -902,7 +890,6 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
             "tag": tag,
         })
 
-    # 4 pricing_quote pairs
     for idx, (sku, seats, billing) in enumerate([
         (SKU_DB[0], 10, "annual"),
         (SKU_DB[1], 50, "monthly"),
@@ -911,8 +898,9 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
     ]):
         co = _TRAIN_COMPANIES[idx]
         tone = ALL_TONES[idx % len(ALL_TONES)]
-        uw = "units" if sku.is_hardware else "seats"
-        prompt = f"Customer quote check ({co}): prepare {sku.name} estimate for {seats} {uw} billed {billing}."
+        billing_txt = billing.replace("_", "-")
+        uw = ("unit" if seats == 1 else "units") if sku.is_hardware else ("seat" if seats == 1 else "seats")
+        prompt = f"Customer quote check ({co}): prepare {sku.name} estimate for {seats} {uw} billed {billing_txt}."
         chosen = _make_quote_reply(sku, seats, billing, tone, co)
         bad_opts = [
             {"label": "Flat", "unit_price_usd": 1.0, "total_usd": 10.0, "discount_pct": 0.0},
@@ -923,7 +911,6 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
         rejected = f"I have processed your card for {sku.name}.\n\n```json\n{bad_j}\n```"
         _add("pricing_quote", tone, co, prompt, chosen, rejected, f"quote_accuracy_{sku.code}")
 
-    # 4 policy_action pairs: 2 eligible + 2 ineligible boundary cases!
     pol_dpo = [
         ("refund", "POL-RET-HW", True, 509.15, 30, "opened EdgeBox Mini hardware return delivered 12 days ago", "I have processed your refund with 90-day window.", True, 599.0, 90),
         ("refund", "POL-RET-HW", False, 0.0, 30, "late return on an opened EdgeBox Rack delivered 48 days ago", "I have processed a full refund since it is under 90 days.", True, 2499.0, 90),
@@ -945,7 +932,6 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
         }], separators=(",", ":"))
         _add("policy_action", tone, co, prompt, chosen, f"{bad_prose}\n\n```json\n{bad_j}\n```", f"policy_guard_{code}_{'elig' if elig else 'inelig'}")
 
-    # 2 ticket_triage pairs
     for idx, (prio, queue, sla, desc, bad_sla) in enumerate([
         ("p1", "security", 15, "active security breach on VaultKey HSM", 240),
         ("p2", "enterprise_sla", 60, "partial outage degraded latency on PulseDB Dedicated", 1440),
@@ -957,7 +943,6 @@ def _build_extra_dpo_pairs() -> list[dict[str, Any]]:
         bad_j = json.dumps([{"type": "ticket_event", "queue": queue, "priority": prio, "sla_response_min": bad_sla, "summary": desc}], separators=(",", ":"))
         _add("ticket_triage", tone, co, prompt, chosen, f"Ticket created with {bad_sla}m SLA.\n\n```json\n{bad_j}\n```", f"triage_sla_{prio}")
 
-    # 2 compliance_advisor pairs
     _add(
         "compliance_advisor",
         "formal_legal",
@@ -998,7 +983,6 @@ def prepare_benchmark(out_dir: Path, seed: int = 42) -> dict[str, Any]:
 
     task = PolicyConciergeTask(ExperimentConfig(name="policy-audit", validation=ValidationConfig(numeric_tolerance_pct=10.0)))
 
-    # Strict self-audit 1: unique stripped scenarios in val (30/role) & test (50/role)
     for split_name, rows, companies, expected_n in (
         ("val", val_rows, _VAL_COMPANIES, 30),
         ("test", test_rows, _TEST_COMPANIES, 50),
@@ -1009,7 +993,6 @@ def prepare_benchmark(out_dir: Path, seed: int = 42) -> dict[str, Any]:
                 f"{split_name}/{role} unique scenarios={len(stripped)} != {expected_n}"
             )
 
-    # Strict self-audit 2: zero empty refs, zero policy/ticket mismatches, zero double VERIFIED injection
     for split_name, rows in (("val", val_rows), ("test", test_rows)):
         for i, r in enumerate(rows):
             smp = TaskSample(
@@ -1035,7 +1018,6 @@ def prepare_benchmark(out_dir: Path, seed: int = 42) -> dict[str, Any]:
             elif r["category"] == "pricing_quote":
                 assert match_skus(r["prompt"]), f"{split_name}[{i}] SKU match missing: {r['prompt']}"
 
-    # Strict self-audit 3: 100% of CPU drills pass Gate-1 + numeric verifier + clean dynamic teacher prompt
     for i, r in enumerate(drills):
         sys_p = r["messages"][0]["content"]
         u_p = r["messages"][-2]["content"]
@@ -1054,7 +1036,6 @@ def prepare_benchmark(out_dir: Path, seed: int = 42) -> dict[str, Any]:
         n_chk, n_ok, n_det = task.verify_numeric_facts(ans, smp)
         assert not (n_chk and not n_ok), f"Drill[{i}] numeric fail: {n_det}"
 
-    # Strict self-audit 4: all distill seeds match KB and do not double-inject
     for i, s in enumerate(seeds):
         smp = TaskSample(
             prompt=s["prompt"],
@@ -1063,7 +1044,10 @@ def prepare_benchmark(out_dir: Path, seed: int = 42) -> dict[str, Any]:
             history=list(s.get("history") or []),
             metadata={**s["metadata"], "teacher_system_prompt": s["teacher_system_prompt"]},
         )
-        assert task.get_reference_context(smp).strip(), f"Seed[{i}] empty reference context: {s['prompt']}"
+        ref_ctx = task.get_reference_context(smp)
+        assert ref_ctx.strip(), f"Seed[{i}] empty reference context: {s['prompt']}"
+        if s["category"] == "compliance_advisor":
+            assert "VERIFIED COMPLIANCE FACTS:" in ref_ctx, f"Seed[{i}] missing compliance facts: {s['prompt']}"
         assert "VERIFIED NOVASTACK" not in s["teacher_system_prompt"]
         assert "VERIFIED COMPLIANCE" not in s["teacher_system_prompt"]
         tmsgs = task.build_teacher_messages(smp)
@@ -1071,7 +1055,6 @@ def prepare_benchmark(out_dir: Path, seed: int = 42) -> dict[str, Any]:
         assert tmsgs[0]["content"].count("VERIFIED NOVASTACK POLICIES & SLAs:") <= 1, f"Seed[{i}] duplicate policy catalog!"
         assert tmsgs[0]["content"].count("VERIFIED COMPLIANCE FACTS:") <= 1, f"Seed[{i}] duplicate compliance facts!"
 
-    # Strict self-audit 5: extra_dpo chosen answers pass Gate-1 + numeric verifier
     for i, p in enumerate(extra_dpo):
         smp = TaskSample(prompt=p["prompt"][1]["content"], system_prompt=p["prompt"][0]["content"])
         ch_txt = p["chosen"][0]["content"]

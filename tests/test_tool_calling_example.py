@@ -41,7 +41,6 @@ def test_parse_glaive_schemas_and_single_turn_call():
     assert q == "What's the weather in Seattle?"
     assert call == {"name": "get_weather", "arguments": {"city": "Seattle"}}
 
-    # Single-quoted python-dict style fallback
     parsed_sq = parse_glaive_function_call("{'name': 'get_stock', 'arguments': {'ticker': 'AAPL'}}")
     assert parsed_sq == {"name": "get_stock", "arguments": {"ticker": "AAPL"}}
 
@@ -209,7 +208,6 @@ def test_cluster_first_split_prevents_tool_starvation_and_leakage():
     p_mod = importlib.util.module_from_spec(p_spec)
     p_spec.loader.exec_module(p_mod)
 
-    # 4 distinct tools x 30 distinct template clusters x 3 near-duplicate phrasings (Jaccard >= 0.80)
     by_tool = {}
     tool_templates = {
         "tool_0": "compute discount invoice price for {a} item using {b} coupon and {c} tier",
@@ -248,7 +246,6 @@ def test_cluster_first_split_prevents_tool_starvation_and_leakage():
     assert max(ev_cnt.values()) - min(ev_cnt.values()) <= 2
     assert all(c == 30 for c in stats["clusters_by_tool"].values())
 
-    # Greedy leader clustering must NOT chain A-B-C when Jaccard(A, B) >= 0.8, Jaccard(B, C) >= 0.8, Jaccard(A, C) < 0.8
     chain_items = [
         {"user_q": "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9"},
         {"user_q": "w0 w1 w2 w3 w4 w5 w6 w7 w8 x0"},

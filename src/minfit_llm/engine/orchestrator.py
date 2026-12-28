@@ -74,12 +74,10 @@ def _select_stratified_mining_subset(
             quotas[k] = min(q, len(rotated_map[k]))
         out: list[dict] = []
         used: dict[str, int] = {k: 0 for k in cat_keys}
-        # Fill failure-weighted quotas first
         for k in sorted(cat_keys, key=lambda c: -weights[c]):
             take = min(quotas[k], max(0, limit - len(out)))
             out.extend(rotated_map[k][:take])
             used[k] = take
-        # Top up any remaining budget via round-robin across non-exhausted buckets
         while len(out) < limit:
             added = False
             for k in cat_keys:
@@ -265,7 +263,6 @@ class LocalQLoRABackend:
         if self.config.student_inference.provider != "ollama":
             return True, 0.0, "ok"
         self.warmup_model(spec.ollama_tag)
-        # Quick 5-sample latency/throughput/TTFT probe if base tag is already present in Ollama
         probe_max_tokens = min(
             int(getattr(self.config.targets, "preflight_probe_max_tokens", 64)),
             self.config.student_inference.max_tokens,
@@ -290,7 +287,6 @@ class LocalQLoRABackend:
                     ttft_vals.append(float(ttft_val))
             except Exception:
                 return True, 0.0, "base_not_pulled_skip_preflight"
-        # Drop sample 0 when >=4 probes ran so a single cold-start/KV-compile spike can't false-prune a fast model
         steady_lats = lats[1:] if len(lats) >= 4 else lats
         steady_tps = tps_vals[1:] if len(tps_vals) >= 4 else tps_vals
         steady_ttft = ttft_vals[1:] if len(ttft_vals) >= 4 else ttft_vals
@@ -515,7 +511,6 @@ class AdaptiveSizingEngine:
                     candidates.append(client)
         for client in candidates:
             evicted.extend(client.unload_all_models())
-        # Explicit fallback unloads if /api/ps was unavailable
         if self._teacher_client:
             self._teacher_client.unload_model(self.config.teacher.model)
         if self._judge_client:
@@ -526,11 +521,9 @@ class AdaptiveSizingEngine:
             time.sleep(0.5)
 
     def _evaluate_served_model(self, served_tag: str, eval_rows: list[dict]) -> EvalOutput:
-        # Warm up model weights before timing Phase 1 so disk-to-VRAM cold load doesn't distort P95/tok/s
         if hasattr(self.backend, "warmup_model"):
             self.backend.warmup_model(served_tag)
 
-        # Phase 1: Generate all student replies while student stays hot in VRAM (zero model-swapping)
         def _gen_one(idx: int, row: dict) -> tuple[int, str, float, float | None, int, int, float | None]:
             if hasattr(self.backend, "generate_reply_with_usage"):
                 raw_usage = self.backend.generate_reply_with_usage(served_tag, row["student_messages"])
@@ -554,19 +547,16 @@ class AdaptiveSizingEngine:
                 idx, reply, lat_ms, tps, p_tok, c_tok, ttft_ms = fut.result()
                 replies_by_idx[idx] = (reply, lat_ms, tps, p_tok, c_tok, ttft_ms)
 
-        # Sample peak resident VRAM before unloading the student model for Gate-2 judging
         peak_vram_gb = 0.0
         if hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
             vram_gb, _ = self.backend.client.get_loaded_model_memory_gb(served_tag)
             if vram_gb is not None and vram_gb > 0:
                 peak_vram_gb = float(vram_gb)
 
-        # Free student VRAM and give Ollama a moment to reclaim GPU before loading Gate-2 judge
         if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
             self.backend.client.unload_model(served_tag)
             time.sleep(1.0)
 
-        # Phase 2: Grade all replies (Gate 1 deterministic + optional Gate 2 judge)
         def _grade_one(idx: int, row: dict) -> tuple[int, dict[str, Any]]:
             s_msgs = row.get("student_messages") or []
             sys_p = s_msgs[0]["content"] if (s_msgs and s_msgs[0].get("role") == "system") else None
@@ -609,7 +599,6 @@ class AdaptiveSizingEngine:
                 idx, res = fut.result()
                 results_by_idx[idx] = res
 
-        # Preserve exact deterministic row ordering (supports duplicate prompts across different roles/tones)
         ordered = [results_by_idx[idx] for idx in range(len(eval_rows)) if idx in results_by_idx]
 
         outcomes = [bool(r["passed"]) for r in ordered]
@@ -718,7 +707,6 @@ class AdaptiveSizingEngine:
             out_path.write_text("", encoding="utf-8")
             return DpoMiningStats(inquisitor_probes=len(probe_list))
 
-        # Phase 1: Generate all student replies while student stays hot in VRAM
         def _gen_one(idx: int, row: dict) -> tuple[int, str]:
             reply, _ = self.backend.generate_reply(served_tag, row["messages"][:-1])
             return idx, reply
@@ -734,7 +722,6 @@ class AdaptiveSizingEngine:
             self.backend.client.unload_model(served_tag)
             time.sleep(0.5)
 
-        # Phase 2: Grade all replies (Gate 1 + optional Gate 2 judge) and collect DPO pairs
         def _grade_one(idx: int, row: dict, source: str) -> tuple[int, dict | None, str]:
             msgs = row["messages"]
             prompt_msgs = msgs[:-1]
@@ -876,7 +863,6 @@ class AdaptiveSizingEngine:
         completed = completed_map or {}
         guard_rows = leakage_guard_rows if leakage_guard_rows is not None else eval_rows
 
-        # Reuse cached records if resuming an interrupted run
         prior_for_model = sorted(
             [rec for (mk, _), rec in completed.items() if mk == spec.key],
             key=lambda r: r.loop,
@@ -914,7 +900,6 @@ class AdaptiveSizingEngine:
         no_improve_streak = 0
         start_loop = 0
 
-        # Optional Loop -1: Zero-shot untuned base model evaluation (proves distillation lift or exits early)
         if targets.eval_zero_shot_base and not prior_base and not prior_train:
             base_ready = True
             if hasattr(self.backend, "ensure_base_model"):
@@ -1126,7 +1111,6 @@ class AdaptiveSizingEngine:
                             with inq_path.open("w", encoding="utf-8") as ipf:
                                 for pr in inq_probes:
                                     ipf.write(json.dumps(asdict(pr), ensure_ascii=False) + "\n")
-                        # Evict both teacher and judge (e.g. large cross-family judge) before DPO mining
                         self._free_ollama_vram(extra_tag=best_tag or None)
 
                     cat_weights = None
@@ -1167,7 +1151,6 @@ class AdaptiveSizingEngine:
             export_warnings = list(getattr(self.backend, "_last_export_warnings", []) or [])
             ev = self._evaluate_served_model(served_tag, eval_rows)
 
-            # Archive per-loop outputs so any (model, loop) checkpoint can be inspected later
             loop_dir.mkdir(parents=True, exist_ok=True)
             loop_eval_path = loop_dir / "eval_outputs.jsonl"
             with loop_eval_path.open("w", encoding="utf-8") as lef:
@@ -1498,7 +1481,6 @@ class AdaptiveSizingEngine:
                     winner, winner_tag = best_r, best_t
                     hi = mid - 1
                 elif self._is_hardware_infeasible(best_r):
-                    # Hardware SLA failed (too slow / too big) — search smaller models, not larger ones
                     hi = mid - 1
                 else:
                     lo = mid + 1
@@ -1616,7 +1598,6 @@ class AdaptiveSizingEngine:
                 f"| Gate-1={ev_test.gate1_pct}% | Gate-2={ev_test.gate2_pct}%"
             )
 
-            # Post-hoc read-only Loop 0 SFT locked-test evaluation (strictly AFTER val selection finished)
             if selected.loop > 0:
                 l0_hist = next(
                     (
@@ -1754,7 +1735,6 @@ class AdaptiveSizingEngine:
                 if (cat_txt, sys_hdr, p_txt) not in already_probed:
                     pending_rows.append(row)
 
-            # Phase 1: Student replies (hot in VRAM)
             probe_replies: list[tuple[dict, str]] = []
             for row in pending_rows:
                 p_msgs, *_ = _extract_probe_fields(row)
@@ -1763,7 +1743,6 @@ class AdaptiveSizingEngine:
             if self.config.validation.semantic_judge and hasattr(self.backend, "client") and isinstance(self.backend.client, LLMClient):
                 self.backend.client.unload_model(selected_tag)
 
-            # Phase 2: Grade & write labels, then free Ollama VRAM before PyTorch router training
             mode_open = "a" if (resume and labels_path.exists()) else "w"
             with labels_path.open(mode_open, encoding="utf-8") as f:
                 for row, reply in probe_replies:

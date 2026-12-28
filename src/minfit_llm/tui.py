@@ -173,7 +173,6 @@ def _parse_student_selection(raw: str, displayed: list) -> list:
         tok = part.strip()
         if not tok:
             continue
-        # Numeric index range like "4-7"
         if "-" in tok and all(p.strip().isdigit() for p in tok.split("-", 1)):
             a_s, b_s = [int(p.strip()) for p in tok.split("-", 1)]
             lo, hi = min(a_s, b_s), max(a_s, b_s)
@@ -186,7 +185,6 @@ def _parse_student_selection(raw: str, displayed: list) -> list:
         else:
             selected_ids.append(tok)
 
-    # Deduplicate while preserving, then sort ascending by params_b
     dedup = list(dict.fromkeys(selected_ids))
     return order_students_by_size(dedup)
 

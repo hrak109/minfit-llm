@@ -34,14 +34,12 @@ def test_paired_bootstrap_delta_ci():
 
 def test_compute_effective_dpo_schedule():
     cfg = TrainingConfig(dpo_epochs=2, dpo_batch_size=2, dpo_grad_accum=4, dpo_min_steps=16)
-    # 51 pairs at eff_bs=8 would be only ~13 steps -> scheduler lowers grad_accum to hit >=16 steps
     ep_small, ga_small = compute_effective_dpo_schedule(51, cfg)
     eff_bs_small = cfg.dpo_batch_size * ga_small
     steps_small = (51 * ep_small + eff_bs_small - 1) // eff_bs_small
     assert steps_small >= 16
     assert eff_bs_small >= 2
 
-    # 500 pairs already exceeds min_steps -> defaults preserved
     ep_big, ga_big = compute_effective_dpo_schedule(500, cfg)
     assert (ep_big, ga_big) == (2, 4)
 
@@ -199,7 +197,6 @@ def test_preflight_check_drops_single_cold_start_spike(monkeypatch):
     assert ok is True and reason == "ok" and p95 < 1000.0
     assert all(c["max_tokens"] == 64 for c in calls)
 
-    # Steady-state slow model must still be pruned
     calls.clear()
 
     def _always_slow_chat(messages, model=None, temperature=0.0, max_tokens=None):
@@ -210,7 +207,6 @@ def test_preflight_check_drops_single_cold_start_spike(monkeypatch):
     ok2, p95_2, reason2 = backend.preflight_check(spec, eval_rows)
     assert ok2 is False and p95_2 == 7000.0 and "exceeds_limit" in reason2
 
-    # Throughput-based pruning catches slow tok/s even when short-probe latency looks fine
     cfg_tps = ExperimentConfig(
         name="pf-tps-test",
         students=["llama3.2-1b"],
@@ -248,7 +244,6 @@ def test_unified_gate2_messages_and_eval_temperature_default():
     assert "Prior Conversation History" in msgs[1]["content"]
     assert "strict binary QA judge" in msgs[0]["content"]
 
-    # Avoid duplicating reference_context if it is already embedded inline in system_prompt
     inline_sample = TaskSample(
         prompt="How many calories in oatmeal?",
         answer="190 kcal",
@@ -258,7 +253,6 @@ def test_unified_gate2_messages_and_eval_temperature_default():
     inline_msgs = build_gate2_messages(inline_sample, "190 kcal", "Check facts.", reference_context="Oatmeal = 190 kcal")
     assert "Grounded Domain Reference:" not in inline_msgs[1]["content"]
 
-    # Zero-circularity mode omits Reference Answer while keeping Task Specification & Grounded Reference
     nocirc_msgs = build_gate2_messages(
         sample,
         "190 kcal",

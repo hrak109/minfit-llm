@@ -1,4 +1,4 @@
-"""Unit tests for the open-source Enterprise Policy & Pricing Concierge benchmark (Build #1)."""
+"""Unit tests for the open-source Enterprise Policy & Pricing Concierge benchmark."""
 from __future__ import annotations
 
 import json
@@ -41,12 +41,11 @@ def test_concierge_task_validators_and_numeric_verifier() -> None:
     task = PolicyConciergeTask(
         ExperimentConfig(name="test-pc", validation=ValidationConfig(numeric_tolerance_pct=10.0))
     )
-    sku = SKU_DB[1]  # NovaCloud Pro
+    sku = SKU_DB[1]
     c_sys = build_compact_system_prompt("pricing_quote", "executive_concise", "Acme")
     prompt = "Estimate NovaCloud Pro for 10 seats on annual billing."
     sample = TaskSample(prompt=prompt, category="pricing_quote", system_prompt=c_sys)
 
-    # Good quote passes both Gate-1 and numeric verifier
     o1 = compute_quote_option(sku, 10, "monthly")
     o2 = compute_quote_option(sku, 10, "annual")
     o3 = compute_quote_option(sku, 15, "annual")
@@ -56,11 +55,9 @@ def test_concierge_task_validators_and_numeric_verifier() -> None:
     chk, ok, _ = task.verify_numeric_facts(good_reply, sample)
     assert chk is True and ok is True
 
-    # Premature execution claim fails Gate-1
     bad_confirm = good_reply.replace("draft options below", "I have processed your card")
     assert task.validate_deterministic(bad_confirm, sample).ok is False
 
-    # Wrong price fails deterministic numeric verifier
     wrong_opts = [
         {"label": "A", "unit_price_usd": 10.0, "total_usd": 1200.0, "discount_pct": 0.0},
         {"label": "B", "unit_price_usd": 12.0, "total_usd": 1440.0, "discount_pct": 0.0},
@@ -70,13 +67,11 @@ def test_concierge_task_validators_and_numeric_verifier() -> None:
     chk_w, ok_w, _ = task.verify_numeric_facts(wrong_reply, sample)
     assert chk_w is True and ok_w is False
 
-    # Ticket SLA mismatch caught
     t_sys = build_compact_system_prompt("ticket_triage", "technical_direct", "Acme")
     t_sample = TaskSample(prompt="Critical security breach on VaultKey HSM", category="ticket_triage", system_prompt=t_sys)
     bad_sla = 'Acme, draft.\n\n```json\n[{"type":"ticket_event","queue":"security","priority":"p1","sla_response_min":240,"summary":"breach"}]\n```'
     assert task.verify_numeric_facts(bad_sla, t_sample)[:2] == (True, False)
 
-    # JSON inside compliance_advisor fails Gate-1
     ca_sys = build_compact_system_prompt("compliance_advisor", "formal_legal", "Acme")
     ca_sample = TaskSample(prompt="Do you support SOC 2?", category="compliance_advisor", system_prompt=ca_sys)
     assert task.validate_deterministic('Yes.\n\n```json\n[{"ok":true}]\n```', ca_sample).ok is False
@@ -100,20 +95,16 @@ def test_experiment_yaml_and_prompt_compression() -> None:
 
 
 def test_eval_benchmark_stats_and_report() -> None:
-    # Exact two-sided McNemar sanity checks
     assert exact_mcnemar_two_sided(0, 0) == 1.0
     assert abs(exact_mcnemar_two_sided(1, 1) - 1.0) < 1e-12
     assert exact_mcnemar_two_sided(12, 0) < 0.001
-    # Overflow-safe for large discordant counts
     assert 0.0 <= exact_mcnemar_two_sided(600, 600) <= 1.0
 
-    # Holm-Bonferroni monotonicity & order preservation
     adj = holm_bonferroni([0.04, 0.01, 0.20])
     assert abs(adj[1] - 0.03) < 1e-12
     assert abs(adj[0] - 0.08) < 1e-12
     assert abs(adj[2] - 0.20) < 1e-12
 
-    # Bootstrap rate CI & paired delta CI
     flags_a = [True] * 18 + [False] * 2
     flags_b = [True] * 10 + [False] * 10
     rate, lo, hi = bootstrap_rate_ci(flags_a, n_boot=1000, seed=42)
@@ -121,11 +112,9 @@ def test_eval_benchmark_stats_and_report() -> None:
     delta, dlo, dhi = paired_bootstrap_delta_ci(flags_a, flags_b, n_boot=1000, seed=42)
     assert dlo <= delta <= dhi and delta == 40.0
 
-    # Cohen's kappa
     assert cohens_kappa(flags_a, flags_a) == 1.0
     assert cohens_kappa(flags_a, flags_b) < 0.5
 
-    # Report rendering
     md = render_report_md({
         "judge_model": "qwen4",
         "timestamp_utc": "2026-12-27T00:00:00Z",
@@ -201,12 +190,11 @@ def test_colab_notebook_valid_and_clean() -> None:
 
 
 def test_audit_fixes_locked_down(tmp_path: Path) -> None:
-    """Lock down all 8 Apple ML Director audit fixes for Build #1."""
+    """Verify dataset uniqueness, eligibility boundaries, verifier rules, and judge parity."""
     from types import SimpleNamespace
 
     from examples.policy_concierge_benchmark.eval_benchmark import _grade_single_row
 
-    # 1-3, 6, 8: Unique scenarios, ineligible boundaries, multi-turn training, full_system_prompt, no baked refs
     audit = prepare_benchmark(tmp_path, seed=42)
     assert audit["unique_test_by_role"] == {
         "pricing_quote": 50,
@@ -225,7 +213,6 @@ def test_audit_fixes_locked_down(tmp_path: Path) -> None:
     seeds = [json.loads(ln) for ln in (tmp_path / "distill_seeds.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert all("VERIFIED NOVASTACK" not in s["teacher_system_prompt"] for s in seeds)
 
-    # Factor de-confounding & zero awkward "0-day window" prose
     pq_annual_tones = {
         r["metadata"]["tone"] for r in test_rows
         if r["category"] == "pricing_quote" and "annual" in r["prompt"].lower()
@@ -251,12 +238,27 @@ def test_audit_fixes_locked_down(tmp_path: Path) -> None:
     drills_txt = (tmp_path / "cpu_numeric_drills.jsonl").read_text(encoding="utf-8")
     assert not re.search(r"\b0-day window\b", drills_txt)
 
-    # 4 & 7: Contextual policy matching + hyphenated seat regex + full policy_action verifier
+    ca_sp = build_compact_system_prompt("compliance_advisor", "formal_legal", "Acme")
+    assert "\nCustomer: Acme" in ca_sp and "tone.Customer:" not in ca_sp
+    val_txt = (tmp_path / "val_set.jsonl").read_text(encoding="utf-8")
+    test_txt = (tmp_path / "test_set.jsonl").read_text(encoding="utf-8")
+    for label, blob in (("drills", drills_txt), ("val", val_txt), ("test", test_txt)):
+        assert "a annual" not in blob, f"Found 'a annual' in {label}"
+        assert not re.search(r"\b1\s+(?:licenses|units|seats)\b", blob), f"Found singular pluralization bug in {label}"
+
     task = PolicyConciergeTask(
         ExperimentConfig(name="audit-8", validation=ValidationConfig(numeric_tolerance_pct=10.0))
     )
-    # Hyphenated label '15-seat Annual' must pass Gate-1 arithmetic
-    sku = SKU_DB[1]  # NovaCloud Pro
+    for s in seeds:
+        if s["category"] == "compliance_advisor":
+            smp_ca = TaskSample(
+                prompt=s["prompt"],
+                category="compliance_advisor",
+                system_prompt=s["student_system_prompt"],
+                metadata={**s["metadata"], "teacher_system_prompt": s["teacher_system_prompt"]},
+            )
+            assert "VERIFIED COMPLIANCE FACTS:" in task.get_reference_context(smp_ca)
+    sku = SKU_DB[1]
     opts = sorted(
         [compute_quote_option(sku, 10, "monthly"), compute_quote_option(sku, 10, "annual"), compute_quote_option(sku, 15, "annual")],
         key=lambda d: d["total_usd"],
@@ -270,7 +272,6 @@ def test_audit_fixes_locked_down(tmp_path: Path) -> None:
     q_reply = f"Acme, draft below.\n\n```json\n{json.dumps([{'type': 'quote_event', 'sku': sku.name, 'seats': 10, 'billing': 'annual', 'options': opts}])}\n```"
     assert task.validate_deterministic(q_reply, q_smp).ok is True
 
-    # Ineligible boundary cases (day 45 hardware return, 99.95% uptime SLA, 30-month warranty)
     cases = [
         (
             "Evaluate a late return on an opened EdgeBox Mini delivered 45 days ago.",
@@ -305,7 +306,6 @@ def test_audit_fixes_locked_down(tmp_path: Path) -> None:
         assert task.verify_numeric_facts(g_rep, smp)[:2] == (True, True), f"Expected pass: {prompt}"
         assert task.verify_numeric_facts(b_rep, smp)[:2] == (True, False), f"Expected fail: {prompt}"
 
-    # 5: eval_benchmark._grade_single_row uses evaluate_two_gate() (verified-math bypass omits raw SKU catalog)
     captured_msgs: list[list[dict[str, str]]] = []
 
     class _FakeCli:

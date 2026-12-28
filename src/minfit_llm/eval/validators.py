@@ -43,7 +43,6 @@ def parse_judge_json(raw: str) -> tuple[bool, dict]:
                     return bool(obj.get("pass", False)), obj
             except json.JSONDecodeError:
                 pass
-        # Scan backwards from the last '{' so trailing/leading prose with braces doesn't break valid JSON
         pos = len(cand)
         while True:
             idx = cand.rfind("{", 0, pos)
@@ -172,10 +171,9 @@ def evaluate_two_gate(
     if num_checked and num_passed and num_detail:
         rubric = (
             f"{rubric}\n\n[DETERMINISTIC PYTHON ARITHMETIC VERIFIED: {num_detail}. "
-            "Do NOT fail on numeric/calorie/macro/duration arithmetic; evaluate ONLY tone, language, "
+            "Do NOT fail on verified numeric arithmetic; evaluate ONLY tone, language, "
             "persona, schema compliance, completeness, and ungrounded items.]"
         )
-        # Omit raw reference numbers once deterministic Python verified In-KB values within tolerance
         judge_ref_ctx = ""
     else:
         judge_ref_ctx = ref_ctx

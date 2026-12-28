@@ -271,11 +271,9 @@ def _grouped_stratified_split(
     if len(groups) < 2:
         return list(samples), list(samples)
 
-    # Pick representative sample per group for category stratification
     reps: list[TaskSample] = []
     rep_to_group: dict[int, list[TaskSample]] = {}
     for grp in groups:
-        # Majority category inside group (deterministic tie-break via first occurrence)
         counts: dict[str, int] = {}
         for item in grp:
             c = item.category or "general"
@@ -285,7 +283,6 @@ def _grouped_stratified_split(
         reps.append(rep)
         rep_to_group[id(rep)] = grp
 
-    # Compute target group count approximating n_eval rows
     avg_grp_size = len(samples) / len(groups)
     target_groups = max(1, min(len(groups) - 1, round(n_eval / max(avg_grp_size, 1e-6))))
     if stratified:

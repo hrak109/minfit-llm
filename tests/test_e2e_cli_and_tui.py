@@ -44,7 +44,6 @@ class _FastMockBackend(ModelBackend):
         return tag, spec.est_q4_size_gb
 
     def generate_reply(self, served_tag: str, messages: list[dict[str, str]]) -> tuple[str, float]:
-        # Loop 0 fails 1 of every 4 calls (75% -> above early_escalate, triggers DPO); Loop 1 passes 100%
         if served_tag.endswith("-l0"):
             self._l0_calls += 1
             return ('{"answer": "ok"}' if self._l0_calls % 4 != 1 else "not json"), 150.0
@@ -77,11 +76,6 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     state: dict[str, str] = {"teacher": "gemma4:31b", "students": "llama3.2-1b,gemma4-e2b", "max_params_b": "4.5"}
     console = Console(record=True, width=160)
 
-    # Sequence of prompts for Step 4:
-    # 1. Path to dataset file
-    # 2. Optional short task description
-    # 3. Path to reference knowledge file
-    # 4. Reference usage note
     prompt_answers = iter(
         [
             str(ds),
@@ -90,9 +84,6 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
             "exact calorie table",
         ]
     )
-    # Confirms for Step 4:
-    # 1. Proceed with small dataset (<300 rows)? -> True
-    # 2. Attach optional teacher-only Reference Knowledge Addon? -> True
     confirm_answers = iter([True, True])
 
     with (
@@ -110,26 +101,25 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     assert spec["reference_knowledge_path"] == str(ref)
     assert spec["reference_knowledge_note"] == "exact calorie table"
 
-    # Now test Step 5 (cli.init) consuming dataset_spec.json (note: global system prompt auto-skipped!)
     init_prompts = iter(
         [
-            "tiny-e2e",  # Experiment name
-            "1-5, 7",  # Gate-1 multi-select (universal checks + strict JSON)
-            "answer",  # Required JSON keys (since 7 selected)
-            "1-4",  # Gate-2 multi-select criteria
-            "llama3.3:70b",  # Dedicated Gate-2 judge model
-            "90.0",  # Min accuracy
-            "30",  # Min tokens/sec
-            "5",  # Max loops per model
-            "1.0",  # Min accuracy gain (%)
-            "2",  # Patience
+            "tiny-e2e",
+            "1-5, 7",
+            "answer",
+            "1-4",
+            "llama3.3:70b",
+            "90.0",
+            "30",
+            "5",
+            "1.0",
+            "2",
         ]
     )
     init_confirms = iter(
         [
-            True,  # Enable semantic judge (Gate 2)
-            False,  # Use same teacher as judge? -> No (pick separate judge)
-            False,  # Configure advanced options? -> No
+            True,
+            False,
+            False,
         ]
     )
     out_cfg = tmp_path / "experiment.json"
@@ -155,7 +145,6 @@ def test_e2e_tui_step4_upload_confirm_and_step5_init(tmp_path: Path, monkeypatch
     assert cfg.targets.min_marginal_gain_pct == 1.0
     assert cfg.targets.patience == 2
 
-    # Step 6: doctor CLI check
     doc_res = runner.invoke(cli.app, ["doctor", str(out_cfg)])
     assert doc_res.exit_code == 0
     assert "PASS" in doc_res.stdout
@@ -205,7 +194,6 @@ def test_e2e_pipeline_run_resume_slurm_report_and_inspect(tmp_path: Path, monkey
     assert (run_dir / "REPORT.md").exists()
     assert (run_dir / "eval_outputs.jsonl").exists()
 
-    # Verify resume skips already-completed SLA_MET model
     backend2 = _FastMockBackend()
     engine2 = AdaptiveSizingEngine(
         cfg,
@@ -218,7 +206,6 @@ def test_e2e_pipeline_run_resume_slurm_report_and_inspect(tmp_path: Path, monkey
     assert summary2["winner_model"] == "llama3.2-1b"
     assert backend2.sft_calls == 0
 
-    # Step 8: slurm-gen
     sb_out = tmp_path / "run_slurm.sbatch"
     r_sb = runner.invoke(cli.app, ["slurm-gen", str(cfg_path), "--out", str(sb_out)])
     assert r_sb.exit_code == 0
@@ -227,12 +214,10 @@ def test_e2e_pipeline_run_resume_slurm_report_and_inspect(tmp_path: Path, monkey
     assert "OLLAMA_KV_CACHE_TYPE=q8_0" in sb_txt
     assert "llama3.3:70b" in sb_txt
 
-    # Step 9: report
     r_rep = runner.invoke(cli.app, ["report", str(run_dir / "run_summary.json")])
     assert r_rep.exit_code == 0
     assert "llama3.2-1b" in r_rep.stdout
 
-    # Step 10: inspect
     r_ins = runner.invoke(cli.app, ["inspect", str(run_dir), "--status", "all", "--limit", "5"])
     assert r_ins.exit_code == 0
 
@@ -263,7 +248,7 @@ def test_e2e_tui_step4_autogen_manifest_folder(tmp_path: Path, monkeypatch):
     console = Console(record=True, width=160)
 
     prompts_1 = iter([str(ag_dir), "Policy QA"])
-    confirms_1 = iter([True, False])  # proceed (<300 rows), no reference addon
+    confirms_1 = iter([True, False])
     with (
         patch.object(tui.Prompt, "ask", side_effect=lambda *a, **kw: next(prompts_1)),
         patch.object(tui.Confirm, "ask", side_effect=lambda *a, **kw: next(confirms_1)),
@@ -276,7 +261,6 @@ def test_e2e_tui_step4_autogen_manifest_folder(tmp_path: Path, monkeypatch):
     assert spec["goal_description"] == "Policy QA"
     assert "Manifest detected:" in console.export_text()
 
-    # Second pass: re-enter Step 4 -> offers keep/new -> keep!
     with patch.object(tui.Prompt, "ask", return_value="keep"):
         tui._configure_dataset_step(console, cli, state)
     assert state.get("dataset_confirmed") == "yes"
@@ -312,12 +296,10 @@ def test_expand_path_and_mid_model_adapter_reuse(tmp_path: Path, monkeypatch):
         targets=SizingTargets(min_accuracy_pct=90.0, min_tokens_per_sec=10.0, max_p95_latency_ms=None, max_params_b=4.5),
     )
 
-    # Pre-populate a saved Loop-0 SFT adapter as if a previous run died after SFT but before GGUF export
     saved_sft = Path(cfg.output_dir) / "models" / "llama3.2-1b" / "loop_0" / "sft" / "final"
     saved_sft.mkdir(parents=True, exist_ok=True)
     (saved_sft / "adapter_config.json").write_text("{}", encoding="utf-8")
 
-    # Simulate an empty history in run_summary.json so Loop 0 runs under --resume
     (Path(cfg.output_dir) / "run_summary.json").write_text(json.dumps({"history": []}), encoding="utf-8")
 
     backend = _FastMockBackend()
@@ -328,7 +310,7 @@ def test_expand_path_and_mid_model_adapter_reuse(tmp_path: Path, monkeypatch):
         progress_cb=lambda _: None,
     )
     summary = engine.run(resume=True)
-    assert backend.sft_calls == 0  # Reused saved adapter without re-running Loop 0 SFT
+    assert backend.sft_calls == 0
     assert summary["winner_model"] == "llama3.2-1b"
 
 
@@ -405,33 +387,33 @@ def test_cli_init_remembers_previous_experiment_config(tmp_path: Path, monkeypat
 
     prompts_1 = iter(
         [
-            "custom-exp",  # Experiment name
-            "1-3,7",  # Gate-1 checks (partial universal + strict JSON)
-            "k1,k2",  # Required JSON keys
-            "1,2",  # Gate-2 criteria
-            "llama3.3:70b",  # Separate Gate-2 judge
-            "92.5",  # Min accuracy
-            "45",  # Min tok/s
-            "4",  # Max loops per model
-            "0.5",  # Min accuracy gain (%)
-            "3",  # Patience
-            "ollama",  # Teacher provider
-            "gemma4:31b",  # Teacher model
-            "llama3.2-1b,gemma4-e2b,gemma4-e4b",  # Students
-            "",  # Plugin
-            "binary",  # Search strategy (>2 students)
-            "q4_k_m,q8_0",  # Quants
+            "custom-exp",
+            "1-3,7",
+            "k1,k2",
+            "1,2",
+            "llama3.3:70b",
+            "92.5",
+            "45",
+            "4",
+            "0.5",
+            "3",
+            "ollama",
+            "gemma4:31b",
+            "llama3.2-1b,gemma4-e2b,gemma4-e4b",
+            "",
+            "binary",
+            "q4_k_m,q8_0",
         ]
     )
     confirms_1 = iter(
         [
-            True,  # Enable semantic judge
-            False,  # Use same teacher as judge -> No
-            True,  # Configure advanced options -> Yes
-            True,  # Use local Ollama
-            False,  # 4-bit QLoRA -> No (16-bit LoRA)
-            False,  # Inquisitor enabled -> No
-            True,  # Train ONNX router -> Yes
+            True,
+            False,
+            True,
+            True,
+            False,
+            False,
+            True,
         ]
     )
     with (
@@ -446,7 +428,6 @@ def test_cli_init_remembers_previous_experiment_config(tmp_path: Path, monkeypat
             dataset_spec_path=spec_p,
         )
 
-    # Re-run cli.init simply accepting every default (including declining advanced re-entry)
     with (
         patch("typer.prompt", side_effect=lambda *a, **kw: kw["default"]),
         patch("typer.confirm", side_effect=lambda *a, **kw: kw.get("default", False)),
@@ -494,7 +475,6 @@ def test_tui_step7_persists_slurm_choices_and_bumps_stale_ram(tmp_path: Path, mo
     )
     cfg_path = cfg.save(tmp_path / "experiment.yaml")
 
-    # Seed stale under-sized RAM ("32G") and time ("00:30:00")
     state: dict[str, str] = {
         "config": str(cfg_path),
         "slurm_mem": "32G",

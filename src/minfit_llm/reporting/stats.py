@@ -105,13 +105,12 @@ def holm_bonferroni(p_values: dict[str, float]) -> dict[str, float]:
 def mcnemar_test(prev_outcomes: list[bool], curr_outcomes: list[bool]) -> dict[str, float | int]:
     """Exact two-sided McNemar's test (with continuity-corrected chi2 fallback) on paired eval outcomes."""
     n = min(len(prev_outcomes), len(curr_outcomes))
-    b = sum(1 for i in range(n) if prev_outcomes[i] and not curr_outcomes[i])  # regressed
-    c = sum(1 for i in range(n) if not prev_outcomes[i] and curr_outcomes[i])  # improved
+    b = sum(1 for i in range(n) if prev_outcomes[i] and not curr_outcomes[i])
+    c = sum(1 for i in range(n) if not prev_outcomes[i] and curr_outcomes[i])
     discordant = b + c
     if discordant == 0:
         return {"improved": c, "regressed": b, "p_value": 1.0, "significant_05": 0}
 
-    # Exact binomial two-sided p-value for small/medium discordant counts
     if discordant <= 50:
         k = min(b, c)
         tail = sum(math.comb(discordant, i) for i in range(k + 1)) * (0.5**discordant)

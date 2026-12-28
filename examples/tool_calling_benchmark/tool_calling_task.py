@@ -157,7 +157,6 @@ def parse_glaive_function_call(raw: str) -> dict[str, Any] | None:
         return None
     m = _FC_TAG_RE.search(raw)
     candidate = m.group(1).strip() if m else raw.strip()
-    # Trim trailing Glaive EOS token if present
     candidate = candidate.replace("<|endoftext|>", "").strip()
 
     obj: Any = None
@@ -262,8 +261,6 @@ class ToolCallingTask(TaskSpec):
                 errors.append("invalid_tool_call_json")
             return ValidationResult(ok=False, errors=errors, parsed_json=base.parsed_json)
 
-        # Enforce catalog membership & required schema params even when sample.answer is None
-        # (prevents Inquisitor from synthesizing off-catalog hallucinated tool calls!)
         catalog = self._get_catalog()
         if catalog:
             schema = catalog.get(pred["name"])
