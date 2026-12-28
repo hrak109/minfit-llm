@@ -427,3 +427,63 @@ def test_load_task_spec_plugin_pydantic_validation(monkeypatch) -> None:
         )
         res = plugin_task.validate_deterministic(reply, smp)
         assert res.ok is True, f"Dynamic plugin failed {role}: {res.errors}"
+
+
+def test_verify_numeric_facts_handles_malformed_json_types() -> None:
+    task = PolicyConciergeTask(
+        ExperimentConfig(name="test-malformed", validation=ValidationConfig(numeric_tolerance_pct=10.0))
+    )
+    q_sample = TaskSample(
+        prompt="Quote NovaCloud Pro for 10 seats on annual billing.",
+        category="pricing_quote",
+        system_prompt=build_compact_system_prompt("pricing_quote", "executive_concise", "Acme"),
+    )
+    for bad_val in (None, "$199", "20%", True, [1], {"v": 1}, float("nan"), float("inf")):
+        bad_q = [{
+            "type": "quote_event",
+            "sku": "NovaCloud Pro",
+            "seats": bad_val,
+            "billing": "annual",
+            "list_unit_usd": bad_val,
+            "discount_pct": bad_val,
+            "unit_price_usd": bad_val,
+            "total_usd": bad_val,
+        }]
+        rep = f"Acme, draft quote.\n\n```json\n{json.dumps(bad_q)}\n```"
+        assert task.validate_deterministic(rep, q_sample).ok is False
+        assert task.verify_numeric_facts(rep, q_sample)[:2] == (True, False)
+
+    t_sample = TaskSample(
+        prompt="Critical security breach on VaultKey HSM",
+        category="ticket_triage",
+        system_prompt=build_compact_system_prompt("ticket_triage", "technical_direct", "Acme"),
+    )
+    for bad_val in (None, "15m", True, [15], {"min": 15}):
+        bad_t = [{
+            "type": "ticket_event",
+            "queue": "security",
+            "priority": "p1",
+            "sla_response_min": bad_val,
+            "summary": "breach",
+        }]
+        rep = f"Acme, draft triage.\n\n```json\n{json.dumps(bad_t)}\n```"
+        assert task.validate_deterministic(rep, t_sample).ok is False
+        assert task.verify_numeric_facts(rep, t_sample)[:2] == (True, False)
+
+    p_sample = TaskSample(
+        prompt="Evaluate returning an opened EdgeBox Mini delivered 12 days ago.",
+        category="policy_action",
+        system_prompt=build_compact_system_prompt("policy_action", "formal_legal", "Acme"),
+    )
+    for bad_val in (None, "$509.15", "30 days", True, [30], {"days": 30}):
+        bad_p = [{
+            "type": "policy_action",
+            "action": "refund",
+            "policy_code": "POL-RET-HW",
+            "eligible": bad_val,
+            "amount_usd": bad_val,
+            "window_days": bad_val,
+        }]
+        rep = f"Acme, draft assessment.\n\n```json\n{json.dumps(bad_p)}\n```"
+        assert task.validate_deterministic(rep, p_sample).ok is False
+        assert task.verify_numeric_facts(rep, p_sample)[:2] == (True, False)

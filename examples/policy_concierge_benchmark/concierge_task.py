@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
@@ -57,6 +58,13 @@ class QuoteEvent(BaseModel):
     unit_price_usd: float = Field(..., gt=0)
     total_usd: float = Field(..., gt=0)
 
+    @field_validator("seats", "list_unit_usd", "discount_pct", "unit_price_usd", "total_usd", mode="before")
+    @classmethod
+    def _reject_bool_numeric(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("boolean is not a valid numeric value")
+        return v
+
 
 class PolicyActionEvent(BaseModel):
     type: Literal["policy_action"]
@@ -66,6 +74,13 @@ class PolicyActionEvent(BaseModel):
     amount_usd: float = Field(..., ge=0)
     window_days: int = Field(..., ge=0)
 
+    @field_validator("amount_usd", "window_days", mode="before")
+    @classmethod
+    def _reject_bool_numeric(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("boolean is not a valid numeric value")
+        return v
+
 
 class TicketEvent(BaseModel):
     type: Literal["ticket_event"]
@@ -73,6 +88,13 @@ class TicketEvent(BaseModel):
     priority: Literal["p1", "p2", "p3", "p4"]
     sla_response_min: int = Field(..., ge=5, le=2880)
     summary: str = Field(..., min_length=4)
+
+    @field_validator("sla_response_min", mode="before")
+    @classmethod
+    def _reject_bool_numeric(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("boolean is not a valid numeric value")
+        return v
 
 
 EVENT_MODELS: dict[str, type[BaseModel]] = {
@@ -206,6 +228,23 @@ def _extract_role_tone(sample: TaskSample) -> tuple[str, str]:
     return role, tone
 
 
+def _safe_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _safe_int(val: Any) -> int | None:
+    f = _safe_float(val)
+    if f is None or not f.is_integer():
+        return None
+    return int(f)
+
+
 class PolicyConciergeTask(TaskSpec):
     """Enterprise pricing/policy/SLA concierge TaskSpec with Gate-1 math & Python KB verifier."""
 
@@ -279,18 +318,18 @@ class PolicyConciergeTask(TaskSpec):
                 errors.append(f"item_{idx}_unsupported_type_{itype}")
                 continue
             try:
-                model_cls.model_validate(item)
+                validated = model_cls.model_validate(item)
             except ValidationError as exc:
                 errors.append(f"item_{idx}_schema_error:{exc.errors()[0]['msg']}")
                 continue
 
-            if itype == "quote_event":
-                seats = int(item["seats"])
-                billing = str(item["billing"])
-                list_u = float(item["list_unit_usd"])
-                disc = float(item["discount_pct"])
-                unit_p = float(item["unit_price_usd"])
-                actual_tot = float(item["total_usd"])
+            if isinstance(validated, QuoteEvent):
+                seats = validated.seats
+                billing = validated.billing
+                list_u = validated.list_unit_usd
+                disc = validated.discount_pct
+                unit_p = validated.unit_price_usd
+                actual_tot = validated.total_usd
                 expected_unit = round(list_u * (1.0 - disc / 100.0), 2)
                 if abs(unit_p - expected_unit) > max(1.0, 0.03 * expected_unit):
                     errors.append(f"item_{idx}_unit_price_mismatch")
@@ -317,26 +356,27 @@ class PolicyConciergeTask(TaskSpec):
                 return False, True, ""
             sku = skus[0]
             m_seats = _SEATS_RE.search(sample.prompt)
-            seats = int(m_seats.group(1)) if m_seats else int(item.get("seats") or 1)
+            got_seats = _safe_int(item.get("seats"))
+            seats = int(m_seats.group(1)) if m_seats else (got_seats if got_seats and got_seats > 0 else 1)
             ref_billing = "one_time" if sku.is_hardware else ("annual" if "annual" in sample.prompt.lower() else "monthly")
             ref = compute_quote_option(sku, seats, ref_billing)
             errs: list[str] = []
-            if int(item.get("seats") or -1) != seats:
-                errs.append(f"seats got={item.get('seats')} vs ref={seats}")
+            if got_seats is None or got_seats != seats:
+                errs.append(f"seats got={item.get('seats')!r} vs ref={seats}")
             if str(item.get("billing") or "") != ref_billing:
-                errs.append(f"billing got={item.get('billing')} vs ref={ref_billing}")
-            got_list = float(item.get("list_unit_usd", -1.0))
-            if abs(got_list - ref["list_unit_usd"]) > max(1.0, tol_pct * ref["list_unit_usd"]):
-                errs.append(f"list_unit_usd got={got_list} vs ref={ref['list_unit_usd']}")
-            got_disc = float(item.get("discount_pct", -1.0))
-            if abs(got_disc - ref["discount_pct"]) > max(1.5, tol_pct * max(ref["discount_pct"], 10.0)):
-                errs.append(f"discount_pct got={got_disc} vs ref={ref['discount_pct']}")
-            got_unit = float(item.get("unit_price_usd", -1.0))
-            if abs(got_unit - ref["unit_price_usd"]) > max(1.0, tol_pct * ref["unit_price_usd"]):
-                errs.append(f"unit_price_usd got={got_unit} vs ref={ref['unit_price_usd']}")
-            got_tot = float(item.get("total_usd", -1.0))
-            if abs(got_tot - ref["total_usd"]) > max(5.0, tol_pct * ref["total_usd"]):
-                errs.append(f"total_usd got={got_tot} vs ref={ref['total_usd']}")
+                errs.append(f"billing got={item.get('billing')!r} vs ref={ref_billing}")
+            got_list = _safe_float(item.get("list_unit_usd"))
+            if got_list is None or abs(got_list - ref["list_unit_usd"]) > max(1.0, tol_pct * ref["list_unit_usd"]):
+                errs.append(f"list_unit_usd got={item.get('list_unit_usd')!r} vs ref={ref['list_unit_usd']}")
+            got_disc = _safe_float(item.get("discount_pct"))
+            if got_disc is None or abs(got_disc - ref["discount_pct"]) > max(1.5, tol_pct * max(ref["discount_pct"], 10.0)):
+                errs.append(f"discount_pct got={item.get('discount_pct')!r} vs ref={ref['discount_pct']}")
+            got_unit = _safe_float(item.get("unit_price_usd"))
+            if got_unit is None or abs(got_unit - ref["unit_price_usd"]) > max(1.0, tol_pct * ref["unit_price_usd"]):
+                errs.append(f"unit_price_usd got={item.get('unit_price_usd')!r} vs ref={ref['unit_price_usd']}")
+            got_tot = _safe_float(item.get("total_usd"))
+            if got_tot is None or abs(got_tot - ref["total_usd"]) > max(5.0, tol_pct * ref["total_usd"]):
+                errs.append(f"total_usd got={item.get('total_usd')!r} vs ref={ref['total_usd']}")
             if errs:
                 return True, False, f"{sku.name} ({seats}x {ref_billing}): " + "; ".join(errs)
             return True, True, f"Verified {sku.name} ({seats}x {ref_billing}) within ±{int(tol_pct * 100)}%"
@@ -348,12 +388,12 @@ class PolicyConciergeTask(TaskSpec):
             ref_pol = pols[0]
             expected_prio = ref_pol.code.split("-")[-1].lower()
             got_prio = str(item.get("priority") or "").strip().lower()
-            got_min = int(item.get("sla_response_min", -1))
+            got_min = _safe_int(item.get("sla_response_min"))
             errs: list[str] = []
             if got_prio != expected_prio:
                 errs.append(f"priority got={got_prio} vs ref={expected_prio}")
-            if got_min != int(ref_pol.sla_response_min or -1):
-                errs.append(f"sla_response_min got={got_min} vs ref={ref_pol.sla_response_min}")
+            if got_min is None or got_min != int(ref_pol.sla_response_min or -1):
+                errs.append(f"sla_response_min got={item.get('sla_response_min')!r} vs ref={ref_pol.sla_response_min}")
             if errs:
                 return True, False, f"{ref_pol.code}: " + "; ".join(errs)
             return True, True, f"Verified {ref_pol.code} priority={expected_prio} SLA={ref_pol.sla_response_min}m"
@@ -391,17 +431,20 @@ class PolicyConciergeTask(TaskSpec):
                 elif ref_pol.code in {"POL-RMA-ADV", "POL-WRN-EXT"}:
                     expected_elig = True
 
-            got_elig = bool(item.get("eligible"))
+            raw_elig = item.get("eligible")
+            got_elig: bool | None = raw_elig if isinstance(raw_elig, bool) else None
             if expected_elig is not None and got_elig != expected_elig:
-                errors.append(f"{ref_pol.code} eligible got={got_elig} vs ref={expected_elig}")
+                errors.append(f"{ref_pol.code} eligible got={raw_elig!r} vs ref={expected_elig}")
 
             if ref_pol.window_days is not None:
-                got_win = int(item.get("window_days", -1))
-                if abs(got_win - ref_pol.window_days) > max(1, int(round(ref_pol.window_days * tol_pct))):
-                    errors.append(f"{ref_pol.code} window_days got={got_win} vs ref={ref_pol.window_days}")
+                got_win = _safe_int(item.get("window_days"))
+                if got_win is None or abs(got_win - ref_pol.window_days) > max(1, int(round(ref_pol.window_days * tol_pct))):
+                    errors.append(f"{ref_pol.code} window_days got={item.get('window_days')!r} vs ref={ref_pol.window_days}")
 
-            got_amt = float(item.get("amount_usd", 0.0))
-            if expected_elig is False:
+            got_amt = _safe_float(item.get("amount_usd"))
+            if got_amt is None:
+                errors.append(f"{ref_pol.code} amount_usd got={item.get('amount_usd')!r} (non-numeric)")
+            elif expected_elig is False:
                 if got_amt > 0.01:
                     errors.append(f"{ref_pol.code} ineligible amount_usd got=${got_amt} vs ref=$0.00")
             elif expected_elig is True or got_amt > 0:
