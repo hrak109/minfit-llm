@@ -12,6 +12,13 @@ A 100% open-source, self-contained benchmark exercising the full **`minfit-llm`*
 - **Two-Gate Verification:** Gate 1 (Pydantic schema, unit-price/total arithmetic invariants, premature-execution guard) + deterministic Python `verify_numeric_facts()` (`±10%` default tolerance) + Gate 2 cross-family blind judge (`qwen4`, `--no-reference-answer`).
 - **Strict Zero-Leakage 3-Way Splits (`seed=42`):** `val_set.jsonl` (`120`, `30`/role) / locked `test_set.jsonl` (`200`, `50`/role) / `extra_dpo.jsonl` (`12`), verified `exact=0, fuzzy=0` across all split pairs.
 
+## Verified Reference Results *(`A100 40 GB`, `N=200` Locked Test, Blind `qwen4`, Greedy `temp=0.0`)*
+
+- **`Teacher Gemma-4 31B`:** **`91.0%`** Open-Book vs. **`24.0%`** Closed-Book (`-67.0 pts`, `p < 1e-6` — confirms zero pretraining shortcut).
+- **`MinFit Gemma-4 E4B` (`-73.7%` prompt tok):** **`71.0%`** `Q4_K_M + imatrix` / **`74.5%`** `Q8_0` (`+66.5 pts` vs. `Base E4B Closed-Book` `4.5%`, `+9.5 pts` vs. `Base E4B Open-Book` `61.5%`, `94%` `ticket_triage`, `82–86%` `policy_action`).
+- **`MinFit Gemma-4 E2B` (`1.55 GiB` VRAM):** **`67.5%`** `Q4_K_M + imatrix` (`+21.5 pts` vs. `Base E2B Open-Book` `46.0%`, `p_adj = 3.3e-5`).
+- **Quantization:** `Q4_K_M + imatrix` beats naive `Q4_K_M` (`64.5%`, **`+6.5 pts`, exact `p = 0.047`**) at identical `4.97 GiB`; `Q3_K_M` collapses to `35.5%` (`-35.5 pts`). Full tables, CIs & McNemar tests: [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md#part-a--reproducible-open-source-benchmark-apache-20-full-stack).
+
 ## 3-Command End-to-End Reproduction
 
 ```bash

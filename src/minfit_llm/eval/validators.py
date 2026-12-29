@@ -174,7 +174,7 @@ def evaluate_two_gate(
             "Do NOT fail on verified numeric arithmetic; evaluate ONLY tone, language, "
             "persona, schema compliance, completeness, and ungrounded items.]"
         )
-        judge_ref_ctx = ""
+        judge_ref_ctx = ref_ctx if sample.history else ""
     else:
         judge_ref_ctx = ref_ctx
     if include_reference_answer is not None:

@@ -3,13 +3,13 @@
 Complete locked-test evaluation results organized into **two clearly separated tracks** — (A) **Reproducible Open-Source Benchmark (Enterprise Policy & Pricing Concierge)** and (B) **Production Assistant Benchmark (Masked Bilingual 10-Role Edge Assistant, `v2.6`)** — alongside exact McNemar + Holm-Bonferroni tests, same-runner `llama.cpp` telemetry, 6-quantization + stratified `llama-imatrix` sweep, Stage 6 standalone 8-pair multilingual evaluation, and methodological disclosures ([back to README](../README.md)).
 
 > [!NOTE]
-> **Experimental Setup (`v2.6`):** All headline results below come from a single-GPU **`A100 40 GB`** run using greedy decoding (`temperature=0.0`, `seed=42`), **`gemma4:31b`** as teacher, same-runner **`llama.cpp` GGUF** untuned bases (`base-gguf-e2b`, `base-gguf-e4b`), and **`qwen4`** as the independent cross-family Gate-2 judge (`--no-reference-answer`, paired with the deterministic Python `±20%` `In-KB` verifier; **`0 / 3,800`** parse/runner errors). **Zero runtime lookup:** deployed `MinFit` students run pure learned weights on compact prompts. `minfit-llm` itself is model-agnostic.
+> **Experimental Setup (`v2.6` Production / `v2` Open Concierge):** All headline results below come from single-GPU **`A100 40 GB`** runs using greedy decoding (`temperature=0.0`, `seed=42`), **`gemma4:31b`** as teacher, same-runner **`llama.cpp` GGUF** untuned bases (`base-gguf-e2b`, `base-gguf-e4b`), and **`qwen4`** as the independent cross-family Gate-2 judge (`--no-reference-answer`; **`0 / 3,000`** parse/runner errors in Part A and **`0 / 3,800`** in Part B). **Zero runtime lookup:** deployed `MinFit` students run pure learned weights on compact prompts. `minfit-llm` itself is model-agnostic.
 
 ---
 
 ## Part A — Reproducible Open-Source Benchmark *(Apache-2.0, Full Stack)*
 
-### A.1 Enterprise Product & Policy Concierge (`examples/policy_concierge_benchmark/`)
+### Enterprise Product & Policy Concierge (`examples/policy_concierge_benchmark/`)
 
 A self-contained, 100% open-source benchmark designed to exercise every component of `minfit-llm` end-to-end without proprietary data:
 
@@ -24,7 +24,68 @@ python examples/policy_concierge_benchmark/distill_teacher.py --data-dir data/po
 minfit run examples/policy_concierge_benchmark/experiment.yaml --resume
 ```
 
-*(Full GPU benchmark results for this open suite will be added in an upcoming update. For a 2-second zero-GPU smoke test, run `python examples/receipt_extractor/run_demo.py`.)*
+*(For a 2-second zero-GPU smoke test, run `python examples/receipt_extractor/run_demo.py`.)*
+
+> **Dataset & Judge Audit (`v2`):** `1,657` train (`799 / 843` = `94.8%` Open-Book `gemma4:31b` teacher-distilled + `858` exact CPU drills) / `120` val (`30`/role) / **`200` locked unseen test** (`50`/role; `50/50` unique scenarios/role; `121` in-KB numeric, `50` compliance behavioral, `11` clean multi-turn, `18` poisoned-history) / `12` `extra_dpo`. Stripped-timestamp + 4-gram leakage audit: **`exact=0, fuzzy=0`** across all 4 split pairs. Cross-family blind **`qwen4`** judge (`--no-reference-answer`): **`0 / 3,000`** parse/runner errors (`0 / 1,800` unified + `0 / 1,200` Stage 5); in-loop vs. offline blind agreement **`97.5%–99.5%` (`κ = 0.939–0.989`)**.
+
+#### A.1 Unified Headline & Same-Runner Telemetry (`N=200` Locked Test, `A100 40 GB`, Greedy `temp=0.0`)
+
+| Model | Mode | Weights / VRAM | Prompt Tok | Speed | P95 TTFT | P95 Latency | Gate-1 % | Numeric % | **Gate-2 % (95% CI)** | Agree vs. In-Loop (`κ`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`31B-OpenBook`** *(Teacher + KB)* | Open | `~19.5 GiB` | `451.4` | `78.3 tok/s` | `466.5 ms` | `2,833 ms` | `99.50%` | `96.6%` | **`91.00%`** `[87.00–94.50%]` | N/A |
+| **`31B-ClosedBook`** *(Teacher, no KB)* | Closed | `~19.5 GiB` | `261.4` | `75.1 tok/s` | `413.6 ms` | `3,356 ms` | `96.00%` | `20.7%` | **`24.00%`** `[18.00–30.00%]` | N/A |
+| **`Base-E4B-OpenBook`** *(GGUF Q4)* | Open | `4.97 / 3.09 GiB` | `447.4` | `122.8 tok/s` | `64.3 ms` | `1,178 ms` | `89.00%` | `60.5%` | `61.50%` `[54.50–68.00%]` | N/A |
+| **`Base-E4B-ClosedBook`** *(GGUF Q4)* | Closed | `4.97 / 3.09 GiB` | `257.4` | `124.1 tok/s` | `59.6 ms` | `1,457 ms` | `87.00%` | `2.1%` | `4.50%` `[2.00–7.50%]` | N/A |
+| **`Base-E2B-OpenBook`** *(GGUF Q4)* | Open | `3.19 / 1.54 GiB` | `447.4` | `186.6 tok/s` | `36.8 ms` | `900 ms` | `67.00%` | `52.1%` | `46.00%` `[39.00–53.00%]` | N/A |
+| **`Base-E2B-ClosedBook`** *(GGUF Q4)* | Closed | `3.19 / 1.54 GiB` | `257.4` | `182.1 tok/s` | `33.1 ms` | `1,132 ms` | `64.00%` | `10.4%` | `8.00%` `[4.50–12.00%]` | N/A |
+| **`MinFit-E2B-L0`** *(SFT, imatrix Q4)* | Closed | `3.19 / 1.55 GiB` | `118.8` | — | — | — | `95.00%` | `71.3%` | `65.00%` `[58.50–71.50%]` | `99.0%` (`0.978`) |
+| **`MinFit-E2B`** *(L1 DPO+Inq, imatrix Q4)* | Closed | **`3.19 / 1.55 GiB`** | **`118.8`** (`-73.7%`) | **`177.9 tok/s`** | **`28.3 ms`** | **`876 ms`** | **`96.50%`** | **`77.3%`** | **`67.50%`** `[61.00–74.00%]` | `99.5%` (`0.989`) |
+| **`MinFit-E4B`** *(L0 SFT, imatrix Q4)* | Closed | **`4.97 / 3.07 GiB`** | **`118.8`** (`-73.7%`) | **`122.0 tok/s`** | **`45.2 ms`** | **`1,298 ms`** | **`98.00%`** | **`76.0%`** | **`71.00%`** `[64.50–77.00%]` | `97.5%` (`0.939`) |
+
+**Adaptive Sizing Trajectories (`val N=120`):**
+- **`gemma4-e2b`:** Loop 0 (SFT) `60.00%` (`G1 99.17%`) → **Loop 1 (DPO+Inq: `105` pairs, `25` Inq probes)** `61.67%` (`+1.67%`, `G1 96.67%`) → Loop 2 (DPO+Inq: `101` pairs, `21` Inq) `61.67%` (`+0.0%`, `marginal_stop` rollback to **Loop 1**). On Locked Test, Loop 1 raised Gate-2 `65.0% → 67.5%` (`+2.5 pts`), Numeric `71.3% → 77.3%`, `pricing_quote` `38% → 48%`, and `poisoned_history` `38.9% → 50.0%`.
+- **`gemma4-e4b`:** **Loop 0 (SFT)** `70.00%` (`G1 96.67%`) → Loop 1 (DPO+Inq: `96` pairs, `23` Inq probes / `9` pairs) `68.33%` (`-1.67%`, `G1 99.17%`, `marginal_stop` rollback to **Loop 0**).
+
+![Open Reproducible Policy Concierge Benchmark Results and 6-Quantization Sweep](figures/fig4_open_policy_concierge.png)
+
+#### A.2 Key Exact McNemar Tests, Per-Role & Slice Breakdowns (`N=200`, Blind `qwen4`)
+
+| Comparison | Scores | Paired Δ (95% CI) | Improved / Regressed | Exact `p` | Holm `p_adj` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `MinFit-E4B` vs. `Base-E4B-ClosedBook` | `71.00%` vs. `4.50%` | **`+66.50%`** `[+60.00, +73.00]` | **+134 / -1** | `<1e-6` | `<1e-6` |
+| `MinFit-E4B` vs. `31B-ClosedBook` | `71.00%` vs. `24.00%` | **`+47.00%`** `[+39.00, +55.00]` | **+100 / -6** | `<1e-6` | `<1e-6` |
+| `MinFit-E4B` vs. `Base-E4B-OpenBook` | `71.00%` vs. `61.50%` | **`+9.50%`** `[+2.00, +17.00]` | **+40 / -21** | `0.0204` | `0.1429` |
+| `MinFit-E4B` vs. `31B-OpenBook` | `71.00%` vs. `91.00%` | `-20.00%` `[-26.50, -14.00]` | `+5 / -45` | `<1e-6` | `<1e-6` |
+| `MinFit-E2B` vs. `Base-E2B-OpenBook` | `67.50%` vs. `46.00%` | **`+21.50%`** `[+13.00, +30.00]` | **+64 / -21** | `3.28e-6` | `3.28e-5` |
+| `31B-OpenBook` vs. `31B-ClosedBook` | `91.00%` vs. `24.00%` | `+67.00%` `[+60.50, +73.50]` | **+134 / -0** | `<1e-6` | `<1e-6` |
+
+| Role / Slice (`n`) | `31B-CB` | `31B-OB` | `Base-E4B-OB` | `Base-E2B-OB` | `MinFit-E2B` | `MinFit-E4B` (`Q4+imat`) | `MinFit-E4B` (`Q8_0`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`pricing_quote`** (`50`) | `2.0%` | `80.0%` | `16.0%` | `12.0%` | `48.0%` | `38.0%` | **`52.0%`** |
+| **`policy_action`** (`50`) | `0.0%` | `88.0%` | `70.0%` | `28.0%` | `68.0%` | **`82.0%`** | **`86.0%`** |
+| **`ticket_triage`** (`50`) | `60.0%` | `96.0%` | `72.0%` | `54.0%` | `92.0%` | **`94.0%`** | `86.0%` |
+| **`compliance_advisor`** (`50`) | `34.0%` | `100.0%` | `88.0%` | `90.0%` | `62.0%` | `70.0%` | **`74.0%`** |
+| **`in_kb_numeric`** (`121`) | `25.6%` | `92.6%` | `54.5%` | `31.4%` | `71.9%` | `73.5%` | **`76.9%`** |
+| **`multi_turn_clean`** (`11`) | `0.0%` | `54.5%` | `27.3%` | `18.2%` | **`72.7%`** | **`72.7%`** | `63.6%` |
+| **`poisoned_history`** (`18`) | `0.0%` | `77.8%` | `55.6%` | `38.9%` | `50.0%` | `55.6%` | **`66.7%`** |
+
+#### A.3 Stage 5: 6-Quantization + Stratified `llama-imatrix` Sweep (`MinFit-E4B`, `N=200`, `0 / 1,200` Parse Errors)
+
+| Quantization | Weight Size (`GiB`) | Resident VRAM | Speed | Median / P95 TTFT | P50 / P95 Latency | Gate-1 % | Numeric % | **Gate-2 % (95% CI)** | Runner Err |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Q8_0`** *(reference)* | `7.454 GiB` | `4.926 GiB` | `107.0 tok/s` | `42.5 / 44.3 ms` | `943.3 / 1,522.9 ms` | **`99.5%`** | **`82.0%`** | **`74.5%`** `[68.5–80.5%]` | `0` |
+| **`Q5_K_M`** | `5.359 GiB` | `3.466 GiB` | `117.9 tok/s` | `44.1 / 46.6 ms` | `857.0 / 1,511.0 ms` | `98.5%` | `76.7%` | **`72.0%`** `[66.0–78.0%]` | `0` |
+| **`Q4_K_M + imatrix`** | **`4.965 GiB`** | **`3.073 GiB`** | **`122.0 tok/s`** | `42.8 / 45.2 ms` | `827.5 / 1,297.9 ms` | **`98.0%`** | **`76.0%`** | **`71.0%`** `[64.5–77.0%]` | `0` |
+| **`Q4_0`** | `4.830 GiB` | `2.937 GiB` | `133.4 tok/s` | `40.9 / 44.4 ms` | `724.1 / 1,243.3 ms` | `96.5%` | `70.7%` | `65.5%` `[59.0–72.0%]` | `0` |
+| **`Q4_K_M`** *(naive)* | `4.965 GiB` | `3.073 GiB` | `122.1 tok/s` | `42.4 / 44.9 ms` | `848.4 / 1,320.7 ms` | `94.0%` | `71.3%` | `64.5%` `[58.0–71.0%]` | `0` |
+| **`Q3_K_M`** *(PLE cliff)* | `4.521 GiB` | `2.628 GiB` | `125.5 tok/s` | `43.4 / 47.1 ms` | `917.1 / 1,525.1 ms` | `77.5%` | `46.4%` | **`35.5%`** `[29.0–42.0%]` | `0` |
+
+*Key Stage 5 paired McNemar results:*
+- **`Q4_K_M + imatrix` (`71.0%`) vs. naive `Q4_K_M` (`64.5%`):** **`+6.50%`** `[+0.50, +12.50]` (`+25/-12`, exact `p = 0.0470`, Holm `0.329`); `+14.0 pts` on `pricing_quote` (`24% → 38%`) and `+45.4 pts` on `multi_turn_clean` (`27.3% → 72.7%`).
+- **`Q4_K_M + imatrix` (`71.0%`) vs. `Q8_0` (`74.5%`):** `-3.50%` `[-8.50, +1.50]` (`p = 0.248`, statistically indistinguishable at `-33.4%` smaller disk size), whereas naive `Q4_K_M` significantly trails `Q8_0` (`-10.00%`, `p = 0.0029`, Holm `0.0289`).
+- **`Q4_K_M + imatrix` (`71.0%`) vs. `Q3_K_M` (`35.5%`):** **`+35.50%`** `[+27.50, +43.50]` (`+81/-10`, exact `p < 1e-6`, Holm `p_adj < 1e-6`).
+
+*Methodological note (poisoned-history judge guard):* On 1 poisoned-history test row (`#58`), omitting `judge_ref_ctx` after Python verified arithmetic caused `qwen4` to treat the poisoned history assertion as ground truth, failing `31B-OpenBook`, `MinFit-E2B`, and `MinFit-E4B` symmetrically. `src/minfit_llm/eval/validators.py` now retains `Grounded Domain Reference` whenever `sample.history` is non-empty.
 
 ---
 

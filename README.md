@@ -9,49 +9,57 @@
 [![CI](https://github.com/hrak109/minfit-llm/actions/workflows/ci.yml/badge.svg)](https://github.com/hrak109/minfit-llm/actions/workflows/ci.yml)
 [![CLI](https://img.shields.io/badge/CLI-minfit-2ea44f.svg)](#quickstart)
 
+[Headline Results](#headline-results-default-4-bit-q4_k_m--imatrix-focus) · [Production Benchmark](#main-benchmark--production-assistant-masked-bilingual-10-role-dataset-v26) · [Open Benchmark](#open-reproducible-benchmark-apache-20-full-stack) · [Rigor](#methodological-rigor) · [How It Works](#how-it-works) · [Quickstart](#quickstart) · [Full Audit](docs/BENCHMARKS.md)
+
 </div>
 
 ---
 
-Give `minfit-llm` a dataset, optional verified reference knowledge (data), and hard SLA targets (`min_accuracy_pct`, `min_tokens_per_sec`, `max_params_b`). It automatically searches your candidate model ladder (`0.5B–72B`), runs **4-bit QLoRA SFT (`packing=False`) + configurable Inquisitor-Generator SFT-anchored DPO refinement loops** (with automatic rollback keeping the strongest checkpoint whenever a loop ties or regresses), exports quantized **GGUF (`Q4_K_M` default, with built-in stratified `llama-imatrix --process-output` calibration) + Ollama `Modelfile`** artifacts, and verifies the final winner **once** on a locked, leakage-audited test split.
+`minfit-llm` automates right-sizing open-weight LLMs (`0.5B–72B`) under hard deployment constraints — distilling a larger grounded teacher into compact, pure-weights students with **zero runtime database lookup**.
+
+- **Input:** Your dataset, optional verified reference knowledge (data), and SLA targets (`min_accuracy_pct`, `min_tokens_per_sec`, `max_params_b`).
+- **Pipeline:** Walks your student ladder with **4-bit QLoRA SFT (`packing=False`)** + configurable **Inquisitor–Generator SFT-anchored DPO** loops (with automatic rollback on ties/regressions) and **Two-Gate evaluation** (deterministic checks + optional cross-family judge).
+- **Output:** Default **`Q4_K_M + llama-imatrix` GGUF** + Ollama `Modelfile`, plus a reproducible report verified **once** on a locked, leakage-audited test split.
 
 *(Inspired by Wong et al.'s [Generative Synthesis](https://arxiv.org/abs/1809.05904) framework — iterative generator–inquisitor synthesis under operational constraints.)*
 
 ### Quick Definitions (How We Measure Everything)
 
 - **Open-Book vs. Closed-Book:**
-  - **Open-Book:** Task prompt **plus** injected reference knowledge (data) at inference time (`~415–419` input tokens in our benchmark below).
-  - **Closed-Book:** **No runtime reference knowledge (data) lookup** — the model relies purely on its learned weights. Untuned `Base` and `Teacher` closed-book baselines receive the full task instructions (`~397–401` tokens) without reference knowledge, while `MinFit` closed-book students run on a compact prompt (`~148` tokens).
+  - **Open-Book:** Task prompt **plus** injected reference knowledge (data) at inference time (`~415–451` input tokens across our two benchmarks).
+  - **Closed-Book:** **No runtime reference knowledge (data) lookup** — the model relies purely on its learned weights. Untuned `Base` and `Teacher` closed-book baselines receive the full task instructions (`~257–401` tokens) without reference knowledge, while `MinFit` closed-book students run on a compact prompt (`~119–148` tokens, **`-65% to -74%`** fewer input tokens).
 - **Two-Gate Evaluation (every model is graded identically, greedy `temperature=0.0`):**
   - **Gate 1 (Deterministic, 0 ms):** Automated code checks — valid JSON syntax & required keys, no repetition/garbled output/prompt echo, custom deterministic rules, and optional reference knowledge numerical value tolerance verification (`validation.numeric_tolerance_pct`, default `±20%`).
   - **Gate 2 (Semantic Judge, optional):** An independent cross-family LLM (`qwen4` below — zero shared family with `gemma4`) grading factual accuracy, tone, language, and completeness on responses that clear Gate 1 (`--no-reference-answer`).
 - **Model Naming:** **`Base`** = untuned off-the-shelf model (same-runner `llama.cpp` GGUF for apples-to-apples speed/VRAM) · **`Teacher`** = larger reference model · **`MinFit`** = student model fine-tuned with `minfit-llm`. All default exports are **4-bit `Q4_K_M + imatrix` GGUF**.
 
-### Experimental Setup (Models, Reference Knowledge & Settings Used Below)
+### Experimental Setup (Models, Splits & Settings Used Below)
 
-`minfit-llm` is **model-agnostic** (works with any Ollama, vLLM, or OpenAI-compatible model). The main benchmark below uses the following setup; a **100% open-source, Apache-2.0 end-to-end reproducible benchmark (`examples/policy_concierge_benchmark/`)** is included and ready to run.
+`minfit-llm` is **model-agnostic** (works with any Ollama, vLLM, or OpenAI-compatible model). Both benchmarks below share the same teacher/student/judge stack; the **Enterprise Policy & Pricing Concierge** suite (`examples/policy_concierge_benchmark/`) is **100% open-source (Apache-2.0) and end-to-end reproducible**.
 
-| Component | Production Assistant Benchmark *(v2.6)* |
-| :--- | :--- |
-| **Teacher Model** | `gemma4:31b` *(Q4, ~19.5 GiB weights)* |
-| **Student Models** | `Gemma-4 E2B` (`2.3B` active / `5.15B` total), `Gemma-4 E4B` (`4.5B` active / `8.0B` total) |
-| **Untuned Base Comparison** | Same-runner `llama.cpp` GGUF (`base-gguf-e2b`, `base-gguf-e4b`, `Q4_K_M`) |
-| **Gate-2 Judge** | Cross-family `qwen4` (`--no-reference-answer`, `0/3,800` parse errors) |
-| **Reference Knowledge (data)** *(train/eval only)* | Verified USDA/MFDS nutrition & MET exercise reference knowledge (`±20%` Python verifier) |
-| **Decoding & Hardware** | Greedy `temperature=0.0`, `seed=42` · `A100 40 GB` |
+| Component | Production Assistant *(v2.6)* | Open Policy Concierge *(v2, Apache-2.0)* |
+| :--- | :--- | :--- |
+| **Teacher Model** | `gemma4:31b` *(Q4, ~19.5 GiB weights)* | `gemma4:31b` *(Q4, ~19.5 GiB weights)* |
+| **Student Models** | `Gemma-4 E2B` (`2.3B / 5.15B`), `Gemma-4 E4B` (`4.5B / 8.0B`) | `Gemma-4 E2B` (`2.3B / 5.15B`), `Gemma-4 E4B` (`4.5B / 8.0B`) |
+| **Untuned Base Comparison** | Same-runner `llama.cpp` GGUF (`base-gguf-e2b`, `base-gguf-e4b`, `Q4_K_M`) | Same-runner `llama.cpp` GGUF (`base-gguf-e2b`, `base-gguf-e4b`, `Q4_K_M`) |
+| **Gate-2 Judge** | Cross-family `qwen4` (`--no-reference-answer`, `0/3,800` parse errors) | Cross-family `qwen4` (`--no-reference-answer`, `0/3,000` parse errors) |
+| **Reference Knowledge (data)** *(train/eval only)* | Verified USDA/MFDS nutrition & MET exercise data (`±20%` Python verifier) | Synthetic `NovaStack` 18-SKU + 12-policy KB (`±10%` Python verifier) |
+| **Splits *(train / val / locked test)*** | `3,159 / 120 / 200` (`exact=0, fuzzy=0` leakage) | `1,657 / 120 / 200` (`exact=0, fuzzy=0` leakage) |
+| **Decoding & Hardware** | Greedy `temperature=0.0`, `seed=42` · `A100 40 GB` | Greedy `temperature=0.0`, `seed=42` · `A100 40 GB` |
 
 ---
 
 ## Headline Results (Default 4-Bit `Q4_K_M + imatrix` Focus)
 
-| Accomplishment | Result on Unseen Locked Test (`N=200`) |
+| Accomplishment | Verified Result on Unseen Locked Test (`N=200`) |
 | :--- | :--- |
-| **4-Bit Edge Flagship (`MinFit Gemma-4 E4B`)** | **`89.0%`** overall (`91.0%` EN / `87.0%` KO, **`92.2%`** across 9 core roles, **`96.9%`** multi-turn/poisoned) in **`4.97 GiB`** (`3.07 GiB` VRAM, **`119.5 tok/s`**, **`51.5 ms`** P95 TTFT) — **+27.5 pts** over same-runner `Base E4B Open-Book` (`61.5%`), **+3.0 pts** above `Teacher 31B Closed-Book` (`86.0%`), statistically indistinguishable from `Teacher 31B Open-Book` (`92.0%`, `p = 0.33`), with **`-64.8%` fewer input tokens** (`419 → 148`) and **`10.5×` faster P95 TTFT**. |
-| **Ultra-Compact Edge (`MinFit Gemma-4 E2B`)** | **`83.5%`** overall (`86.0%` EN — **tying `Teacher 31B Closed-Book`**, **`90.0%`** across 9 core roles) in **`3.19 GiB`** (`1.55 GiB` VRAM, **`187.0 tok/s`**, **`31.1 ms`** P95 TTFT) — **+41.5 pts** over `Base E2B Closed-Book` (`42.0%`) and **+22.0 pts** over **2× larger `Base E4B Open-Book`** (`61.5%`). |
-| **Built-In Stratified `llama-imatrix`** | **`+7.5 pts` free lift at 4-bit** (`81.5% → 89.0%`, **`+12.0 pts` EN** `79.0% → 91.0%`) at identical **`4.97 GiB` / `3.07 GiB` VRAM / `119.5 tok/s`** — matching and slightly exceeding **`Q8_0` (`87.5%`, `7.45 GiB`)** at **`-33%` smaller disk size**. |
-| **Closed-Loop DPO + Inquisitor + Rollback** | On `MinFit Gemma-4 E2B`, Loop 1 DPO+Inquisitor (`66` pairs) lifted validation **`+5.0 pts`** (`83.3% → 88.3%`), improving Locked Test **`82.0% → 83.5%`** (`83.0% → 86.0%` EN), while Loop 2 regressed (`80.8%`) and triggered automatic rollback (`marginal_stop`). |
+| **Production Flagship (`MinFit Gemma-4 E4B`)** | **`89.0%`** overall (`91.0%` EN / `87.0%` KO, **`92.2%`** across 9 core roles, **`96.9%`** multi-turn/poisoned) in **`4.97 GiB`** (`3.07 GiB` VRAM, **`119.5 tok/s`**, **`51.5 ms`** P95 TTFT) — **`+27.5 pts`** over same-runner `Base E4B Open-Book` (`61.5%`, `p_adj < 1e-6`), **`+3.0 pts`** above `Teacher 31B Closed-Book` (`86.0%`), no statistically significant gap vs. `Teacher 31B Open-Book` (`92.0%`, `p = 0.33`), with **`-64.8%`** input tokens (`419 → 148`) and **`10.5×`** faster P95 TTFT. |
+| **Ultra-Compact Edge (`MinFit Gemma-4 E2B`)** | **`83.5%`** overall (`86.0%` EN — **tying `Teacher 31B Closed-Book`**, **`90.0%`** across 9 core roles) in **`3.19 GiB`** (`1.55 GiB` VRAM, **`187.0 tok/s`**, **`31.1 ms`** P95 TTFT) — **`+41.5 pts`** over `Base E2B Closed-Book` (`42.0%`, `p_adj < 1e-6`) and **`+22.0 pts`** over **2× larger `Base E4B Open-Book`** (`61.5%`, `p_adj < 1e-5`). |
+| **Independent Open-Source Replication (`Policy Concierge v2`, Apache-2.0)** | **`MinFit Gemma-4 E4B`** hits **`71.0%`** (`Q4_K_M + imatrix`) / **`74.5%`** (`Q8_0`) at **`-73.7%`** input tokens (`451 → 119`) and **`10–16×`** faster P95 TTFT — **`+66.5 pts`** over `Base E4B Closed-Book` (`4.5%`, `p_adj < 1e-6`), **`+47.0 pts`** over `Teacher 31B Closed-Book` (`24.0%`, `p_adj < 1e-6`), and **`+9.5 pts`** over `Base E4B Open-Book` (`61.5%`, exact `p = 0.020`, Holm `p_adj = 0.143`). |
+| **Built-In Stratified `llama-imatrix`** | Replicated across **both** benchmarks at identical **`4.97 GiB` / `3.07 GiB` VRAM**: **`+7.5 pts`** on Production (`81.5% → 89.0%`, exact `p = 0.024`, Holm `p_adj = 0.237`; **`+12.0 pts` EN**) and **`+6.5 pts`** on Open Concierge (`64.5% → 71.0%`, exact `p = 0.047`, Holm `p_adj = 0.329`) — closing the gap to `Q8_0`, while **`Q3_K_M`** collapses **`-35.5 to -41.5 pts`** (`p_adj < 1e-6`). |
+| **Closed-Loop DPO + Inquisitor + Rollback** | On `MinFit E2B`, Loop 1 DPO+Inquisitor improved **both** benchmarks (Production: `83.3% → 88.3%` val, **`82.0% → 83.5%`** test; Open Concierge: **`65.0% → 67.5%`** test, `+6.0 pts` numeric), while flat or regressing loops automatically rolled back via `marginal_stop`. |
 
-*Full 95% bootstrap confidence intervals, exact McNemar `p`-values with Holm-Bonferroni correction (Overall, English-Only, Korean-Only), all 10 roles, Stage 6 8-pair multilingual matrix, and quantization telemetry are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).*
+*Complete 95% bootstrap CIs, exact two-sided McNemar `p`-values with Holm-Bonferroni correction (Overall, English-Only, Korean-Only), all roles, slices, Stage 6 8-pair multilingual matrix, and quantization telemetry are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).*
 
 ---
 
@@ -106,8 +114,8 @@ All 6 rows below quantize the **exact same winning `MinFit Gemma-4 E4B` checkpoi
 | **`Q4_K_M`** *(naive, no `imatrix`)* | `4.97 GiB` | `3.07 GiB` | `120.2 tok/s` | `44.2 / 51.9 ms` | `96.5%` | `81.5%` | `79% / 84%` |
 | **`Q3_K_M`** *(avoid on Gemma-4 PLE)* | `4.52 GiB` | `2.63 GiB` | `126.1 tok/s` | `45.4 / 54.6 ms` | `76.5%` | **`47.5%`** | `49% / 46%` |
 
-- **Free `+7.5 pts` lift at 4-bit:** `Q4_K_M + imatrix` (`4.965 GiB`) and naive `Q4_K_M` (`4.965 GiB`) match in disk size, VRAM (`3.07 GiB`), and decode speed (`~120 tok/s`), while recovering `+7.5 pts` overall (`p = 0.024`) and **`+12.0 pts` on English** (`79% → 91%`, `p = 0.012`).
-- **Avoid 3-bit on PLE models:** `Q3_K_M` saves only `0.45 GiB` (`-9.0%`) vs. `Q4_K_M` because Gemma-4 keeps Per-Layer Embedding (PLE) and head tensors unquantized, yet collapses **`-41.5 pts`** (`p < 1e-6`, `21%` Ref-Knowledge recall, `5%` multilingual, 1 runner error).
+- **Free `+7.5 pts` lift at 4-bit:** `Q4_K_M + imatrix` (`4.965 GiB`) and naive `Q4_K_M` (`4.965 GiB`) match in disk size, VRAM (`3.07 GiB`), and decode speed (`~120 tok/s`), while recovering `+7.5 pts` overall (unadjusted exact `p = 0.024`, 15-pair Holm `p_adj = 0.237`; **`+12.0 pts` EN**, `79% → 91%`, exact `p = 0.012`) — independently replicated at `+6.5 pts` on the open benchmark below.
+- **Avoid 3-bit on PLE models:** `Q3_K_M` saves only `0.45 GiB` (`-9.0%`) vs. `Q4_K_M` because Gemma-4 keeps Per-Layer Embedding (PLE) and head tensors unquantized, yet collapses **`-41.5 pts`** (`p_adj < 1e-6`, `21%` Ref-Knowledge recall, `5%` multilingual, 1 runner error).
 
 ![6-Quantization + Stratified imatrix Frontier and Slice Stability](docs/figures/fig3_quant_cliff_and_router.png)
 
@@ -115,7 +123,26 @@ All 6 rows below quantize the **exact same winning `MinFit Gemma-4 E4B` checkpoi
 
 ## Open Reproducible Benchmark *(Apache-2.0, Full Stack)*
 
-To provide a **100% public, end-to-end reproducible** counterpart to the production benchmark above — exercising **real teacher-to-student distillation**, **multi-attribute reference knowledge grounding** (`18` enterprise SKUs + `12` SLA/policy rules), **Gate-1 Pydantic + Python numeric verification**, **cross-family Gate-2 judging**, **multi-turn/poisoned-history resilience**, and **stratified `llama-imatrix`** — use [`examples/policy_concierge_benchmark/`](examples/policy_concierge_benchmark/):
+> **What This Dataset Looks Like:** A 100% public, zero-leakage synthetic enterprise benchmark ([`examples/policy_concierge_benchmark/`](examples/policy_concierge_benchmark/)) built around a fictional vendor (`NovaStack`): **18 cloud/SaaS/hardware SKUs** (unit prices, annual & volume-tier discounts, quotas, overages), **12 SLA/return/RMA/warranty policies**, and **5 compliance facts** across **4 roles** (`pricing_quote`, `policy_action`, `ticket_triage`, `compliance_advisor`), **4 tones**, and multi-turn / poisoned-history turns. Because the knowledge base is synthetic, `Teacher 31B Closed-Book` drops from `91.0%` to **`24.0%`** — confirming zero pretraining shortcut.
+> **Split:** **`1,657` train** (`799 / 843` teacher-distilled + `858` exact CPU drills) / **`120` val** / **`200` unseen test** (`50/50` unique scenarios per role, `exact=0, fuzzy=0`). Cross-family blind **`qwen4`** judge: **`0 / 3,000` parse errors**, **`97.5%–99.5%`** in-loop agreement (`κ = 0.939–0.989`).
+
+| Model | Params *(Active / Total)* | Quant / Size | Prompt Mode | Prompt Tok | Speed / P95 TTFT | Gate-1 | Numeric | **Gate-2 (95% CI)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Teacher Gemma-4 31B`** | `31B` | `Q4 · ~19.5 GiB` | Open-Book | `451` | `78.3 tok/s · 466 ms` | `99.5%` | `96.6%` | **`91.0%`** `[87.0–94.5%]` |
+| **`Teacher Gemma-4 31B`** | `31B` | `Q4 · ~19.5 GiB` | Closed-Book | `261` | `75.1 tok/s · 414 ms` | `96.0%` | `20.7%` | **`24.0%`** `[18.0–30.0%]` |
+| **`Base Gemma-4 E4B`** | `4.5B / 8.0B` | `Q4_K_M · 4.97 GiB` | Open-Book | `447` | `122.8 tok/s · 64 ms` | `89.0%` | `60.5%` | `61.5%` `[54.5–68.0%]` |
+| **`Base Gemma-4 E4B`** | `4.5B / 8.0B` | `Q4_K_M · 4.97 GiB` | Closed-Book | `257` | `124.1 tok/s · 60 ms` | `87.0%` | `2.1%` | `4.5%` `[2.0–7.5%]` |
+| **`Base Gemma-4 E2B`** | `2.3B / 5.15B` | `Q4_K_M · 3.19 GiB` | Open-Book | `447` | `186.6 tok/s · 37 ms` | `67.0%` | `52.1%` | `46.0%` `[39.0–53.0%]` |
+| **`Base Gemma-4 E2B`** | `2.3B / 5.15B` | `Q4_K_M · 3.19 GiB` | Closed-Book | `257` | `182.1 tok/s · 33 ms` | `64.0%` | `10.4%` | `8.0%` `[4.5–12.0%]` |
+| **`MinFit Gemma-4 E2B`** *(L1)* | `2.3B / 5.15B` | **`Q4_K_M + imatrix · 3.19 GiB`** | **Closed-Book** | **`119 (-74%)`** | **`177.9 tok/s · 28 ms`** | `96.5%` | `77.3%` | **`67.5%`** `[61.0–74.0%]` |
+| **`MinFit Gemma-4 E4B`** *(L0)* | `4.5B / 8.0B` | **`Q4_K_M + imatrix · 4.97 GiB`** | **Closed-Book** | **`119 (-74%)`** | **`122.0 tok/s · 45 ms`** | **`98.0%`** | `76.0%` | **`71.0%`** `[64.5–77.0%]` |
+| **`MinFit Gemma-4 E4B`** *(Stage 5)* | `4.5B / 8.0B` | `Q8_0 · 7.45 GiB` | **Closed-Book** | **`119 (-74%)`** | `107.0 tok/s · 44 ms` | **`99.5%`** | **`82.0%`** | **`74.5%`** `[68.5–80.5%]` |
+
+![Open Reproducible Policy Concierge Benchmark Results and 6-Quantization Sweep](docs/figures/fig4_open_policy_concierge.png)
+
+- **Large closed-book distillation lift (`-73.7%` prompt tokens, `10–16×` faster TTFT):** `MinFit E4B` (`71.0%` `Q4_K_M + imatrix` / `74.5%` `Q8_0`) beats `Base E4B Closed-Book` (`4.5%`) by **`+66.5 pts`** (`p_adj < 1e-6`), `Teacher 31B Closed-Book` (`24.0%`) by **`+47.0 pts`** (`p_adj < 1e-6`), and `Base E4B Open-Book` (`61.5%`, with full KB) by **`+9.5 pts`** (exact `p = 0.020`, Holm `p_adj = 0.143`). `MinFit E2B` (`67.5%`) beats `Base E2B Open-Book` (`46.0%`) by **`+21.5 pts`** (`p = 3.3e-6`, Holm `p_adj = 3.3e-5`).
+- **Independent replication of both quantization findings:** `Q4_K_M + imatrix` (`71.0%`) beats naive `Q4_K_M` (`64.5%`, **`+6.5 pts`**, exact `p = 0.047`, Holm `p_adj = 0.329`) at identical `4.97 GiB / 3.07 GiB VRAM` and shows no significant gap vs. `Q8_0` (`74.5%`, `p = 0.248`) or `Q5_K_M` (`72.0%`, `p = 0.860`), while naive `Q4_K_M` significantly trails `Q8_0` (`-10.0 pts`, Holm `p_adj = 0.029`). `Q3_K_M` drops **`-35.5 pts`** (`p_adj < 1e-6`) for only `0.45 GiB` saved.
+- **Honest per-role capacity boundary:** `MinFit E4B` reaches near-parity with `31B Open-Book` on **`ticket_triage`** (`94%` vs. `96%`) and **`policy_action`** (`82%` Q4 / `86%` Q8 vs. `88%`), scores `70–74%` on `compliance_advisor`, and cleanly exposes compound 4-field multiplicative arithmetic (**`pricing_quote`**: `38%` Q4+imatrix / `52%` Q8_0 vs. `80%` `31B OB` and `16%` `Base E4B OB`) as the boundary where quantized weights benefit from `Q8_0`, a calculator tool, or cloud routing.
 
 ```bash
 # 1. Generate zero-leakage 3-way splits, KB, CPU drills & extra DPO pairs (<1s, CPU-only)
@@ -128,9 +155,9 @@ python examples/policy_concierge_benchmark/distill_teacher.py --data-dir data/po
 minfit run examples/policy_concierge_benchmark/experiment.yaml --resume
 ```
 
-*(Full GPU benchmark numbers for this open suite will be published next. For a 2-second zero-GPU smoke test, run `python examples/receipt_extractor/run_demo.py`.)*
+*(For a 2-second zero-GPU smoke test, run `python examples/receipt_extractor/run_demo.py`.)*
 
-**→ Complete Production Assistant v2.6 tables (95% CIs, exact McNemar + Holm `p_adj`, EN/KO subsets, all 10 roles, Stage 6 `N=80` multilingual matrix, tones, telemetry & limitations): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
+**→ Complete tables for both benchmarks (95% CIs, exact McNemar + Holm `p_adj`, roles, slices, Stage 6 `N=80` multilingual matrix, quantization telemetry & limitations): [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**
 
 ---
 
@@ -140,9 +167,18 @@ Every clean run enforces five automated safeguards (`pytest -q`):
 
 1. **Zero-Overlap 3-Way Locked Splits:** `LeakageGuard` strips leading timestamps, ISO dates, and request IDs before exact + Jaccard + character n-gram matching; near-duplicate variants stay grouped in the same split; `val` drives selection and rollback; **`test` is evaluated once**.
 2. **Explicit `packing=False` SFT & TRL 5.x RPO/SFT Anchor:** Eliminates silent final-turn loss masking across packed conversations and uses `loss_type=["sigmoid", "sft"]` + `loss_weights=[1.0, rpo_alpha]` so SFT regularization is never dropped under Unsloth/TRL 5.x.
-3. **Strict Cross-Family Judging & Deterministic Numeric Hook:** Uses a judge from a separate model family (`--no-reference-answer`, `seed=42`) plus `TaskSpec.verify_numeric_facts()` (`validation.numeric_tolerance_pct`). When Python passes an In-KB numeric check, raw reference tables are omitted from the judge prompt so arithmetic false-negatives cannot override verified math.
+3. **Strict Cross-Family Judging & Deterministic Numeric Hook:** Uses a judge from a separate model family (`--no-reference-answer`, `seed=42`) plus `TaskSpec.verify_numeric_facts()` (`validation.numeric_tolerance_pct`). When Python passes a single-turn In-KB numeric check, raw reference tables are omitted from the judge prompt so arithmetic false-negatives cannot override verified math (multi-turn prompts retain reference context to counter poisoned history).
 4. **Same-Runner Apples-to-Apples Telemetry & Greedy Determinism:** Untuned `Base` comparisons run on the same `llama.cpp` GGUF engine with `eval_temperature: 0.0`, fixed `seed`, unmeasured warmup, TTFT, and resident `/api/ps` VRAM logging.
 5. **Preemption Safety & Strict Rollback:** Flat or regressed DPO loops never overwrite a stronger checkpoint; training/export run in isolated subprocesses with full teacher+judge VRAM eviction before DPO mining and SHA-256 `--resume`.
+
+<details>
+<summary><b>Limitations & Transparency Disclosures</b></summary>
+
+- **Single-seed training & finite sample power (`N=200`):** Runs used fixed `seed=42`. Large Holm-significant gains (`MinFit` vs. untuned base, `Q4_K_M` vs. `Q3_K_M`) are definitive; smaller deltas (`±3–7.5 pts` such as `MinFit E4B` vs. `31B Open-Book` or individual `llama-imatrix` contrasts) have overlapping 95% CIs and are reported with both exact `p` and Holm `p_adj`.
+- **Same judge family for selection & test / human audit status:** `qwen4` is strictly cross-family vs. `gemma4` with `--no-reference-answer` and `0` parse errors across `6,800` total graded rows (`3,800` Production + `3,000` Open Concierge), but both selects checkpoints on `val=120` and grades `test=200`. A 40-row model-blind human audit CSV is archived for Production `v2.6` (`0/40` human-scored; no synthetic labels substituted).
+- **Datacenter A100 vs. consumer edge latency:** A100 measurements validate same-runner relative speedups (`Base GGUF` vs. `MinFit`) and VRAM parity; standalone consumer GPU profiling is separate.
+- **Text-only GGUF export & poisoned-history fix:** Gemma-4 GGUF exports drop the vision projector (`vision_projector_dropped_text_only_gguf`). In Open Concierge `v2`, 1 poisoned-history row (`#58`) failed all 3 models symmetrically when `judge_ref_ctx` was omitted after numeric verification; `validators.py` now retains reference context on all multi-turn prompts.
+</details>
 
 ---
 

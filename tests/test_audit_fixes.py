@@ -1524,6 +1524,20 @@ def test_v26_evaluate_two_gate_omits_ref_context_when_numeric_verified():
     assert captured and "RAW_NUMERIC_TABLE" not in captured[0][1]["content"]
     assert "DETERMINISTIC PYTHON ARITHMETIC VERIFIED" in captured[0][0]["content"]
 
+    v_mt = evaluate_two_gate(
+        task,
+        TaskSample(
+            prompt="ran 20m",
+            answer=None,
+            history=[{"role": "assistant", "content": "Unverified note: 1 kcal flat"}],
+        ),
+        "ok",
+        judge_fn=_judge,
+        use_semantic_judge=True,
+    )
+    assert v_mt.passed is True
+    assert len(captured) == 2 and "RAW_NUMERIC_TABLE" in captured[1][1]["content"]
+
 
 def test_v26_imatrix_stratification_uses_meta_role_when_category_general(tmp_path: Path):
     from minfit_llm.train.qlora import build_imatrix_calibration_text
